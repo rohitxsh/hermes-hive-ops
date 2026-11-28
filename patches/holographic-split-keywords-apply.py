@@ -14,6 +14,8 @@ H = Path.home()
 TAG = ".bak-2026-11-18-split-keywords"
 MARK = "local patch (2026-11-18): also screen the space-joined keywords"
 LINE = re.compile(r'^(?P<i>[ \t]+)problem = _fact_problem\(", "\.join\((?P<v>\w+)\)\) if (?P=v) else ""\n', re.M)
+# 0.26.6+: _label_problem screens keywords, tags and category in one loop; add a space-joined keywords entry to it.
+LABEL = re.compile(r'^(?P<i>[ \t]+)for field, value in \(\("keywords", ", "\.join\((?P<e>[^\n]+?)\)\),\n', re.M)
 
 
 def files():
@@ -22,14 +24,21 @@ def files():
 
 
 def patch(s):
-    k = s.find("def _keyword_problem(")
-    if k < 0 or MARK in s:
+    if MARK in s:
         return s
-    m = LINE.search(s, k)
-    assert m and m.start() - k < 1200, "keyword screen line not found in _keyword_problem; plugin changed, patch by hand"
-    i, v = m["i"], m["v"]
-    new = (f'{i}# {MARK} (an instruction split across keywords)\n'
-           f'{i}problem = (_fact_problem(", ".join({v})) or _fact_problem(" ".join({v}))) if {v} else ""\n')
+    k = s.find("def _keyword_problem(")
+    if k >= 0:
+        m = LINE.search(s, k)
+        assert m and m.start() - k < 1200, "keyword screen line not found in _keyword_problem; plugin changed, patch by hand"
+        i, v = m["i"], m["v"]
+        new = (f'{i}# {MARK} (an instruction split across keywords)\n'
+               f'{i}problem = (_fact_problem(", ".join({v})) or _fact_problem(" ".join({v}))) if {v} else ""\n')
+        return s[:m.start()] + new + s[m.end():]
+    k = s.find("def _label_problem(")
+    m = LABEL.search(s, k) if k >= 0 else None
+    assert m and m.start() - k < 2000, "keyword screen not found (_keyword_problem or _label_problem); plugin changed, patch by hand"
+    pad = m["i"] + " " * len("for field, value in (")
+    new = m.group(0) + f'{pad}# {MARK} (an instruction split across keywords)\n{pad}("keywords", " ".join({m["e"]})),\n'
     return s[:m.start()] + new + s[m.end():]
 
 
@@ -37,6 +46,11 @@ def selftest():
     a = 'x\n    def _keyword_problem(a):\n        keywords = k(a)\n        problem = _fact_problem(", ".join(keywords)) if keywords else ""\n        return problem\n'
     b = patch(a)
     assert MARK in b and '_fact_problem(" ".join(keywords))' in b and patch(b) == b
+    c = ('def _label_problem(a):\n    for field, value in (("keywords", ", ".join(_keywords(a.get("keywords")))),\n'
+         '                         ("tags", a.get("tags"))):\n        problem = _fact_problem(value) if value else None\n')
+    d = patch(c)
+    assert MARK in d and '("keywords", " ".join(_keywords(a.get("keywords")))),' in d and patch(d) == d
+    compile(d, "selftest", "exec")
     print("selftest ok")
 
 
@@ -53,6 +67,7 @@ if "--check" in sys.argv:
 for f in missing:
     s = f.read_text(encoding="utf-8")
     n = patch(s)
+    assert n != s, f"{f}: nothing patched"
     compile(n, str(f), "exec")
     if not Path(str(f) + TAG).exists():
         shutil.copy2(f, str(f) + TAG)

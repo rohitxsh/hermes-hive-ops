@@ -33,7 +33,35 @@ NEW = (f'        # {MARK}\n'
        '                for entry in self._entries\n'
        '            )\n')
 
+# v0.23.5+: upstream now benches a credential-wide 429 (spent plan window) itself, but still not a dead credential
+# or a billing exhaustion. Keep its 429 bench and add both back.
+OLD2 = ('        now = time.time()\n'
+        '        with self._lock:\n'
+        '            sole = self._is_sole_credential()\n'
+        '            return any(\n'
+        '                entry.runtime_api_key == token and (\n'
+        '                    model_cooldown_until(entry, model) is not None\n'
+        '                    or (entry.last_error_code == 429 and (_exhausted_until(entry, sole_credential=sole) or 0) > now)\n'
+        '                )\n'
+        '                for entry in self._entries\n'
+        '            )\n')
+NEW2 = (f'        # {MARK}\n'
+        '        from agent.credential_pool import STATUS_DEAD\n'
+        '        now = time.time()\n'
+        '        with self._lock:\n'
+        '            sole = self._is_sole_credential()\n'
+        '            return any(\n'
+        '                entry.runtime_api_key == token and (\n'
+        '                    model_cooldown_until(entry, model) is not None\n'
+        '                    or entry.last_status == STATUS_DEAD\n'
+        '                    or (_exhausted_until(entry, sole_credential=sole) or 0) > now\n'
+        '                )\n'
+        '                for entry in self._entries\n'
+        '            )\n')
+
 s = F.read_text(encoding="utf-8")
+if MARK not in s and s.count(OLD) != 1 and s.count(OLD2) == 1:
+    OLD, NEW = OLD2, NEW2
 # an earlier local install (same method body, no marker) counts as applied
 done = MARK in s or ("entry.last_status == STATUS_DEAD\n" in s and "_exhausted_until(entry, sole_credential" in s)
 if "--check" in sys.argv:
