@@ -86,6 +86,9 @@ use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] 
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
 [ -x "$HOME/.local/bin/hermes-chrome" ] && ! "$HOME/.local/bin/hermes-chrome" --version >/dev/null 2>&1 && p+=("hermes-chrome finds no working Chrome for Testing under ~/.hermes/tools: browser tools, chart PNG export and Flutter web tests fail")
+# kernel faults: a kswapd oops on 28 Nov left a VM degraded for 27 h (writes never reached disk, systemd hung) unnoticed
+k=$(journalctl -k -b 0 --no-pager -o short-iso 2>/dev/null | grep -E "Oops:|BUG:|general protection fault|blocked for more than|Kernel panic" | head -1 | cut -c1-140)
+[ -n "$k" ] && p+=("kernel fault this boot: $k. The kernel may be degraded and writes may not reach disk: run sync now, then reboot gracefully soon")
 # secrets: .env files hold bot tokens and provider keys; an edit tool that rewrites them can reset the mode (29 Nov)
 loose=$(find "$HOME/.hermes" -maxdepth 5 -name .env -type f -perm /077 -not -path "*/hermes-agent/*" -not -path "*/node_modules/*" 2>/dev/null | sed "s#^$HOME#~#" | tr "\n" " ")
 [ -n "$loose" ] && p+=("readable by other users (chmod 600 them): $loose")
