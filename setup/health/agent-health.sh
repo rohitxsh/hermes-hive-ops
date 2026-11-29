@@ -65,6 +65,7 @@ PY
 for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
   [ -f "$f" ] && [ ! -L "$f" ] || continue
   n=$(basename "$f")
+  case "$n" in *.bak*|*.orig|*~) continue;; esac  # backups left beside a fix are not scheduled
   for s in "$HOME"/agents/src/*/"$n" "$HOME"/agents/src/*/"${n%.py}"; do
     [ -f "$s" ] || continue
     case "$n" in *.py) ;; *) [ "$(basename "$s")" = "$n" ] || continue;; esac
