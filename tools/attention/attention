@@ -379,30 +379,79 @@ CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted 
                      r"|\bCI\b.{0,20}\b(?:finish|complete)", re.I)
 
 
+def ci_timestamp(value):
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def ci_finished(prs):
-    """"<pr> hosted checks finished at <head>: ..." for the named open PRs whose every check on the current head has
-    completed (one with no checks, or any still queued or running, doesn't count); None when none has finished."""
+    """All-terminal current-head rollups: (display, evidence keys, last completion)."""
     done = []
+    gh = f"{H}/.local/bin/gh"
     for slug, num in prs:
-        rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
+        rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json",
                       "state,headRefOid,statusCheckRollup"], timeout=60)
         try:
             d = json.loads(js or "{}") if rc == 0 else {}
         except ValueError:
             continue
-        checks = d.get("statusCheckRollup") or []
-        if d.get("state") != "OPEN" or not checks:
+        if not isinstance(d, dict):
+            continue
+        head, checks = d.get("headRefOid"), d.get("statusCheckRollup")
+        if (d.get("state") != "OPEN" or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)):
+            continue
+        if any(not isinstance(c.get(k), (str, type(None))) for c in checks for k in
+               ("status", "conclusion", "state", "detailsUrl", "targetUrl", "name", "context")):
             continue
         states = [(c.get("name") or c.get("context") or "?",
                    (c.get("conclusion") or "").upper() if c.get("__typename") != "StatusContext" else (c.get("state") or "").upper(),
                    (c.get("status") or "COMPLETED").upper()) for c in checks]
         if any(status != "COMPLETED" or concl in ("", "PENDING", "EXPECTED") for _, concl, status in states):
             continue
-        failed = sorted({n for n, concl, _ in states if concl not in ("SUCCESS", "SKIPPED", "NEUTRAL")})
-        passed = sum(1 for _, concl, _ in states if concl == "SUCCESS")
-        done.append(f"{slug}#{num} hosted checks finished at {(d.get('headRefOid') or '')[:7]}: "
-                    + (f"FAILED {', '.join(failed)}" if failed else f"{passed} passed"))
-    return "; ".join(done) or None
+        evidence, times = set(), []
+        for check, (name, conclusion, _) in zip(checks, states):
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            completed = check.get("completedAt")
+            action = re.fullmatch(rf"https://github\.com/{re.escape(slug)}/actions/runs/([1-9]\d*)/job/([1-9]\d*)",
+                                  url, re.I)
+            if action:
+                run_id, job_id = map(int, action.groups())
+                rc, js = run([gh, "api", f"repos/{slug}/actions/jobs/{job_id}"], timeout=15)
+                try:
+                    job = json.loads(js) if rc == 0 else None
+                except ValueError:
+                    job = None
+                attempt = job.get("run_attempt") if isinstance(job, dict) else None
+                if (type(attempt) is not int or attempt < 1 or job.get("id") != job_id or job.get("run_id") != run_id
+                        or job.get("head_sha") != head or job.get("status") != "completed"
+                        or job.get("conclusion") != conclusion.lower()):
+                    break  # don't assign an unverified or changing job to an attempt
+                identity = ("actions", run_id, attempt)
+                completed = job.get("completed_at")
+            else:
+                # Other providers needn't expose an Actions identity. Keep a check-level fallback.
+                identity = ("check", str(num), check.get("__typename"), name, url,
+                            completed or check.get("startedAt"), conclusion)
+            evidence.add(json.dumps((slug.lower(), head, *identity), separators=(",", ":")))
+            times.append(ci_timestamp(completed))
+        else:
+            rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json", "headRefOid,state"], timeout=15)
+            try:
+                current = json.loads(js) if rc == 0 else None
+            except ValueError:
+                current = None
+            if not isinstance(current, dict) or current.get("headRefOid") != head or current.get("state") != "OPEN":
+                continue
+            failed = sorted({n for n, concl, _ in states if concl not in ("SUCCESS", "SKIPPED", "NEUTRAL")})
+            passed = sum(1 for _, concl, _ in states if concl == "SUCCESS")
+            display = (f"{slug}#{num} hosted checks finished at {head[:7]}: "
+                       + (f"FAILED {', '.join(failed)}" if failed else f"{passed} passed"))
+            done.append((display, evidence, max(times) if None not in times else None))
+    return done
 
 
 def pr_approved(slug, num, since, owner):
@@ -624,6 +673,9 @@ def pr_resume():
     done = state.setdefault("pr_resumed", {})
     # an approval is timeless: without this, every re-block of the same card resumes it again (block loop)
     used = state.setdefault("pr_resumed_why", {})
+    # Separate from the periodic alert writer and from the most recent approval/timer reason.
+    ci_seen = load("pr-ci-resumed.json", {})
+    ci_changed = False
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
     limits = load("config.json", {}).get("model_wake_limits", {})
     active = model_slots(c) if limits else {}
@@ -675,18 +727,31 @@ def pr_resume():
         approved = not fb and bool(ok_r)
         why = "; ".join(f"{slug}#{num} {w}" for slug, num, *_, w in (fb or ok_r))
         pending = ", ".join(f"#{num}" for slug, num, ok, _ in results if ok is not True)
-        if not (fb or approved):
-            # a card parked until a PR's hosted checks finish: nothing else wakes it when the run ends
-            ci = ci_finished(prs) if CI_WAIT.search(t["reason"] or "") else None
-            if ci and used.get(t["id"]) != ci:
+        if not (fb or approved) or (approved and used.get(t["id"]) == why):
+            # A previously consumed approval must not mask a new hosted result.
+            records = ci_finished(prs) if CI_WAIT.search(reason) else []
+            already = set(ci_seen.get(t["id"], []))
+            before = set(already)
+            old = used.get(t["id"], "").split("; ") if not already else []
+            park = done.get(t["id"])
+            fresh, keys = [], set()
+            for display, evidence, completed in records:
+                # Seed only matching results known complete before the park consumed by the old watcher.
+                if display in old and isinstance(park, int) and completed is not None and completed < park:
+                    already.update(evidence)
+                elif evidence - already - keys:
+                    fresh.append(display)
+                    keys.update(evidence)
+            if fresh:
+                ci = "; ".join(fresh)
                 rc, out = resume_card(t, f"Resumed automatically: {ci}. Carry on with the step that waited for these checks.")
                 if rc == 0:
-                    done[t["id"]], used[t["id"]] = t["since"], ci
+                    done[t["id"]] = t["since"]
+                    already.update(keys)
                     print(f"🔓 {t['id']} ({t['who']}) resumed: {ci}")
-            continue
-        if approved and used.get(t["id"]) == why:
-            # already woke the card for this exact approval: don't wake it again, but keep checking this park,
-            # so a later approval (a person's review after QA's label) still wakes it
+            if already != before:
+                ci_seen[t["id"]] = sorted(already)
+                ci_changed = True
             continue
         who = implementer(c, t["id"], t["who"])
         if who:   # supported handoff first, so the card resumes with the role that can act on the PR
@@ -708,6 +773,8 @@ def pr_resume():
             done[t["id"]] = t["since"]
             used[t["id"]] = why
             print(f"🔓 {t['id']} ({t['who']}) resumed: {why}")
+    if ci_changed:
+        save("pr-ci-resumed.json", ci_seen)
     save("state.json", state)
 
 
@@ -902,7 +969,7 @@ def selftest():
     g["pr_approved"] = lambda slug, num, since, owner: {"9": (True, "approved in review"), "10": (False, "waiting"),
                                                          "11": (None, "not a pull request"), "12": (False, "waiting"),
                                                          "13": (False, "waiting")}.get(num, (True, "approved in review"))
-    g["ci_finished"] = lambda prs: "o/r#12 hosted checks finished at abc1234: 4 passed" if ("o/r", "12") in prs else None
+    g["ci_finished"] = lambda prs: [("o/r#12 hosted checks finished at abc1234: 4 passed", {"sample-run"}, 10)] if ("o/r", "12") in prs else []
     g["run"] = lambda cmd, **k: (calls.append(cmd[1:]), (0, ""))[1]
     g["resume_card"] = lambda t, reason: (calls.append(("resume", t["id"], t["who"], reason)), (0, ""))[1]
     try:
