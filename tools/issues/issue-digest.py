@@ -220,8 +220,8 @@ DEFAULT_KNOWN = (r"^gateway\.run: --replace target PID [0-9]+ is the host gatewa
                  r"^tools\.checkpoint_manager: Git command (?:failed|skipped): \S*git add -A",
                  # gateway stop/restart teardown race (upstream #94736): Hermes reopens the state.db connection itself
                  r"^hermes_state: state\.db connection for \S+ was closed while a read was still in flight — reopening",
-                 # hosted MCP blips that recover on their own (keepalive reconnect, a 502/503 when closing a session)
-                 r"^tools\.mcp_tool: MCP server .\S+.( keepalive failed, triggering reconnect|: connection marked suspect|: revived)",
+                 # Only the observed Supabase reconnect notices; leave other MCP servers visible.
+                 r"^tools\.mcp_tool: MCP server 'supabase'( keepalive failed, triggering reconnect|: connection marked suspect|: revived)",
                  r"^mcp\.client\.streamable_http: Session termination failed: 50[23]")
 
 
@@ -508,6 +508,12 @@ def selftest():
     assert any(re.search(p, "hermes_state: state.db connection for /h/.hermes/state.db was closed while a read was still in "
                             "flight — reopening (teardown/worker race, #94736)") for p in DEFAULT_KNOWN)
     assert any(re.search(p, "tools.mcp_tool: MCP server 'supabase' keepalive failed, triggering reconnect") for p in DEFAULT_KNOWN)
+    assert not any(re.search(p, "tools.mcp_tool: MCP server 'cloudflare': connection marked suspect "
+                                "(reconnect tore down 1 in-flight call(s))") for p in DEFAULT_KNOWN)
+    assert not any(re.search(p, "tools.mcp_tool: MCP server 'cloudflare' keepalive failed, triggering reconnect "
+                                "(state: connected → degraded): HTTPStatusError: 401 Unauthorized") for p in DEFAULT_KNOWN)
+    assert not any(re.search(p, "tools.mcp_tool: MCP server 'supabase' hit a permanent error, parking without retries")
+                   for p in DEFAULT_KNOWN)
     assert not any(re.search(p, "tools.checkpoint_manager: Git command failed: /usr/bin/git commit -m x") for p in DEFAULT_KNOWN)
     assert normalize("Session 3fa9c1d2e4 paused after 12.5s") == "Session # paused after Ns"
     assert normalize("profile jobs failed") == "profile jobs failed"
