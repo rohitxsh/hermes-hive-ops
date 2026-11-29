@@ -1,0 +1,6 @@
+#!/bin/sh
+# The newest Hermes-managed Chrome for Testing. A Hermes update replaces the chromium-NNNN folder (1208 -> 1248 on 28 Nov),
+# so BROWSER_PATH, PLAYWRIGHT_MCP_EXECUTABLE_PATH and chrome-flutter-test point here instead of at a versioned path.
+c=$(ls -d "$HOME"/.hermes/tools/chromium-*/chrome-linux64/chrome 2>/dev/null | sort -V | tail -1)
+[ -x "$c" ] || { echo "hermes-chrome: no Chrome for Testing under ~/.hermes/tools" >&2; exit 127; }
+exec "$c" "$@"

@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 H = os.path.expanduser("~")
 GH = f"{H}/.local/bin/gh"
@@ -73,8 +74,15 @@ class Fail(Exception):
     """Fail closed: incomplete/inconsistent data; abort before any (further) mutation."""
 
 
+GH_TRANSIENT = re.compile(r"HTTP 50[234]|status code: 50[234]|connection reset by peer|unexpected EOF|i/o timeout|Client\.Timeout")
+
+
 def gh_run(args):
-    r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=120)
+    for delay in (5, 15, None):  # GitHub answers 502/504 now and then; retry reads only, never a mutation
+        r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=120)
+        if not r.returncode or delay is None or not (read_only(args) and GH_TRANSIENT.search(r.stderr or r.stdout)):
+            break
+        time.sleep(delay)
     if r.returncode:
         raise Fail(f"gh {' '.join(args[:3])}: {(r.stderr or r.stdout).strip()[:300]}")
     return r.stdout
@@ -555,6 +563,24 @@ def selftest():
                 pass
     finally:
         LANES.clear(), LANES.update(saved)
+    calls, real_run, real_sleep = [], subprocess.run, time.sleep
+    seq = iter([(1, "gh: HTTP 504"), (0, "{}")])
+
+    def fake_run(argv, **_):
+        rc, out = next(seq)
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, rc, out if not rc else "", out if rc else "")
+    try:
+        subprocess.run, time.sleep = fake_run, lambda _: None
+        assert gh_run(["api", "graphql", "-f", "query=query { viewer { login } }"]) == "{}" and len(calls) == 2
+        calls.clear(); seq = iter([(1, "gh: HTTP 504")])
+        try:
+            gh_run(["api", "graphql", "-f", "query=mutation { x }"])
+            raise AssertionError("a mutation was retried or passed")
+        except Fail:
+            assert len(calls) == 1
+    finally:
+        subprocess.run, time.sleep = real_run, real_sleep
     print("selftest ok")
     return 0
 
