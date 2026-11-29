@@ -21,4 +21,8 @@ if [ -d /etc/needrestart/restart.d ]; then
   sed "s#__HOME__#$HOMEDIR#g" "$HERE/needrestart-hermes.hook" > /etc/needrestart/restart.d/agent-worker@hermes.service
   chmod 755 /etc/needrestart/restart.d/agent-worker@hermes.service
 fi
+# a VM has no firmware for fwupd; its hourly refresh hung in the kernel, piled up unkillable processes and wedged systemd
+if systemd-detect-virt --vm --quiet 2>/dev/null; then
+  systemctl mask fwupd.service fwupd-refresh.service fwupd-refresh.timer >/dev/null 2>&1 || true
+fi
 for s in $SVCS; do systemctl enable --now "agent-worker@$s" && echo "agent-worker@$s: $(systemctl is-active agent-worker@$s)"; done
