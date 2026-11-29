@@ -238,9 +238,10 @@ def cards(conf):
 # Network blips (2026-11-13): retry a gh call only when it is safe to repeat.
 # PRE_SEND errors mean the request never reached GitHub, so any call may be retried;
 # other transient errors are retried only for read-only calls (a write may already have landed).
-GH_PRE_SEND = re.compile(r"dial tcp [^ ]+: (connect: |i/o timeout)|lookup [^ ]+ on [^ ]+: |TLS handshake timeout")
+# "unknown owner type": gh's owner lookup failed (seen with GitHub 5xx), so the item-add/edit itself was never sent
+GH_PRE_SEND = re.compile(r"dial tcp [^ ]+: (connect: |i/o timeout)|lookup [^ ]+ on [^ ]+: |TLS handshake timeout|unknown owner type")
 GH_TRANSIENT = re.compile(r"connection reset by peer|unexpected EOF|i/o timeout|no route to host|connection refused"
-                          r"|Client\.Timeout|timeout awaiting response headers|HTTP 50[234]")
+                          r"|Client\.Timeout|timeout awaiting response headers|HTTP 50[234]|status code: 50[234]")
 GH_READ_VERBS = {("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "list"), ("label", "list"),
                  ("project", "view"), ("project", "field-list"), ("project", "item-list")}
 GH_RETRY_DELAYS = (5, 15)

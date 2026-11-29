@@ -83,6 +83,8 @@ done
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # fast growth is the early warning (the 85% line comes too late): workspace-clean samples disk use every 6 h
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
+# browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
+[ -x "$HOME/.local/bin/hermes-chrome" ] && ! "$HOME/.local/bin/hermes-chrome" --version >/dev/null 2>&1 && p+=("hermes-chrome finds no working Chrome for Testing under ~/.hermes/tools: browser tools, chart PNG export and Flutter web tests fail")
 # second brain
 [ -d "$HOME/brain" ] && { git -C "$HOME/brain" rev-parse >/dev/null 2>&1 || p+=("~/brain exists but is not a git repository"); }
 # document libraries for the docx/xlsx/powerpoint/pdf skills

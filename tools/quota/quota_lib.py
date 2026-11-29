@@ -418,20 +418,34 @@ _BLOCKED = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*\bprovider=(\S+)
                       r"allowed|payment is past due|credit balance is too low)")
 
 
+def _log_tail(path, budget=12_000_000):
+    """Lines of the last `budget` bytes of agent.log and its rotated copies, oldest first. A busy profile writes over a
+    MB an hour and rotates at 5 MB, so agent.log alone often holds less than REJECT_WINDOW (4 h)."""
+    chunks = []
+    for p in [path] + [f"{path}.{i}" for i in range(1, 4)]:
+        try:
+            with open(p, "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                fh.seek(max(0, size - budget))
+                chunks.append(fh.read())
+        except OSError:
+            continue
+        budget -= size
+        if budget <= 0:
+            break
+    return b"".join(reversed(chunks)).decode("utf-8", "replace").splitlines()
+
+
 def recent_failures(home, now=None):
     """{provider: time} of providers Hermes gave up on in this profile within FAIL_WINDOW (from its agent.log).
     A provider that refused the profile's configured model counts for REJECT_WINDOW instead, as if it failed just now:
     its usage reads 0%, so nothing else would show that it can't answer. Changing the model clears it."""
     now = now or time.time()
-    path = os.path.join(home, "logs", "agent.log")
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(path) - 1_000_000))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return {}
+    lines = _log_tail(os.path.join(home, "logs", "agent.log"))
     out, models = {}, None
     for line in lines:
+        if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line:
+            continue
         m = _BLOCKED.match(line)
         if m:  # an account-level refusal (billing): failing for REJECT_WINDOW, whatever model is configured
             t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
@@ -622,6 +636,10 @@ def selftest():
                  "provider=claude-sub base_url=process://x model=m summary=HTTP 403: upstream said: OAuth authentication is "
                  "currently not allowed for this organization.\n")
     assert set(recent_failures(blocked, two_h)) == {"claude-sub"} and not recent_failures(blocked, two_h + REJECT_WINDOW)
+    os.replace(os.path.join(blocked, "logs", "agent.log"), os.path.join(blocked, "logs", "agent.log.2"))
+    with open(os.path.join(blocked, "logs", "agent.log"), "w") as fh:     # rotated away: still counts
+        fh.write("x\n" * 1000)
+    assert set(recent_failures(blocked, two_h)) == {"claude-sub"}
     __import__("shutil").rmtree(blocked)
     pu = profile_usage(home, fake({"claude": ok}))
     assert used_up(pu("openai-codex")) and not used_up(pu("claude-y"))

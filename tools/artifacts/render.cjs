@@ -15,7 +15,7 @@ const PW = [process.env.ARTIFACT_PLAYWRIGHT,
   path.join(os.homedir(), 'agents/src/artifacts/node_modules/playwright-core'),
   path.join(os.homedir(), 'camofox/node_modules/playwright-core')].find(p => p && fs.existsSync(p));
 const CHROME = process.env.ARTIFACT_CHROME ||
-  path.join(os.homedir(), '.hermes/tools/chromium-1208/chrome-linux64/chrome');
+  path.join(os.homedir(), '.local/bin/hermes-chrome');
 
 // Runs in the page. Returns counts so publish-artifact's selftest can check the transform ran.
 function staticPreview(badge) {

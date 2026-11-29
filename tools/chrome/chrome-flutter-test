@@ -1,0 +1,3 @@
+#!/bin/sh
+# Flutter browser tests on these GPU-less VMs: Chrome no longer falls back to software WebGL on its own, and CanvasKit can hang at start (27 Nov).
+exec "$HOME/.local/bin/hermes-chrome" --enable-unsafe-swiftshader "$@"
