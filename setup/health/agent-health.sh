@@ -86,6 +86,14 @@ use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] 
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
 [ -x "$HOME/.local/bin/hermes-chrome" ] && ! "$HOME/.local/bin/hermes-chrome" --version >/dev/null 2>&1 && p+=("hermes-chrome finds no working Chrome for Testing under ~/.hermes/tools: browser tools, chart PNG export and Flutter web tests fail")
+# open decisions: the issue handler adds one entry per blocker and must remove it when done; stale ones hide the live asks
+dec="$HOME/agents/issues/decisions.md"; [ -f "$dec" ] && { d=$(python3 - "$dec" <<'PY'
+import re, sys, time
+cut = time.strftime("%Y-%m-%d", time.localtime(time.time() - 14 * 86400))
+old = sorted(m.group(1) for m in re.finditer(r"(?m)^## (\d{4}-\d\d-\d\d)", open(sys.argv[1]).read()) if m.group(1) < cut)
+print(f"{len(old)} {old[0]}" if old else "")
+PY
+); [ -n "$d" ] && p+=("decisions.md has ${d% *} open entries older than 14 days (oldest ${d#* }): re-check each; move done or superseded ones to ~/agents/issues/decisions-archive.md and keep only live asks"); }
 # second brain
 [ -d "$HOME/brain" ] && { git -C "$HOME/brain" rev-parse >/dev/null 2>&1 || p+=("~/brain exists but is not a git repository"); }
 # document libraries for the docx/xlsx/powerpoint/pdf skills
