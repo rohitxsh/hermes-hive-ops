@@ -89,6 +89,9 @@ wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(
 # kernel faults: a kswapd oops on 28 Nov left a VM degraded for 27 h (writes never reached disk, systemd hung) unnoticed
 k=$(journalctl -k -b 0 --no-pager -o short-iso 2>/dev/null | grep -E "Oops:|BUG:|general protection fault|blocked for more than|Kernel panic" | head -1 | cut -c1-140)
 [ -n "$k" ] && p+=("kernel fault this boot: $k. The kernel may be degraded and writes may not reach disk: run sync now, then reboot gracefully soon")
+# an interrupted interactive plugin update leaves .repin-preview-* in a plugins folder, and Hermes loads it as an extra plugin
+rp=$(find "$HOME/.hermes/plugins" "$HOME"/.hermes/profiles/*/plugins -maxdepth 1 -name ".repin-preview-*" 2>/dev/null | sed "s#^$HOME#~#" | head -3 | tr "\n" " ")
+[ -n "$rp" ] && p+=("leftover plugin update preview loaded as a plugin: $rp(move it out of the plugins folder, then restart idle)")
 # secrets: .env files hold bot tokens and provider keys; an edit tool that rewrites them can reset the mode (29 Nov)
 loose=$(find "$HOME/.hermes" -maxdepth 5 -name .env -type f -perm /077 -not -path "*/hermes-agent/*" -not -path "*/node_modules/*" 2>/dev/null | sed "s#^$HOME#~#" | tr "\n" " ")
 [ -n "$loose" ] && p+=("readable by other users (chmod 600 them): $loose")
