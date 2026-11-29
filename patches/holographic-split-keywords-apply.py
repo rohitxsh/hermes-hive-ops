@@ -51,11 +51,14 @@ def selftest():
     d = patch(c)
     assert MARK in d and '("keywords", " ".join(_keywords(a.get("keywords")))),' in d and patch(d) == d
     compile(d, "selftest", "exec")
+    up = 'def _label_problem(a):\n    """... (issue #152: the commas broke the phrase)."""\n    for field, values in ():\n        pass\n'
+    assert fixed(up)  # upstream's fix: report ok and leave the file alone
     print("selftest ok")
 
 
 def fixed(s):
-    return MARK in s or '_fact_problem(" ".join(' in s  # a hand fix with the same check counts
+    # a hand fix with the same check counts, and so does upstream's own fix (issue #152, released after 0.31.7)
+    return MARK in s or '_fact_problem(" ".join(' in s or "issue #152" in s
 
 
 if "--test" in sys.argv:
