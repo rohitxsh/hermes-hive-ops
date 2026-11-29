@@ -19,7 +19,8 @@ This removes:
 A running card is never touched, and nothing a live process has as its working directory is removed. Evidence lives
 on the card and in GitHub, and Hermes recreates a worktree when a card reopens. Each run also records disk use in
 ~/.local/state/disk-samples; `--growth` prints one warning line when / grew by more than GROWTH_GB (default 10) in
-the last day (the self-check reports it). Prints one summary line when it freed space; `--dry-run` lists what it
+the last day (the self-check reports it). It then runs `hermes pm gc`, which removes the dependency environments
+of old Hermes and plugin versions once nothing has used them for a day. Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
@@ -305,6 +306,14 @@ def main():
             subprocess.run(["git", "-C", os.path.dirname(git), "worktree", "prune"], capture_output=True)
         print(f"{time.strftime('%F %T')} workspace-clean freed {max(freed, 0) / 1e9:.1f} GB ({removed} folders)")
     if "--dry-run" not in sys.argv:
+        # Each Hermes or plugin update leaves its old dependency environments (39 GB after the 28 Nov round); Hermes's
+        # own gc removes generations nothing has used for a day.
+        try:
+            gc = subprocess.run([f"{H}/.local/bin/hermes", "pm", "gc"], capture_output=True, text=True, timeout=1800)
+            if re.search(r"removed [1-9]\d* dependency generations", gc.stdout):
+                print(f"{time.strftime('%F %T')} {gc.stdout.strip().splitlines()[-1]}")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         record_sample(time.time(), used_bytes())
 
 
