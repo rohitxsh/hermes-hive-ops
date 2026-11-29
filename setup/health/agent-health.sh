@@ -99,10 +99,13 @@ loose=$(find "$HOME/.hermes" -maxdepth 5 -name .env -type f -perm /077 -not -pat
 dec="$HOME/agents/issues/decisions.md"; [ -f "$dec" ] && { d=$(python3 - "$dec" <<'PY'
 import re, sys, time
 cut = time.strftime("%Y-%m-%d", time.localtime(time.time() - 14 * 86400))
-old = sorted(m.group(1) for m in re.finditer(r"(?m)^## (\d{4}-\d\d-\d\d)", open(sys.argv[1]).read()) if m.group(1) < cut)
+# an entry's age restarts at its latest "Re-checked YYYY-MM-DD" line, so a live ask can stay without nagging
+secs = re.split(r"(?m)^(?=## )", open(sys.argv[1]).read())
+ages = [max(re.findall(r"(?:^## |[Rr]e-checked )(\d{4}-\d\d-\d\d)", x) or ["9999"]) for x in secs if x.startswith("## ")]
+old = sorted(a for a in ages if a < cut)
 print(f"{len(old)} {old[0]}" if old else "")
 PY
-); [ -n "$d" ] && p+=("decisions.md has ${d% *} open entries older than 14 days (oldest ${d#* }): re-check each; move done or superseded ones to ~/agents/issues/decisions-archive.md and keep only live asks"); }
+); [ -n "$d" ] && p+=("decisions.md has ${d% *} open entries older than 14 days (oldest ${d#* }): re-check each; move done or superseded ones to ~/agents/issues/decisions-archive.md; for one still live add a line 'Re-checked YYYY-MM-DD: <why it stays>'"); }
 # second brain
 [ -d "$HOME/brain" ] && { git -C "$HOME/brain" rev-parse >/dev/null 2>&1 || p+=("~/brain exists but is not a git repository"); }
 # document libraries for the docx/xlsx/powerpoint/pdf skills
