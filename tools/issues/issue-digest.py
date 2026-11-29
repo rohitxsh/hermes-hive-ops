@@ -217,7 +217,12 @@ DEFAULT_KNOWN = (r"^gateway\.run: --replace target PID [0-9]+ is the host gatewa
                  r"^hermes_plugins\.platforms__discord\.adapter: Opus codec not found",
                  # Hermes's optional per-turn file checkpoint failing its `git add -A` (nested repos, files deleted mid-add,
                  # a scratch folder already gone): the turn itself carries on and nothing is lost (both VMs, 2026-11-08..10)
-                 r"^tools\.checkpoint_manager: Git command (?:failed|skipped): \S*git add -A")
+                 r"^tools\.checkpoint_manager: Git command (?:failed|skipped): \S*git add -A",
+                 # gateway stop/restart teardown race (upstream #94736): Hermes reopens the state.db connection itself
+                 r"^hermes_state: state\.db connection for \S+ was closed while a read was still in flight — reopening",
+                 # hosted MCP blips that recover on their own (keepalive reconnect, a 502/503 when closing a session)
+                 r"^tools\.mcp_tool: MCP server .\S+.( keepalive failed, triggering reconnect|: connection marked suspect|: revived)",
+                 r"^mcp\.client\.streamable_http: Session termination failed: 50[23]")
 
 
 def known_patterns():
@@ -500,6 +505,9 @@ def selftest():
     assert any(re.search(p, ck + "unable to stat 'x.tmp': No such file or directory") for p in DEFAULT_KNOWN)
     assert any(re.search(p, ck + "warning: adding embedded git repository: evidence-checkout") for p in DEFAULT_KNOWN)
     assert any(re.search(p, "tools.checkpoint_manager: Git command skipped: git add -A (working directory not found: /x)") for p in DEFAULT_KNOWN)
+    assert any(re.search(p, "hermes_state: state.db connection for /h/.hermes/state.db was closed while a read was still in "
+                            "flight — reopening (teardown/worker race, #94736)") for p in DEFAULT_KNOWN)
+    assert any(re.search(p, "tools.mcp_tool: MCP server 'supabase' keepalive failed, triggering reconnect") for p in DEFAULT_KNOWN)
     assert not any(re.search(p, "tools.checkpoint_manager: Git command failed: /usr/bin/git commit -m x") for p in DEFAULT_KNOWN)
     assert normalize("Session 3fa9c1d2e4 paused after 12.5s") == "Session # paused after Ns"
     assert normalize("profile jobs failed") == "profile jobs failed"
