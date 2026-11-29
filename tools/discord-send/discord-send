@@ -8,13 +8,18 @@ its channel directory, a thread or channel any profile has talked in, or a threa
 
   discord-send --to <channel-or-thread-id> [--file PATH ...] [--message TEXT]   (message from stdin if no --message)
   discord-send --to ... --no-wait     queue and return without waiting
+  discord-send --to ... --resend      send even if the same message went there in the last 30 minutes
   discord-send --selftest
 
 A Markdown attachment (.md) is sent as its formatted PDF (md-pdf) instead, so people get one readable file; if
 rendering fails the .md goes out and the message says so.
 Exit 0 only when the gateway reports the delivery succeeded. Files are copied into ~/agents/delivery/<id>/ first, so a
-worker's scratch folder can disappear afterwards; spool folders older than 14 days are removed."""
+worker's scratch folder can disappear afterwards; spool folders older than 14 days are removed.
+The same message and files to the same target within 30 minutes are not sent again while the earlier send is queued
+or delivered (a caller whose terminal timed out before the result used to resend, posting twice): it prints the
+earlier delivery and exits 0. A failed earlier send can be repeated."""
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -31,6 +36,7 @@ if CALLER == ".hermes":
 HERMES = f"{H}/.local/bin/hermes"
 SPOOL = f"{H}/agents/delivery"
 MAX_FILES, MAX_MB = 10, 24
+DEDUP_SECONDS = 30 * 60
 
 
 def arg_list(name):
@@ -55,6 +61,38 @@ def job_record(name):
         return None
     jobs = d["jobs"] if isinstance(d, dict) else d
     return next((j for j in jobs if j.get("name") == name), None)
+
+
+def fingerprint(to, msg, files):
+    h = hashlib.sha256(f"{to}\0{msg.strip()}".encode())
+    for f in files:
+        with open(f, "rb") as fh:
+            h.update(b"\0" + hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
+def earlier_send(fp, now):
+    """Spool id of a send of the same fingerprint in the last DEDUP_SECONDS that is still queued or was delivered."""
+    try:
+        d = json.load(open(f"{HOME}/cron/jobs.json"))
+        jobs = d["jobs"] if isinstance(d, dict) else d
+    except (OSError, ValueError, KeyError, TypeError):
+        jobs = []
+    for sid in sorted(os.listdir(SPOOL), reverse=True) if os.path.isdir(SPOOL) else []:
+        p = os.path.join(SPOOL, sid)
+        try:
+            if now - os.path.getmtime(p) > DEDUP_SECONDS or open(os.path.join(p, "fingerprint")).read().strip() != fp:
+                continue
+        except OSError:
+            continue
+        j = next((j for j in jobs if str(j.get("name") or "").startswith(f"delivery {sid} ")), None)
+        if j is None:  # the waiting sender removes the job; it keeps the script only when delivery failed
+            if not os.path.exists(f"{HOME}/scripts/delivery-{sid}.sh"):
+                return sid
+            continue
+        if not j.get("last_run_at") or (j.get("last_status") in ("ok", "success") and not j.get("last_delivery_error")):
+            return sid
+    return None
 
 
 def known_targets():
@@ -169,10 +207,18 @@ def main():
             sys.exit(f"discord-send: not a file: {f}")
         if os.path.getsize(f) > MAX_MB * 1024 * 1024:
             sys.exit(f"discord-send: {f} is over {MAX_MB} MB (Discord's upload limit); send a smaller file or a link")
+    fp = fingerprint(to, msg, files)
+    prev = None if "--resend" in sys.argv else earlier_send(fp, time.time())
+    if prev:
+        print(json.dumps({"delivered": "earlier", "duplicate_of": prev, "to": to,
+                          "note": "the same message and files went to this target in the last 30 minutes (queued or "
+                                  "delivered); not sent again. Use --resend to send it anyway."}))
+        return
     cleanup_old()
     jid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     spool = os.path.join(SPOOL, jid)
     os.makedirs(spool, mode=0o700)
+    open(os.path.join(spool, "fingerprint"), "w").write(fp)
     copies = []
     for f in files:
         dst = os.path.join(spool, os.path.basename(f))
@@ -235,6 +281,37 @@ def selftest():
     assert [j["name"] for j in stale_deliveries(jobs, now)] == ["delivery 20261111-0101-aa from x"]
     t = script_text("/x/message.txt", ["/x/a.md", "/x/b.png"])
     assert t.splitlines() == ["#!/bin/sh", "cat '/x/message.txt'", "echo", "echo 'MEDIA:/x/a.md'", "echo 'MEDIA:/x/b.png'"], t
+    global SPOOL, HOME
+    import tempfile
+    saved, tmp = (SPOOL, HOME), tempfile.mkdtemp()
+    try:
+        SPOOL, HOME = f"{tmp}/spool", f"{tmp}/hermes"
+        os.makedirs(f"{HOME}/cron"), os.makedirs(f"{HOME}/scripts")
+        fp = fingerprint("1", "hi\n", [])
+        assert fp == fingerprint("1", "hi", []) and fp != fingerprint("2", "hi", [])
+        jobs = []
+
+        def spool(sid, job=None, script=False):
+            os.makedirs(f"{SPOOL}/{sid}")
+            open(f"{SPOOL}/{sid}/fingerprint", "w").write(fp)
+            if job is not None:
+                jobs.append(dict(job, name=f"delivery {sid} from x"))
+            if script:
+                open(f"{HOME}/scripts/delivery-{sid}.sh", "w").write("")
+            json.dump({"jobs": jobs}, open(f"{HOME}/cron/jobs.json", "w"))
+        spool("a1", script=True)                                     # failed: job removed, script kept
+        assert earlier_send(fp, time.time()) is None
+        spool("a2", {"last_run_at": "x", "last_status": "error"}, script=True)  # failed, job kept
+        assert earlier_send(fp, time.time()) is None
+        spool("a3", {})                                              # queued, not run yet
+        assert earlier_send(fp, time.time()) == "a3"
+        assert earlier_send(fingerprint("1", "other", []), time.time()) is None
+        assert earlier_send(fp, time.time() + DEDUP_SECONDS + 60) is None   # older than the window
+        shutil.rmtree(f"{SPOOL}/a3")
+        spool("a4")                                                  # delivered: job and script removed
+        assert earlier_send(fp, time.time()) == "a4"
+    finally:
+        (SPOOL, HOME), _ = saved, shutil.rmtree(tmp, ignore_errors=True)
     print("selftest ok")
 
 
