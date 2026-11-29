@@ -86,6 +86,9 @@ use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] 
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
 [ -x "$HOME/.local/bin/hermes-chrome" ] && ! "$HOME/.local/bin/hermes-chrome" --version >/dev/null 2>&1 && p+=("hermes-chrome finds no working Chrome for Testing under ~/.hermes/tools: browser tools, chart PNG export and Flutter web tests fail")
+# secrets: .env files hold bot tokens and provider keys; an edit tool that rewrites them can reset the mode (29 Nov)
+loose=$(find "$HOME/.hermes" -maxdepth 5 -name .env -type f -perm /077 -not -path "*/hermes-agent/*" -not -path "*/node_modules/*" 2>/dev/null | sed "s#^$HOME#~#" | tr "\n" " ")
+[ -n "$loose" ] && p+=("readable by other users (chmod 600 them): $loose")
 # open decisions: the issue handler adds one entry per blocker and must remove it when done; stale ones hide the live asks
 dec="$HOME/agents/issues/decisions.md"; [ -f "$dec" ] && { d=$(python3 - "$dec" <<'PY'
 import re, sys, time
