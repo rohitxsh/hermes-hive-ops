@@ -1,0 +1,11 @@
+#!/bin/sh
+# Read-only entry point named in the disk-growth alert (the cleanup itself runs from cron as workspace-clean.py).
+set -eu
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        --dry-run) exec /usr/bin/python3 "$HOME/agents/src/workspace-clean/workspace-clean.py" --dry-run ;;
+        --help|-h) printf '%s\n' 'Usage: workspace-clean --dry-run'; exit 0 ;;
+    esac
+fi
+printf '%s\n' 'Usage: workspace-clean --dry-run (preview only)' >&2
+exit 2
