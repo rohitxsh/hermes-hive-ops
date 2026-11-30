@@ -311,25 +311,31 @@ def route_profile(chat_id: str, thread_id: str, routes) -> str | None:
 
 
 def profile_users(profile: str, root: str | None = None) -> set:
+    """The profile's own .env allowlist: user ids from DISCORD_ALLOWED_USERS and "role:<id>" for DISCORD_ALLOWED_ROLES."""
     home = root or _root()
     p = os.path.join(home if profile == "default" else os.path.join(home, "profiles", profile), ".env")
+    out = set()
     try:
         for line in open(p, encoding="utf-8"):
-            if line.startswith("DISCORD_ALLOWED_USERS="):
-                return {x.strip() for x in line.split("=", 1)[1].strip().strip("'\"").split(",") if x.strip()}
+            for key, prefix in (("DISCORD_ALLOWED_USERS=", ""), ("DISCORD_ALLOWED_ROLES=", "role:")):
+                if line.startswith(key):
+                    out |= {prefix + x.strip() for x in line.split("=", 1)[1].strip().strip("'\"").split(",") if x.strip()}
     except OSError:
         pass
-    return set()
+    return out
 
 
-def guest_block(author: str, chat_id: str, thread_id: str, is_dm: bool, admins: set, routes, users_of) -> str | None:
-    """Why a non-admin's message is dropped, or None. Off when no admins are configured."""
+def guest_block(author: str, chat_id: str, thread_id: str, is_dm: bool, admins: set, routes, users_of,
+                author_roles=()) -> str | None:
+    """Why a non-admin's message is dropped, or None. Off when no admins are configured. A guest gets in by user id
+    or by holding one of the routed profile's allowed roles."""
     if not admins or author in admins:
         return None
     if is_dm:
         return "direct messages to this bot are for its admins only"
     prof = route_profile(chat_id, thread_id, routes)
-    if not prof or author not in users_of(prof):
+    allowed = users_of(prof) if prof else set()
+    if not prof or (author not in allowed and not any(f"role:{r}" in allowed for r in author_roles)):
         return "this user is a guest of another channel"
     return None
 
@@ -343,7 +349,8 @@ def pre_gateway_dispatch(event=None, **kw):
         parent = getattr(ch, "parent_id", None)  # set on threads
         admins, routes = discord_policy()
         why = guest_block(str(getattr(author, "id", "")), str(parent or getattr(ch, "id", "")),
-                          str(getattr(ch, "id", "")) if parent else "", guild is None, admins, routes, profile_users)
+                          str(getattr(ch, "id", "")) if parent else "", guild is None, admins, routes, profile_users,
+                          {str(getattr(r, "id", "")) for r in getattr(author, "roles", None) or []})
         if why:
             return {"action": "skip", "reason": why}
     me = getattr(guild, "me", None)
@@ -466,6 +473,14 @@ def _selftest():
     assert g("7", "20") and g("7", "99") and g("7", "", dm=True)                               # elsewhere and DMs: no
     assert guest_block("7", "99", "", True, set(), routes, users) is None                      # no admins set: off
     assert route_profile("10", "12", routes) == "trading" and route_profile("10", "11", routes) == "research"
+    routes.append({"platform": "discord", "chat_id": "30", "profile": "studio"})        # collaborators by role
+    allow = {"studio": {"1", "role:55"}, "jobs": {"1"}}.get
+    gr = lambda a, c, roles: guest_block(a, c, "", False, {"1"}, routes, lambda p: allow(p) or set(), roles)
+    assert gr("8", "30", {"55"}) is None and gr("8", "30", {"66"}) and gr("8", "20", {"55"})
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(f"{d}/profiles/studio")
+        open(f"{d}/profiles/studio/.env", "w").write("DISCORD_ALLOWED_USERS=1\nDISCORD_ALLOWED_ROLES='55, 56'\n")
+        assert profile_users("studio", d) == {"1", "role:55", "role:56"} and profile_users("none", d) == set()
     print("selftest ok")
 
 
