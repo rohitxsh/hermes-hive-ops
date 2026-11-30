@@ -19,7 +19,13 @@ Workspace (STUDIO_ROOT, default ~/work/studio):
   studioctl frames <clip> [--out PATH]            3x3 contact sheet of a clip, for continuity checks
   studioctl render <idea> <episode>               1080x1920 H.264/AAC final.mp4 from the episode's manifest.json
                                                ({"clips": [...], "voice": path|null, "music": path|null,
-                                                 "captions": .srt|null}); at most RENDER_SLOTS renders at once
+                                                 "captions": .srt|null, "length": "clips"|"voice"}); audio normalised
+                                               to -14 LUFS; at most RENDER_SLOTS renders at once
+  studioctl qc <file> [--max-seconds N]          check a video is ready for review (1080x1920 h264, aac, loudness,
+                                               true peak, length, fast-start)
+  studioctl captions --out x.srt (--words-json words.json | --audio voice.wav) [--max-words 3]
+                                               short caption lines from word timings (any speech-to-text's
+                                               [{start, end, word}], or local faster-whisper if installed)
   studioctl --selftest"""
 import argparse
 import datetime as dt
@@ -38,10 +44,19 @@ import yaml
 KINDS = ("characters", "places", "styles", "music")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 RENDER_SLOTS = 2
+TARGET_LUFS = -14
+# static vs dynamic features (adapted from HKUDS/ViMax, MIT): what never changes is kept apart from what an episode may change
 CARD = """# {slug} ({kind})
 
-## Look
-<faces, build, clothing, colours; what never changes>
+## Static features (never change)
+<face, age, build, skin, hair; concrete and visual: "large brown eyes, short black bob", not "pretty">
+
+## Default outfit and props (an idea or episode may change these; note changes in its continuity.md)
+<clothing with colours, accessories, items carried>
+
+## Reference images
+refs/front.png, refs/side.png, refs/back.png (full body, plain white background; side and back made from the front view),
+plus a few expression close-ups
 
 ## Personality and voice
 Voice id (text-to-speech):
@@ -250,7 +265,20 @@ def render(idea, episode) -> Path:
             die(f"missing file in the manifest: {p}")
     out = root() / "media" / idea / episode / "final.mp4"
     out.parent.mkdir(parents=True, exist_ok=True)
-    total = sum(ffprobe_duration(c) for c in clips)
+    lengths = [ffprobe_duration(c) for c in clips]
+    total = sum(lengths)
+    if man.get("length") == "voice":                          # explainers: the voiceover sets the length, clips loop
+        if not man.get("voice"):
+            die('"length": "voice" needs a voice file in the manifest')
+        total = ffprobe_duration(man["voice"])
+        seq, covered = [], 0.0
+        while covered < total and len(seq) < 60:
+            for c, d in zip(clips, lengths):
+                if covered >= total:
+                    break
+                seq.append(c)
+                covered += d
+        clips = seq
     args, parts = [], []
     for i, c in enumerate(clips):
         args += ["-i", str(c)]
@@ -278,7 +306,10 @@ def render(idea, episode) -> Path:
     elif audio:
         graph += f";[{audio[0][1]}:a]anull[am]"
         alabel = "am"
-    cmd = args + ["-filter_complex", graph, "-map", f"[{vlabel}]"] + (["-map", f"[{alabel}]", "-c:a", "aac"] if alabel else ["-an"])
+    if alabel:                                                # social platforms play at about -14 LUFS; peaks under -1 dBTP
+        graph += f";[{alabel}]loudnorm=I={TARGET_LUFS}:TP=-1.5:LRA=11,aresample=48000[an]"
+        alabel = "an"
+    cmd = args + ["-filter_complex", graph, "-map", f"[{vlabel}]"] + (["-map", f"[{alabel}]", "-c:a", "aac", "-b:a", "192k"] if alabel else ["-an"])
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-t", f"{total:.3f}", "-movflags", "+faststart", str(tmp)]
     slot = _slot()
     try:
@@ -288,6 +319,121 @@ def render(idea, episode) -> Path:
         slot.close()
         for p in (tmp, subs):
             p.unlink(missing_ok=True)
+    return out
+
+
+def _moov_first(path) -> bool:
+    """True when the MP4's moov atom comes before mdat (playback can start before the whole file arrives)."""
+    with open(path, "rb") as f:
+        while True:
+            head = f.read(8)
+            if len(head) < 8:
+                return False
+            size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+            if kind in (b"moov", b"mdat"):
+                return kind == b"moov"
+            if size == 1:
+                size = int.from_bytes(f.read(8), "big") - 8
+            elif size < 8:
+                return False
+            f.seek(size - 8, 1)
+
+
+def qc(path, max_seconds=180) -> list:
+    """Problems that would make a short-form upload look or sound wrong; [] when it's ready for review."""
+    if not Path(path).is_file():
+        die(f"no such file: {path}")
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+                       capture_output=True, text=True)
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        return [f"not a readable video: {r.stderr.strip()[-200:]}"]
+    v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
+    a = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
+    out = []
+    if not v:
+        return ["no video stream"]
+    if (v.get("width"), v.get("height")) != (1080, 1920):
+        out.append(f"frame is {v.get('width')}x{v.get('height')}, not 1080x1920 (9:16)")
+    if v.get("codec_name") != "h264" or v.get("pix_fmt") != "yuv420p":
+        out.append(f"video is {v.get('codec_name')}/{v.get('pix_fmt')}, not h264/yuv420p")
+    num, _, den = (v.get("avg_frame_rate") or "0/1").partition("/")
+    fps = float(num) / float(den or 1) if float(den or 1) else 0
+    if not 23 <= fps <= 61:
+        out.append(f"frame rate {fps:.1f} is outside 24-60")
+    dur = float(info.get("format", {}).get("duration") or 0)
+    if dur < 3:
+        out.append(f"{dur:.1f} s is shorter than 3 s")
+    elif dur > max_seconds:
+        out.append(f"{dur:.1f} s is longer than {max_seconds} s")
+    if not a:
+        out.append("no audio track")
+    else:
+        if a.get("codec_name") != "aac":
+            out.append(f"audio is {a.get('codec_name')}, not aac")
+        e = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0", "-af", "ebur128=peak=true",
+                            "-f", "null", "-"], capture_output=True, text=True).stderr
+        lufs = re.findall(r"I:\s+(-?[\d.]+) LUFS", e)
+        peak = re.findall(r"Peak:\s+(-?[\d.]+|-inf) dBFS", e)
+        if lufs and not TARGET_LUFS - 2 <= float(lufs[-1]) <= TARGET_LUFS + 2:
+            out.append(f"loudness {float(lufs[-1]):.1f} LUFS, aim for {TARGET_LUFS} (re-render normalises it)")
+        if peak and peak[-1] != "-inf" and float(peak[-1]) > -1.0:
+            out.append(f"true peak {float(peak[-1]):.1f} dBTP is above -1 dBTP")
+    if not _moov_first(path):
+        out.append("not fast-start (moov after mdat): re-render with -movflags +faststart")
+    return out
+
+
+def srt_time(t: float) -> str:
+    ms = int(round(t * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def srt_from_words(words, max_words=3, max_gap=0.6) -> str:
+    """Short caption lines from word timings [(start, end, word)]: at most max_words per line, a new line after
+    punctuation or a pause longer than max_gap seconds."""
+    lines, cur = [], []
+    for start, end, word in words:
+        if cur and (len(cur) >= max_words or start - cur[-1][1] > max_gap):
+            lines.append(cur)
+            cur = []
+        cur.append((float(start), float(end), str(word).strip()))
+        if cur[-1][2][-1:] in ",.!?;:":
+            lines.append(cur)
+            cur = []
+    if cur:
+        lines.append(cur)
+    return "".join(f"{i}\n{srt_time(l[0][0])} --> {srt_time(l[-1][1])}\n{' '.join(w for _, _, w in l)}\n\n"
+                   for i, l in enumerate(lines, 1))
+
+
+def captions(out, words_json=None, audio=None, max_words=3, language=None):
+    """Write an .srt from word timings: a JSON list of {start, end, word} from any speech-to-text (fal, ElevenLabs),
+    or, with --audio, from local faster-whisper (whisper-ctranslate2) when it's installed."""
+    if words_json:
+        try:
+            words = [(w["start"], w["end"], w.get("word") or w.get("text")) for w in json.loads(Path(words_json).read_text())]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            die(f"can't read word timings from {words_json}: {e}")
+    elif audio:
+        exe = shutil.which("whisper-ctranslate2")
+        if not exe:
+            die("no local speech-to-text: install whisper-ctranslate2, or get word timings from fal/ElevenLabs "
+                "speech-to-text and pass them with --words-json")
+        tmpd = Path(out).with_suffix(".whisper")
+        tmpd.mkdir(exist_ok=True)
+        cmd = [exe, str(audio), "--model", "small", "--compute_type", "int8", "--word_timestamps", "True",
+               "--output_format", "json", "--output_dir", str(tmpd)] + (["--language", language] if language else [])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        js = next(tmpd.glob("*.json"), None)
+        if r.returncode or not js:
+            die(f"speech-to-text failed: {(r.stderr or r.stdout).strip()[-300:]}")
+        words = [(w["start"], w["end"], w["word"]) for s in json.loads(js.read_text())["segments"] for w in s.get("words", [])]
+        shutil.rmtree(tmpd, ignore_errors=True)
+    else:
+        die("give --words-json or --audio")
+    Path(out).write_text(srt_from_words(words, max_words), encoding="utf-8")
     return out
 
 
@@ -315,7 +461,25 @@ def main(argv):
     p = sub.add_parser("render")
     p.add_argument("idea")
     p.add_argument("episode")
+    p = sub.add_parser("qc")
+    p.add_argument("file")
+    p.add_argument("--max-seconds", type=int, default=180)
+    p = sub.add_parser("captions")
+    p.add_argument("--out", required=True)
+    p.add_argument("--words-json")
+    p.add_argument("--audio")
+    p.add_argument("--max-words", type=int, default=3)
+    p.add_argument("--language")
     a = ap.parse_args(argv)
+    if a.cmd == "qc":
+        problems = qc(a.file, a.max_seconds)
+        if problems:
+            die("not ready:\n- " + "\n- ".join(problems))
+        print("ok: 1080x1920 h264, aac, loudness and peak in range, fast-start")
+        return
+    if a.cmd == "captions":
+        print(captions(a.out, a.words_json, a.audio, a.max_words, a.language))
+        return
     if a.cmd == "init":
         init()
     elif a.cmd == "library":
