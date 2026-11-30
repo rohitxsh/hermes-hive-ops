@@ -1,6 +1,6 @@
 #!/bin/bash
 # Developer tools for coding agents, each verified against its published checksum where one exists:
-#   setup/devtools/install-devtools.sh [claude] [codex] [gh] [flutter] [supabase] [rtk] [context7] [presentations] [android-test] [k6]
+#   setup/devtools/install-devtools.sh [base] [claude] [codex] [gh] [flutter] [supabase] [rtk] [context7] [presentations] [android-test] [k6]
 # Installs into ~/.local/opt with links in ~/.local/bin; no sudo. Sign in to each tool yourself afterwards.
 set -uo pipefail
 OPT=$HOME/.local/opt; BIN=$HOME/.local/bin; mkdir -p "$OPT" "$BIN"
@@ -9,6 +9,17 @@ WANT=" ${*:-claude codex gh} "; want() { case "$WANT" in *" $1 "*) return 0;; es
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cd "$T"
 latest() { curl -fsSL "https://api.github.com/repos/$1/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))'; }
 
+if want base; then echo "== Base command-line tools agents reach for (from the distribution; needs sudo, so printed, not run)"
+  # from 14 days of agent runs on two VMs (30 Nov 2026): sqlite3, psql, fd, uv, pytest, PyMuPDF and friends were missing
+  miss=""
+  for c in sqlite3:sqlite3 rg:ripgrep fdfind:fd-find tree:tree psql:postgresql-client shellcheck:shellcheck yq:yq \
+           pipx:pipx pdfinfo:poppler-utils ffmpeg:ffmpeg; do command -v "${c%%:*}" >/dev/null || miss="$miss ${c#*:}"; done
+  for m in pytest:python3-pytest fitz:python3-fitz bs4:python3-bs4 PIL:python3-pil pandas:python3-pandas \
+           matplotlib:python3-matplotlib yaml:python3-yaml; do /usr/bin/python3 -c "import ${m%%:*}" 2>/dev/null || miss="$miss ${m#*:}"; done
+  [ -n "$miss" ] && echo "  run: sudo apt-get install -y$miss" || echo "  all present"
+  command -v fdfind >/dev/null && ln -sfn "$(command -v fdfind)" "$BIN/fd"
+  command -v uv >/dev/null || { command -v pipx >/dev/null && pipx install uv >/dev/null 2>&1; }; echo "  uv $(uv --version 2>/dev/null)"
+fi
 if want claude; then echo "== Claude Code"
   curl -fsSL https://claude.ai/install.sh -o claude-install.sh && bash claude-install.sh >/dev/null 2>&1; echo "  claude $($BIN/claude --version 2>/dev/null)"; fi
 if want codex; then echo "== Codex CLI"
