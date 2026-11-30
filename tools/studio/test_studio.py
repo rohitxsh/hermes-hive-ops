@@ -92,6 +92,26 @@ class IdeaTests(Base):
         self.fails("prompt", "night-shift", "characters/nobody")
 
 
+class CaptionTests(Base):
+    WORDS = [(0.0, 0.4, "Night"), (0.4, 0.8, "shift,"), (0.8, 1.2, "episode"), (1.3, 1.6, "one."),
+             (3.0, 3.3, "Maya"), (3.3, 3.6, "wakes"), (3.6, 3.9, "up")]
+
+    def test_srt_groups_short_lines(self):
+        srt = studio.srt_from_words(self.WORDS, max_words=3)
+        blocks = [b.split("\n") for b in srt.strip().split("\n\n")]
+        self.assertEqual([b[2] for b in blocks], ["Night shift,", "episode one.", "Maya wakes up"])
+        self.assertEqual(blocks[0][1], "00:00:00,000 --> 00:00:00,800")   # breaks after a comma
+        self.assertEqual(blocks[2][1], "00:00:03,000 --> 00:00:03,900")   # a long pause starts a new line
+
+    def test_captions_from_words_json(self):
+        wj = self.root / "words.json"
+        wj.write_text(json.dumps([{"start": s, "end": e, "word": w} for s, e, w in self.WORDS]))
+        out = self.root / "out.srt"
+        self.run_cli("captions", "--words-json", str(wj), "--out", str(out), "--max-words", "3")
+        self.assertIn("Maya wakes up", out.read_text())
+        self.fails("captions", "--words-json", str(self.root / "missing.json"), "--out", str(out))
+
+
 @unittest.skipUnless(FFMPEG, "ffmpeg not installed")
 class RenderTests(Base):
     def clip(self, name, size, secs=2):
@@ -160,6 +180,31 @@ class RenderTests(Base):
         man_p.write_text(json.dumps(man))
         out = studio.render("night-shift", "01-pilot")
         self.assertAlmostEqual(self.audio_len(out), 3.0, delta=0.3)   # music runs under the whole video, not only the voice
+
+    def test_render_passes_qc(self):                          # loudness-normalised, 1080x1920, aac, faststart
+        self.episode([self.clip("a.mp4", "640x360", 4)], captions=False)
+        out = studio.render("night-shift", "01-pilot")
+        self.assertEqual(studio.qc(str(out)), [])
+        self.run_cli("qc", str(out))
+
+    def test_qc_flags_problems(self):
+        problems = " | ".join(studio.qc(str(self.clip("small.mp4", "640x360", 2))))
+        for want in ("1080x1920", "no audio", "shorter than"):
+            self.assertIn(want, problems)
+        self.assertIn("1080x1920", self.fails("qc", str(self.root / "media/small.mp4")))
+
+    def test_render_length_follows_voice(self):               # clips loop to cover a longer voiceover
+        self.episode([self.clip("a.mp4", "720x1280", 2)], captions=False)
+        man_p = self.root / "ideas/night-shift/episodes/01-pilot/manifest.json"
+        man = json.loads(man_p.read_text())
+        v = self.root / "media/long-voice.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=300:duration=5", str(v)], check=True)
+        man.update(voice=str(v), length="voice")
+        man_p.write_text(json.dumps(man))
+        out = studio.render("night-shift", "01-pilot")
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(out)],
+                                   capture_output=True, text=True).stdout)
+        self.assertAlmostEqual(dur, 5.0, delta=0.3)
 
     def test_render_failure_leaves_no_final(self):
         self.episode([self.clip("a.mp4", "640x360")], voice=False, captions=False)
