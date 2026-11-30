@@ -80,5 +80,28 @@ class KnownTargetsTests(unittest.TestCase):
             self.assertEqual(send.known_targets(), {"200000000000000010"})
 
 
+class ReadabilityTests(unittest.TestCase):
+    def test_untagged_and_owner_messages_pass(self):
+        self.assertEqual(send.readability("Build 12 finished; handoff note on #4."), [])
+        self.assertEqual(send.readability("From Rohit: @here " + "word " * 120), [])
+
+    def test_dense_ask_is_refused(self):
+        msg = ("@here <@200000000000000001> Website sign-in: the engineering handoff on #4 is ready. Please record on #5 "
+               "whether the provider-side control can be qualified before the one-PR fit check. " + "more " * 60 +
+               "\n\ncc: <@200000000000000002> security")
+        p = " | ".join(send.readability(msg))
+        for want in ("words", "handoff", "qualified", "one-pr", "'Ask", "@here"):
+            self.assertIn(want, p)
+
+    def test_good_shape_passes(self):
+        msg = ("Website – sign-in\nAsk (<@200000000000000001>): can you share the test phone number?\n"
+               "Why: the sign-up check needs one.\nIf no answer by Fri: I'll use a dummy number.\n"
+               "Details: handoff on [#4](https://example.com/4), AC3, t_0123abcd, 1,435–1,755 lines.\n"
+               "cc: <@200000000000000002>")
+        self.assertEqual(send.readability(msg), [])
+        self.assertEqual(send.readability("@here Release 1.2 is live for everyone."), [])
+        self.assertEqual(send.readability("FYI <@200000000000000001>: the build is out, nothing needed."), [])
+
+
 if __name__ == "__main__":
     unittest.main()

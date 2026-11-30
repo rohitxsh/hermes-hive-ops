@@ -17,11 +17,14 @@ Exit 0 only when the gateway reports the delivery succeeded. Files are copied in
 worker's scratch folder can disappear afterwards; spool folders older than 14 days are removed.
 The same message and files to the same target within 30 minutes are not sent again while the earlier send is queued
 or delivered (a caller whose terminal timed out before the result used to resend, posting twice): it prints the
-earlier delivery and exits 0. A failed earlier send can be repeated."""
+earlier delivery and exits 0. A failed earlier send can be repeated.
+A message that tags a person or @here must read at a glance (2026-11-30, see readability()): otherwise nothing is sent
+and the reasons are printed, so the agent rewrites it."""
 import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +40,51 @@ HERMES = f"{H}/.local/bin/hermes"
 SPOOL = f"{H}/agents/delivery"
 MAX_FILES, MAX_MB = 10, 24
 DEDUP_SECONDS = 30 * 60
+
+
+HEAD_WORDS = 70
+# agent shorthand people stumble over; matched only above the Details line
+JARGON = re.compile(r"\b(hand-?offs?|qualif\w*|gate[sd]?|gating|acceptance criteri\w*|AC ?\d+|one-PR|fit check|"
+                    r"lanes?|custody|candidates?|intended[- ]target|provider[- ]side|readback|prerequisites?|"
+                    r"t_[0-9a-f]{8})\b", re.I)
+PERSON = re.compile(r"<@!?\d+>")
+BROADCAST = re.compile(r"@(here|everyone)\b|<@&\d+>")
+SHAPE = ("<Project> – <topic>\nAsk (@person): <one question they can answer in a sentence>  (or FYI: when they need "
+         "to do nothing)\nWhy: <one plain sentence>\nIf no answer by <date>: <what you will do>\nDetails: <links, numbers, IDs>")
+
+
+def readability(msg):
+    """Problems that make a message tagging people hard to take in at a glance; [] when fine or nobody is tagged."""
+    lines = msg.strip().splitlines()
+    if not lines or re.match(r"\W*From Rohit\b", lines[0]):   # the owner's own words go out as written
+        return []
+    head = []
+    for line in lines:
+        if re.match(r"\W*Details\b", line, re.I):
+            break
+        head.append(line)
+    tagging = [l for l in head if not re.match(r"\W*cc\b", l, re.I)]
+    people = {m for l in tagging for m in PERSON.findall(l)}
+    broadcast = any(BROADCAST.search(l) for l in tagging)
+    if not people and not broadcast:
+        return []
+    text = "\n".join(head)
+    plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)                 # [label](url) counts as its label
+    plain = re.sub(r"https?://\S+|<@[!&]?\d+>|@here|@everyone", " ", plain)
+    out, words = [], len(plain.split())
+    if words > HEAD_WORDS:
+        out.append(f"the part above the Details line is {words} words; keep it to {HEAD_WORDS} or fewer and move the "
+                   "rest (numbers, IDs, background) under a line that starts with 'Details'")
+    jargon = sorted({m.group(0).lower() for m in JARGON.finditer(plain)})
+    if jargon:
+        out.append("internal words a person may not know: " + ", ".join(jargon) + "; say it in everyday words")
+    ask = re.search(r"^\W*(Ask|FYI)\b", text, re.M | re.I)
+    if people and not ask:
+        out.append("a message that tags a person needs an 'Ask (@person): <one question>' line, or an 'FYI:' line "
+                   "when they need to do nothing")
+    if broadcast and (len(people) == 1 or (ask and ask.group(1).lower() == "ask")):
+        out.append("@here and @everyone are for news the whole team needs; for an ask, tag only the person who has to act")
+    return out
 
 
 def arg_list(name):
@@ -197,6 +245,10 @@ def main():
     files = arg_list("--file")
     if not msg.strip() and not files:
         sys.exit("discord-send: nothing to send")
+    problems = readability(msg)
+    if problems:
+        sys.exit("discord-send: not sent. People read this between other work and must get it at a glance:\n- "
+                 + "\n- ".join(problems) + "\nRewrite it in this shape and send again:\n" + SHAPE)
     if to not in known_targets():
         sys.exit(f"discord-send: {to} is not a channel or thread this gateway knows (directory, conversations, "
                  "Kanban notifications); post there once from Discord or ask the admin")
