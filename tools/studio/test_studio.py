@@ -1,0 +1,173 @@
+"""Self-tests for the studio CLI. Run: python3 -m unittest test_studio -v (ffmpeg tests skip without ffmpeg)."""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LOADER = importlib.machinery.SourceFileLoader("studio_cli", str(HERE / "studio"))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+studio = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(studio)
+FFMPEG = shutil.which("ffmpeg") and shutil.which("ffprobe")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        os.environ["STUDIO_ROOT"] = str(self.root)
+        self.run_cli("init")
+
+    def run_cli(self, *args):
+        return studio.main(list(args))
+
+    def fails(self, *args):
+        with self.assertRaises(SystemExit) as e:
+            self.run_cli(*args)
+        self.assertTrue(str(e.exception.code).startswith("studio:"), e.exception.code)
+        return str(e.exception.code)
+
+
+class LibraryTests(Base):
+    def test_new_and_bump(self):
+        self.run_cli("library", "new", "characters/maya")
+        v1 = self.root / "library/characters/maya/v1"
+        self.assertTrue((v1 / "card.md").exists() and (v1 / "refs").is_dir())
+        self.run_cli("library", "bump", "characters/maya", "darker coat")
+        self.assertTrue((self.root / "library/characters/maya/v2/card.md").exists())
+        self.assertTrue((v1 / "card.md").exists())
+        self.assertIn("characters/maya v2: darker coat", (self.root / "library/CHANGES.md").read_text())
+        self.assertEqual(studio.latest("characters", "maya"), 2)
+
+    def test_bump_missing_item_errors(self):
+        self.assertIn("no such", self.fails("library", "bump", "characters/nobody", "x"))
+        self.assertFalse((self.root / "library/characters/nobody").exists())
+
+    def test_bad_slug_rejected(self):
+        for bad in ("characters/Bad Slug", "characters/../x", "characters/a/b", "props/maya"):
+            self.fails("library", "new", bad)
+        self.fails("idea", "new", "../escape")
+
+
+class IdeaTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_cli("library", "new", "characters/maya")
+        card = self.root / "library/characters/maya/v1/card.md"
+        card.write_text(card.read_text().replace("<one paragraph>", "a woman in a red coat"))
+        self.run_cli("library", "bump", "characters/maya", "blue coat")
+        card2 = self.root / "library/characters/maya/v2/card.md"
+        card2.write_text(card2.read_text().replace("red coat", "blue coat"))
+
+    def test_pin_and_users(self):
+        self.run_cli("idea", "new", "night-shift")
+        self.run_cli("idea", "new", "chai-stories")
+        self.run_cli("idea", "pin", "night-shift", "characters/maya", "1")
+        self.run_cli("idea", "pin", "chai-stories", "characters/maya", "2")
+        self.assertEqual(studio.pins("night-shift"), {"characters/maya": 1})
+        self.assertEqual(studio.users("characters", "maya"), {"chai-stories": 2, "night-shift": 1})
+
+    def test_pin_missing_version_refused(self):
+        self.run_cli("idea", "new", "night-shift")
+        self.fails("idea", "pin", "night-shift", "characters/maya", "9")
+        self.fails("idea", "pin", "no-such-idea", "characters/maya", "1")
+
+    def test_prompt_uses_pinned_version(self):
+        self.run_cli("idea", "new", "night-shift")
+        self.run_cli("idea", "pin", "night-shift", "characters/maya", "1")
+        out = studio.prompt("night-shift", "characters", "maya")
+        self.assertIn("red coat", out)
+        self.assertNotIn("blue coat", out)
+        self.assertIn("/v1/refs", out)
+        self.fails("prompt", "night-shift", "characters/nobody")
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg not installed")
+class RenderTests(Base):
+    def clip(self, name, size, secs=2):
+        p = self.root / "media" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc=size={size}:rate=25:duration={secs}",
+                        "-pix_fmt", "yuv420p", str(p)], check=True)
+        return p
+
+    def episode(self, clips, voice=True, captions=True):
+        self.run_cli("idea", "new", "night-shift")
+        ep = self.root / "ideas/night-shift/episodes/01-pilot"
+        ep.mkdir(parents=True, exist_ok=True)
+        man = {"clips": [str(c) for c in clips], "voice": None, "music": None, "captions": None}
+        if voice:
+            v = self.root / "media/voice.wav"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", str(v)], check=True)
+            man["voice"] = str(v)
+        if captions:
+            s = ep / "captions.srt"
+            s.write_text("1\n00:00:00,000 --> 00:00:02,000\nHello\n\n2\n00:00:02,000 --> 00:00:04,000\nWorld\n")
+            man["captions"] = str(s)
+        (ep / "manifest.json").write_text(json.dumps(man))
+
+    def probe(self, path, entry):
+        return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", entry, "-of", "csv=p=0",
+                               str(path)], capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_render_two_sizes(self):
+        self.episode([self.clip("a.mp4", "640x360"), self.clip("b.mp4", "720x1280")])
+        out = studio.render("night-shift", "01-pilot")
+        self.assertEqual(self.probe(out, "stream=width,height"), "1080,1920")
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(out)],
+                                   capture_output=True, text=True).stdout)
+        self.assertAlmostEqual(dur, 4.0, delta=0.3)
+
+    def test_render_voice_and_music(self):
+        self.episode([self.clip("a.mp4", "720x1280", 3)], captions=False)
+        man_p = self.root / "ideas/night-shift/episodes/01-pilot/manifest.json"
+        man = json.loads(man_p.read_text())
+        m = self.root / "media/music.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=10", str(m)], check=True)
+        man["music"] = str(m)
+        man_p.write_text(json.dumps(man))
+        out = studio.render("night-shift", "01-pilot")
+        streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(out)],
+                                 capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(streams), ["audio", "video"])
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(out)],
+                                   capture_output=True, text=True).stdout)
+        self.assertAlmostEqual(dur, 3.0, delta=0.3)          # the video's length, not the 10 s music
+
+    def test_render_missing_clip_names_it(self):
+        self.episode([self.clip("a.mp4", "640x360"), self.root / "media/missing.mp4"], voice=False, captions=False)
+        self.assertIn("missing.mp4", self.fails("render", "night-shift", "01-pilot"))
+
+    def test_frames_sheet(self):
+        out = studio.frames(str(self.clip("a.mp4", "640x360")))
+        self.assertTrue(Path(out).exists() and Path(out).stat().st_size > 0)
+
+    def test_render_slots(self):
+        self.episode([self.clip("a.mp4", "640x360")], voice=False, captions=False)
+        held = []
+        for i in range(studio.RENDER_SLOTS):
+            f = open(self.root / "media" / f".render-slot-{i}.lock", "w")
+            fcntl.flock(f, fcntl.LOCK_EX)
+            held.append(f)
+        done = threading.Event()
+        threading.Thread(target=lambda: (studio.render("night-shift", "01-pilot"), done.set()), daemon=True).start()
+        time.sleep(1.5)
+        self.assertFalse(done.is_set(), "render ran while every slot was taken")
+        fcntl.flock(held[0], fcntl.LOCK_UN)
+        self.assertTrue(done.wait(60))
+        for f in held:
+            f.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
