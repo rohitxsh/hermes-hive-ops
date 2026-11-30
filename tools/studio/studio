@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""studio (2026-11-30): the workspace behind a short-video studio agent. Several ideas run in parallel while shared
+items (characters, places, styles, music) stay consistent: the library is versioned, and every idea pins the versions
+it uses, so a change made for one idea never changes another until that idea re-pins.
+
+Workspace (STUDIO_ROOT, default ~/work/studio):
+  library/<kind>/<slug>/v<N>/card.md, refs/     kinds: characters, places, styles, music
+  library/CHANGES.md                            one line per new item or version
+  ideas/<slug>/brief.md, pins.yaml, continuity.md, episodes/<episode>/manifest.json
+  media/                                        generated files and renders (keep it out of git)
+
+  studio init
+  studio library new <kind>/<slug>             create v1 from the card template
+  studio library bump <kind>/<slug> "<why>"    copy the latest version to the next one and log why
+  studio library users <kind>/<slug>           which ideas pin which version (show it before approving a change)
+  studio idea new <slug>
+  studio idea pin <slug> <kind>/<item> <N>
+  studio prompt <idea> <kind>/<item>           the pinned card's prompt fragment and reference images
+  studio frames <clip> [--out PATH]            3x3 contact sheet of a clip, for continuity checks
+  studio render <idea> <episode>               1080x1920 H.264/AAC final.mp4 from the episode's manifest.json
+                                               ({"clips": [...], "voice": path|null, "music": path|null,
+                                                 "captions": .srt|null}); at most RENDER_SLOTS renders at once
+  studio --selftest"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import yaml
+
+KINDS = ("characters", "places", "styles", "music")
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+RENDER_SLOTS = 2
+CARD = """# {slug} ({kind})
+
+## Look
+<faces, build, clothing, colours; what never changes>
+
+## Personality and voice
+Voice id (text-to-speech):
+
+## Do's and don'ts
+
+## Prompt fragment
+<one paragraph>
+"""
+BRIEF = """# {slug}
+
+Format: short vertical (9:16)
+Style:
+Posting account: <ask when the idea starts>
+Audience and tone:
+Status: active
+"""
+
+
+def root() -> Path:
+    return Path(os.environ.get("STUDIO_ROOT") or Path.home() / "work/studio")
+
+
+def die(msg):
+    sys.exit(f"studio: {msg}")
+
+
+def slug_ok(s: str) -> str:
+    if not SLUG.match(s or ""):
+        die(f"'{s}' is not a valid name: lowercase letters, digits and dashes, up to 41 characters")
+    return s
+
+
+def item(ref: str):
+    parts = (ref or "").split("/")
+    if len(parts) != 2 or parts[0] not in KINDS:
+        die(f"'{ref}' must be <kind>/<slug> with kind one of {', '.join(KINDS)}")
+    return parts[0], slug_ok(parts[1])
+
+
+def item_dir(kind, slug) -> Path:
+    return root() / "library" / kind / slug
+
+
+def latest(kind, slug) -> int:
+    d = item_dir(kind, slug)
+    return max((int(p.name[1:]) for p in d.glob("v*") if p.is_dir() and p.name[1:].isdigit()), default=0) if d.is_dir() else 0
+
+
+def log(line: str):
+    with open(root() / "library/CHANGES.md", "a", encoding="utf-8") as f:
+        f.write(f"{dt.date.today().isoformat()} {line}\n")
+
+
+def init():
+    r = root()
+    for k in KINDS:
+        (r / "library" / k).mkdir(parents=True, exist_ok=True)
+    for d in ("ideas", "media"):
+        (r / d).mkdir(parents=True, exist_ok=True)
+    ch = r / "library/CHANGES.md"
+    if not ch.exists():
+        ch.write_text("# Library changes\n\n", encoding="utf-8")
+    gi = r / ".gitignore"
+    if not gi.exists() or "media/" not in gi.read_text():
+        with open(gi, "a") as f:
+            f.write("media/\n")
+
+
+def library_new(kind, slug):
+    if latest(kind, slug):
+        die(f"{kind}/{slug} already exists (v{latest(kind, slug)}); use bump for a new version")
+    v1 = item_dir(kind, slug) / "v1"
+    (v1 / "refs").mkdir(parents=True)
+    (v1 / "card.md").write_text(CARD.format(slug=slug, kind=kind), encoding="utf-8")
+    log(f"{kind}/{slug} v1: created")
+    print(v1)
+
+
+def library_bump(kind, slug, why):
+    n = latest(kind, slug)
+    if not n:
+        die(f"no such library item: {kind}/{slug}")
+    if not (why or "").strip():
+        die("say why the new version is needed")
+    new = item_dir(kind, slug) / f"v{n + 1}"
+    shutil.copytree(item_dir(kind, slug) / f"v{n}", new)
+    log(f"{kind}/{slug} v{n + 1}: {' '.join(why.split())}")
+    print(new)
+
+
+def idea_dir(slug, must_exist=True) -> Path:
+    d = root() / "ideas" / slug_ok(slug)
+    if must_exist and not d.is_dir():
+        die(f"no such idea: {slug}")
+    return d
+
+
+def idea_new(slug):
+    d = idea_dir(slug, must_exist=False)
+    if d.exists():
+        die(f"idea {slug} already exists")
+    (d / "episodes").mkdir(parents=True)
+    (d / "brief.md").write_text(BRIEF.format(slug=slug), encoding="utf-8")
+    (d / "pins.yaml").write_text("{}\n", encoding="utf-8")
+    (d / "continuity.md").write_text(f"# {slug}: continuity\n\nOne line per fact, with the episode it comes from.\n",
+                                     encoding="utf-8")
+    print(d)
+
+
+def pins(idea) -> dict:
+    p = idea_dir(idea) / "pins.yaml"
+    return {str(k): int(v) for k, v in (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).items()} if p.exists() else {}
+
+
+def pin(idea, ref, n):
+    kind, slug = item(ref)
+    d = idea_dir(idea)
+    try:
+        n = int(n)
+    except ValueError:
+        die("the version must be a number")
+    if not (item_dir(kind, slug) / f"v{n}").is_dir():
+        die(f"{kind}/{slug} has no v{n} (latest is v{latest(kind, slug)})")
+    p = pins(idea)
+    p[f"{kind}/{slug}"] = n
+    (d / "pins.yaml").write_text(yaml.safe_dump(p, sort_keys=True), encoding="utf-8")
+    print(f"{idea}: {kind}/{slug} -> v{n}")
+
+
+def users(kind, slug) -> dict:
+    out = {}
+    for d in sorted((root() / "ideas").glob("*")):
+        v = pins(d.name).get(f"{kind}/{slug}") if d.is_dir() else None
+        if v:
+            out[d.name] = v
+    return out
+
+
+def prompt(idea, kind, slug) -> str:
+    n = pins(idea).get(f"{kind}/{slug}")
+    if not n:
+        die(f"{idea} doesn't pin {kind}/{slug}; pin a version first (studio idea pin)")
+    v = item_dir(kind, slug) / f"v{n}"
+    card = (v / "card.md").read_text(encoding="utf-8")
+    m = re.search(r"^## Prompt fragment\n(.*?)(?=^## |\Z)", card, re.S | re.M)
+    refs = sorted(p for p in (v / "refs").glob("*") if p.is_file())
+    lines = [(m.group(1).strip() if m else ""), f"refs: {(v / 'refs').resolve()}"] + [str(p.resolve()) for p in refs]
+    return "\n".join(lines)
+
+
+def ffprobe_duration(path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        die(f"can't read the length of {path}: {r.stderr.strip()[-200:]}")
+
+
+def ffmpeg(args):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y"] + args, capture_output=True, text=True)
+    if r.returncode:
+        die(f"ffmpeg failed: {r.stderr.strip()[-400:]}")
+
+
+def frames(clip, out=None) -> str:
+    if not Path(clip).is_file():
+        die(f"no such clip: {clip}")
+    out = out or f"{clip}.frames.png"
+    rate = 9 / max(ffprobe_duration(clip), 0.1)
+    ffmpeg(["-i", str(clip), "-vf", f"fps={rate:.4f},scale=360:-2,tile=3x3", "-frames:v", "1", str(out)])
+    return str(out)
+
+
+def _slot():
+    """Hold one of RENDER_SLOTS lock files for the render; waits while all are taken."""
+    media = root() / "media"
+    media.mkdir(parents=True, exist_ok=True)
+    while True:
+        for i in range(RENDER_SLOTS):
+            f = open(media / f".render-slot-{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except BlockingIOError:
+                f.close()
+        time.sleep(0.5)
+
+
+def _sub_path(p) -> str:
+    return str(Path(p).resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def render(idea, episode) -> Path:
+    ep = idea_dir(idea) / "episodes" / slug_ok(episode)
+    try:
+        man = json.loads((ep / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        die(f"can't read {ep / 'manifest.json'}: {e}")
+    clips = [Path(c) for c in man.get("clips") or []]
+    if not clips:
+        die("the manifest lists no clips")
+    for p in clips + [Path(man[k]) for k in ("voice", "music", "captions") if man.get(k)]:
+        if not p.is_file():
+            die(f"missing file in the manifest: {p}")
+    out = root() / "media" / idea / episode / "final.mp4"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    total = sum(ffprobe_duration(c) for c in clips)
+    args, parts = [], []
+    for i, c in enumerate(clips):
+        args += ["-i", str(c)]
+        parts.append(f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+                     f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]")
+    graph = ";".join(parts) + ";" + "".join(f"[v{i}]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=1:a=0[vc]"
+    vlabel = "vc"
+    if man.get("captions"):
+        graph += f";[vc]subtitles=filename='{_sub_path(man['captions'])}'[vs]"
+        vlabel = "vs"
+    audio = []
+    for key in ("voice", "music"):
+        if man.get(key):
+            audio.append((key, len(clips) + len(audio)))
+            args += ["-i", str(man[key])]
+    alabel = None
+    if len(audio) == 2:
+        graph += f";[{audio[1][1]}:a]volume=0.25[mq];[{audio[0][1]}:a][mq]amix=inputs=2:duration=first[am]"
+        alabel = "am"
+    elif audio:
+        graph += f";[{audio[0][1]}:a]anull[am]"
+        alabel = "am"
+    cmd = args + ["-filter_complex", graph, "-map", f"[{vlabel}]"] + (["-map", f"[{alabel}]", "-c:a", "aac"] if alabel else ["-an"])
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    slot = _slot()
+    try:
+        ffmpeg(cmd)
+    finally:
+        slot.close()
+    return out
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="studio", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init")
+    lib = sub.add_parser("library").add_subparsers(dest="op", required=True)
+    lib.add_parser("new").add_argument("item")
+    b = lib.add_parser("bump")
+    b.add_argument("item")
+    b.add_argument("why")
+    lib.add_parser("users").add_argument("item")
+    idea = sub.add_parser("idea").add_subparsers(dest="op", required=True)
+    idea.add_parser("new").add_argument("slug")
+    p = idea.add_parser("pin")
+    for a in ("slug", "item", "version"):
+        p.add_argument(a)
+    p = sub.add_parser("prompt")
+    p.add_argument("idea")
+    p.add_argument("item")
+    p = sub.add_parser("frames")
+    p.add_argument("clip")
+    p.add_argument("--out")
+    p = sub.add_parser("render")
+    p.add_argument("idea")
+    p.add_argument("episode")
+    a = ap.parse_args(argv)
+    if a.cmd == "init":
+        init()
+    elif a.cmd == "library":
+        kind, slug = item(a.item)
+        if a.op == "new":
+            library_new(kind, slug)
+        elif a.op == "bump":
+            library_bump(kind, slug, a.why)
+        else:
+            if not latest(kind, slug):
+                die(f"no such library item: {kind}/{slug}")
+            for name, v in users(kind, slug).items():
+                print(f"{name}: v{v}")
+    elif a.cmd == "idea":
+        idea_new(a.slug) if a.op == "new" else pin(a.slug, a.item, a.version)
+    elif a.cmd == "prompt":
+        print(prompt(a.idea, *item(a.item)))
+    elif a.cmd == "frames":
+        print(frames(a.clip, a.out))
+    elif a.cmd == "render":
+        print(render(a.idea, a.episode))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        here = Path(__file__).resolve().parent
+        sys.exit(subprocess.run([sys.executable, "-m", "unittest", "-q", "test_studio"], cwd=here).returncode)
+    main(sys.argv[1:])
