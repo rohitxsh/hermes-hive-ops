@@ -264,35 +264,24 @@ def leads_with_other_mention(text: str, bot_id: str, bot_role_ids) -> bool:
     return m.group(2) not in set(bot_role_ids) if m.group(1) == "&" else m.group(2) != str(bot_id)
 
 
-_human_talk: dict = {}   # channel id -> (people in a people-to-people exchange, monotonic expiry)
-TALK_SECONDS = 15 * 60
-
-
-def for_other_people(msg, bot_id: str, bot_role_ids, now: float | None = None) -> bool:
-    """True when a message is for other people (2026-11-30, same logic as leading-mention patch v2): it starts with a
-    mention of someone else, replies to a person, or its author is in a people-to-people exchange in this channel from
-    the last 15 minutes. Mentioning the bot anywhere is for the agent and ends the exchange."""
-    now = time.monotonic() if now is None else now
+def for_other_people(msg, bot_id: str, bot_role_ids) -> bool:
+    """True when a message is for someone else (same logic as leading-mention patch v3, 2026-11-30): its text starts with
+    a mention of someone else (also a bare mention), or it shares files and mentions or replies to a person, not the bot."""
     text = (getattr(msg, "content", "") or "").lstrip(" \t\r\n​‌‍﻿")
     roles = {str(r) for r in bot_role_ids}
-    chan = str(getattr(getattr(msg, "channel", None), "id", ""))
-    author = str(getattr(getattr(msg, "author", None), "id", ""))
-    if re.search(r"<@!?%s>" % re.escape(str(bot_id)), text) or any(f"<@&{r}>" in text for r in roles):
-        _human_talk.pop(chan, None)
-        return False
     if leads_with_other_mention(text, bot_id, roles):
-        people = {author} | set(re.findall(r"<@!?(\d+)>", text))
-    else:
-        ra = getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
-        people = {author, str(ra.id)} if ra is not None and not getattr(ra, "bot", False) and str(ra.id) != author else None
-    prev = _human_talk.get(chan)
-    live = prev[0] if prev and now < prev[1] else set()
-    if people is None and author in live:
-        people = set()
-    if people is None:
+        return True
+    if not getattr(msg, "attachments", None):
         return False
-    _human_talk[chan] = (live | people, now + TALK_SECONDS)
-    return True
+    if re.search(r"<@!?%s>" % re.escape(str(bot_id)), text) or any(f"<@&{r}>" in text for r in roles):
+        return False
+    people = set(re.findall(r"<@!?(\d+)>", text))
+    people |= {str(u.id) for u in getattr(msg, "mentions", None) or [] if not getattr(u, "bot", False)}
+    ra = getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
+    if ra is not None and not getattr(ra, "bot", False):
+        people.add(str(ra.id))
+    people -= {str(bot_id), str(getattr(getattr(msg, "author", None), "id", ""))}
+    return bool(people)
 
 
 # ---- step 2: guests (users in a profile's own allowlist, not admins) only reach that profile's channels ----------------
@@ -361,7 +350,7 @@ def pre_gateway_dispatch(event=None, **kw):
     if me is None or not isinstance(getattr(msg, "content", None), str):
         return None
     if for_other_people(msg, str(me.id), {str(r.id) for r in getattr(me, "roles", None) or []}):
-        return {"action": "skip", "reason": "for other people: starts with a mention of someone else, or part of their exchange"}
+        return {"action": "skip", "reason": "for someone else: starts with their mention, or shares files with them"}
     return None
 
 
@@ -456,20 +445,13 @@ def _selftest():
     from types import SimpleNamespace as N
     me = N(id=111, roles=[N(id=555)])
     ev = lambda content, guild=N(me=me): N(raw_message=N(content=content, guild=guild))
-    H = lambda i, bot=False: N(id=i, bot=bot)
-    m = lambda text, a=1, ch=10, rt=None: N(content=text, channel=N(id=ch), author=H(a),
-                                            reference=N(resolved=N(author=rt)) if rt is not None else None)
-    _human_talk.clear()                                   # "@Alex", then their "Yes": both are for people
-    assert for_other_people(m("<@222>"), "111", {"555"}, 0) and for_other_people(m("Yes", 222), "111", {"555"}, 1)
-    assert for_other_people(m("ok, thanks"), "111", {"555"}, 2)
-    assert not for_other_people(m("what's pending?", 333), "111", {"555"}, 3)
-    assert not for_other_people(m("<@111> now you", 222), "111", {"555"}, 4)            # the bot's mention ends it
-    assert not for_other_people(m("and the PR?", 222), "111", {"555"}, 5)
-    assert for_other_people(m("Ok.", 222, 11, H(1)), "111", {"555"}, 6)                 # a reply to a person
-    assert not for_other_people(m("thanks", 222, 12, H(111, True)), "111", {"555"}, 7)  # a reply to the bot
-    assert for_other_people(m("<@222>", 1, 13), "111", {"555"}, 0)
-    assert not for_other_people(m("Yes", 222, 13), "111", {"555"}, TALK_SECONDS + 1)    # the exchange expired
-    _human_talk.clear()
+    P, B, F = N(id=222, bot=False), N(id=111, bot=True), [N(filename="a.pdf")]
+    m = lambda text, files=(), rt=None, ms=(): N(content=text, author=N(id=1), attachments=list(files), mentions=list(ms),
+                                                reference=N(resolved=N(author=rt)) if rt is not None else None)
+    for msg_, want in [(m("<@222>"), True), (m("Yes", rt=P), False), (m("", F, rt=P), True), (m("here <@222>", F), True),
+                       (m("", F, ms=[P]), True), (m("", F), False), (m("use this", F), False), (m("", F, rt=B), False),
+                       (m("<@111> and <@222>, see this", F), False)]:
+        assert for_other_people(msg_, "111", {"555"}) == want, (msg_.content, want)   # files shared with a person
     assert pre_gateway_dispatch(event=ev("<@222> for you"))["action"] == "skip"
     assert pre_gateway_dispatch(event=ev("<@111> for the bot")) is None
     assert pre_gateway_dispatch(event=ev("<@222> in a DM", guild=None)) is None
