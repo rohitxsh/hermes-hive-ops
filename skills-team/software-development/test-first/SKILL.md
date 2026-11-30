@@ -38,23 +38,23 @@ screen shows, an RPC or RLS policy, a CLI command. Tests live at seams, never ag
 
 ## 3. What a good test looks like
 
-- Describes behavior the caller cares about, named for WHAT happens ("member can book a seat on a slot with free
-  seats"), not HOW.
+- Describes behavior the caller cares about, named for WHAT happens ("a member can borrow a book that has a copy
+  available"), not HOW.
 - Uses only the public interface and survives an internal rewrite.
 - One logical assertion; expected values come from an independent source (a literal, a worked example, the spec).
 
 ```dart
 // GOOD: behavior through the public interface
-test('booking the last free seat marks the slot full', () async {
-  final slot = await slots.create(seats: 1);
-  await bookings.book(slotId: slot.id, memberId: member.id);
-  expect((await slots.get(slot.id)).isFull, isTrue);
+test('borrowing the last copy marks the book unavailable', () async {
+  final book = await books.create(copies: 1);
+  await loans.borrow(bookId: book.id, memberId: member.id);
+  expect((await books.get(book.id)).isAvailable, isFalse);
 });
 
 // BAD: reaches past the interface into the table
-test('book inserts a row', () async {
-  await bookings.book(slotId: slot.id, memberId: member.id);
-  final rows = await db.from('bookings').select().eq('slot_id', slot.id);
+test('borrow inserts a row', () async {
+  await loans.borrow(bookId: book.id, memberId: member.id);
+  final rows = await db.from('loans').select().eq('book_id', book.id);
   expect(rows, isNotEmpty);
 });
 ```
@@ -68,9 +68,9 @@ test('book inserts a row', () async {
 
   ```dart
   // BAD: always agrees with the code
-  expect(fareFor(trip), trip.km * ratePerKm);
+  expect(lateFeeFor(loan), loan.daysLate * feePerDay);
   // GOOD: an independent known value
-  expect(fareFor(Trip(km: 12)), 180);
+  expect(lateFeeFor(Loan(daysLate: 12)), 60);
   ```
 
 - **Horizontal slicing:** all tests first, then all code (see §2).
@@ -82,7 +82,7 @@ test('book inserts a row', () async {
 Mock only at system boundaries you don't control: external APIs (payments, SMS, email), time and randomness, sometimes
 the file system. Prefer a real local or test database (the local Supabase stack) over mocking the database. Don't mock
 your own modules. To make boundaries easy to fake, pass the client in (dependency injection) and give it one method per
-operation (`sendOtp`, `chargeFare`) instead of one generic `request(endpoint, …)`.
+operation (`sendReminder`, `chargeLateFee`) instead of one generic `request(endpoint, …)`.
 
 ## For QA
 
