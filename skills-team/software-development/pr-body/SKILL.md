@@ -43,12 +43,12 @@ widgets, tables and states needed to see the change, and put the visual right af
 - What changes inside an existing shape: a `diff` of that shape (tree, call tree or flow), not of the code.
 
 ```diff
- RideDetailsScreen
-   RideSummaryCard
-+  SeatPicker            # new: choose 1–3 seats
-   BookButton
--    onTap: book(1)
-+    onTap: book(selectedSeats)
+ BookDetailsScreen
+   BookSummaryCard
++  CopyPicker            # new: choose 1–3 copies
+   BorrowButton
+-    onTap: borrow(1)
++    onTap: borrow(selectedCopies)
 ```
 
 ## Evidence
@@ -63,7 +63,7 @@ stays draft.
 - **One-way door:** hard or impossible to undo: data migrations that drop or rewrite data, RLS or permission changes
   already in use, published app builds, emails or messages sent, external accounts or billing. Say what makes it
   one-way and what was done to make it safe (backup, expand–contract migration, feature flag).
-- **Blast radius:** what could break if it's wrong: one screen, all signed-in users, every rider's bookings, CI for
+- **Blast radius:** what could break if it's wrong: one screen, all signed-in users, every member's loans, CI for
   everyone. Name it honestly; a small radius is a reason to merge, not something to hide.
 
 ## When things change
