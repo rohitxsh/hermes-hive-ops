@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""studio (2026-11-30): the workspace behind a short-video studio agent. Several ideas run in parallel while shared
+"""studioctl (2026-11-30): the workspace behind a short-video studio agent. Several ideas run in parallel while shared
 items (characters, places, styles, music) stay consistent: the library is versioned, and every idea pins the versions
 it uses, so a change made for one idea never changes another until that idea re-pins.
 
@@ -9,18 +9,18 @@ Workspace (STUDIO_ROOT, default ~/work/studio):
   ideas/<slug>/brief.md, pins.yaml, continuity.md, episodes/<episode>/manifest.json
   media/                                        generated files and renders (keep it out of git)
 
-  studio init
-  studio library new <kind>/<slug>             create v1 from the card template
-  studio library bump <kind>/<slug> "<why>"    copy the latest version to the next one and log why
-  studio library users <kind>/<slug>           which ideas pin which version (show it before approving a change)
-  studio idea new <slug>
-  studio idea pin <slug> <kind>/<item> <N>
-  studio prompt <idea> <kind>/<item>           the pinned card's prompt fragment and reference images
-  studio frames <clip> [--out PATH]            3x3 contact sheet of a clip, for continuity checks
-  studio render <idea> <episode>               1080x1920 H.264/AAC final.mp4 from the episode's manifest.json
+  studioctl init
+  studioctl library new <kind>/<slug>             create v1 from the card template
+  studioctl library bump <kind>/<slug> "<why>"    copy the latest version to the next one and log why
+  studioctl library users <kind>/<slug>           which ideas pin which version (show it before approving a change)
+  studioctl idea new <slug>
+  studioctl idea pin <slug> <kind>/<item> <N>
+  studioctl prompt <idea> <kind>/<item>           the pinned card's prompt fragment and reference images
+  studioctl frames <clip> [--out PATH]            3x3 contact sheet of a clip, for continuity checks
+  studioctl render <idea> <episode>               1080x1920 H.264/AAC final.mp4 from the episode's manifest.json
                                                ({"clips": [...], "voice": path|null, "music": path|null,
                                                  "captions": .srt|null}); at most RENDER_SLOTS renders at once
-  studio --selftest"""
+  studioctl --selftest"""
 import argparse
 import datetime as dt
 import fcntl
@@ -66,7 +66,7 @@ def root() -> Path:
 
 
 def die(msg):
-    sys.exit(f"studio: {msg}")
+    sys.exit(f"studioctl: {msg}")
 
 
 def slug_ok(s: str) -> str:
@@ -184,7 +184,7 @@ def users(kind, slug) -> dict:
 def prompt(idea, kind, slug) -> str:
     n = pins(idea).get(f"{kind}/{slug}")
     if not n:
-        die(f"{idea} doesn't pin {kind}/{slug}; pin a version first (studio idea pin)")
+        die(f"{idea} doesn't pin {kind}/{slug}; pin a version first (studioctl idea pin)")
     v = item_dir(kind, slug) / f"v{n}"
     card = (v / "card.md").read_text(encoding="utf-8")
     m = re.search(r"^## Prompt fragment\n(.*?)(?=^## |\Z)", card, re.S | re.M)
@@ -258,8 +258,11 @@ def render(idea, episode) -> Path:
                      f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]")
     graph = ";".join(parts) + ";" + "".join(f"[v{i}]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=1:a=0[vc]"
     vlabel = "vc"
+    tmp = out.with_name(f".final-{os.getpid()}.mp4")          # a failed render never leaves a final.mp4 behind
+    subs = out.with_name(f".captions-{os.getpid()}.srt")      # a plain name: quotes in a path break ffmpeg's filter syntax
     if man.get("captions"):
-        graph += f";[vc]subtitles=filename='{_sub_path(man['captions'])}'[vs]"
+        shutil.copyfile(man["captions"], subs)
+        graph += f";[vc]subtitles=filename='{_sub_path(subs)}'[vs]"
         vlabel = "vs"
     audio = []
     for key in ("voice", "music"):
@@ -268,23 +271,28 @@ def render(idea, episode) -> Path:
             args += ["-i", str(man[key])]
     alabel = None
     if len(audio) == 2:
-        graph += f";[{audio[1][1]}:a]volume=0.25[mq];[{audio[0][1]}:a][mq]amix=inputs=2:duration=first[am]"
+        # music runs under the whole video (-t trims it) at a quarter volume; the voice keeps full volume
+        graph += (f";[{audio[1][1]}:a]volume=0.25[mq];[{audio[0][1]}:a][mq]"
+                  "amix=inputs=2:duration=longest:normalize=0[am]")
         alabel = "am"
     elif audio:
         graph += f";[{audio[0][1]}:a]anull[am]"
         alabel = "am"
     cmd = args + ["-filter_complex", graph, "-map", f"[{vlabel}]"] + (["-map", f"[{alabel}]", "-c:a", "aac"] if alabel else ["-an"])
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-t", f"{total:.3f}", "-movflags", "+faststart", str(tmp)]
     slot = _slot()
     try:
         ffmpeg(cmd)
+        os.replace(tmp, out)
     finally:
         slot.close()
+        for p in (tmp, subs):
+            p.unlink(missing_ok=True)
     return out
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="studio", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="studioctl", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     lib = sub.add_parser("library").add_subparsers(dest="op", required=True)
