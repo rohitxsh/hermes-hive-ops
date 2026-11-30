@@ -1,4 +1,4 @@
-"""Self-tests for the studio CLI. Run: python3 -m unittest test_studio -v (ffmpeg tests skip without ffmpeg)."""
+"""Self-tests for the studioctl CLI. Run: python3 -m unittest test_studio -v (ffmpeg tests skip without ffmpeg)."""
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LOADER = importlib.machinery.SourceFileLoader("studio_cli", str(HERE / "studio"))
+LOADER = importlib.machinery.SourceFileLoader("studio_cli", str(HERE / "studioctl"))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 studio = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(studio)
@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
     def fails(self, *args):
         with self.assertRaises(SystemExit) as e:
             self.run_cli(*args)
-        self.assertTrue(str(e.exception.code).startswith("studio:"), e.exception.code)
+        self.assertTrue(str(e.exception.code).startswith("studioctl:"), e.exception.code)
         return str(e.exception.code)
 
 
@@ -144,6 +144,48 @@ class RenderTests(Base):
                                    capture_output=True, text=True).stdout)
         self.assertAlmostEqual(dur, 3.0, delta=0.3)          # the video's length, not the 10 s music
 
+    def audio_len(self, path):
+        return float(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration",
+                                     "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout)
+
+    def test_render_short_voice_keeps_music(self):
+        self.episode([self.clip("a.mp4", "720x1280", 3)], voice=False, captions=False)
+        man_p = self.root / "ideas/night-shift/episodes/01-pilot/manifest.json"
+        man = json.loads(man_p.read_text())
+        for key, secs in (("voice", 1), ("music", 10)):
+            p = self.root / f"media/{key}.wav"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=330:duration={secs}", str(p)],
+                           check=True)
+            man[key] = str(p)
+        man_p.write_text(json.dumps(man))
+        out = studio.render("night-shift", "01-pilot")
+        self.assertAlmostEqual(self.audio_len(out), 3.0, delta=0.3)   # music runs under the whole video, not only the voice
+
+    def test_render_failure_leaves_no_final(self):
+        self.episode([self.clip("a.mp4", "640x360")], voice=False, captions=False)
+        real = studio.ffmpeg
+
+        def broken(args):
+            Path(args[-1]).write_text("half a video")
+            studio.die("ffmpeg failed: boom")
+        studio.ffmpeg = broken
+        try:
+            self.fails("render", "night-shift", "01-pilot")
+        finally:
+            studio.ffmpeg = real
+        out_dir = self.root / "media/night-shift/01-pilot"
+        self.assertEqual([p.name for p in out_dir.iterdir() if p.suffix == ".mp4"], [])
+
+    def test_captions_path_with_apostrophe(self):
+        self.episode([self.clip("a.mp4", "640x360")], voice=False, captions=True)
+        man_p = self.root / "ideas/night-shift/episodes/01-pilot/manifest.json"
+        man = json.loads(man_p.read_text())
+        odd = self.root / "media/it's, odd [v1].srt"
+        shutil.copy(man["captions"], odd)
+        man["captions"] = str(odd)
+        man_p.write_text(json.dumps(man))
+        self.assertTrue(studio.render("night-shift", "01-pilot").exists())
+
     def test_render_missing_clip_names_it(self):
         self.episode([self.clip("a.mp4", "640x360"), self.root / "media/missing.mp4"], voice=False, captions=False)
         self.assertIn("missing.mp4", self.fails("render", "night-shift", "01-pilot"))
@@ -159,14 +201,17 @@ class RenderTests(Base):
             f = open(self.root / "media" / f".render-slot-{i}.lock", "w")
             fcntl.flock(f, fcntl.LOCK_EX)
             held.append(f)
-        done = threading.Event()
-        threading.Thread(target=lambda: (studio.render("night-shift", "01-pilot"), done.set()), daemon=True).start()
-        time.sleep(1.5)
-        self.assertFalse(done.is_set(), "render ran while every slot was taken")
-        fcntl.flock(held[0], fcntl.LOCK_UN)
-        self.assertTrue(done.wait(60))
-        for f in held:
-            f.close()
+        started, done, real = threading.Event(), threading.Event(), studio.ffmpeg
+        studio.ffmpeg = lambda args: (started.set(), real(args))         # records when encoding starts
+        try:
+            threading.Thread(target=lambda: (studio.render("night-shift", "01-pilot"), done.set()), daemon=True).start()
+            self.assertFalse(started.wait(1.5), "ffmpeg started while every render slot was taken")
+            fcntl.flock(held[0], fcntl.LOCK_UN)
+            self.assertTrue(started.wait(10) and done.wait(60))
+        finally:
+            studio.ffmpeg = real
+            for f in held:
+                f.close()
 
 
 if __name__ == "__main__":
