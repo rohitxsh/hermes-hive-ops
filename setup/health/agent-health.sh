@@ -84,6 +84,28 @@ done
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)
 t=$(df --output=pcent /tmp 2>/dev/null | tail -1 | tr -dc 0-9); [ "${t:-0}" -ge 70 ] && p+=("/tmp is ${t}% full (RAM, per-user quota on some VMs): move large scratch to ~/work/tmp")
+# paused jobs: an outage pauses failing jobs and their issues close as "job paused", so nobody resumed them (1 Dec)
+pj=$(python3 - <<'PY'
+import glob, json, os
+H = os.path.expanduser("~")
+ok = set()
+try:
+    ok = {l.split()[0] for l in open(f"{H}/agents/paused-ok.txt") if l.strip() and not l.startswith("#")}
+except OSError:
+    pass
+out = []
+for f in [f"{H}/.hermes/cron/jobs.json"] + glob.glob(f"{H}/.hermes/profiles/*/cron/jobs.json"):
+    try:
+        js = json.load(open(f)); js = js.get("jobs", js) if isinstance(js, dict) else js
+    except (OSError, ValueError):
+        continue
+    for j in js:
+        if j.get("state") == "paused" and j.get("id") not in ok:
+            out.append(f"{f.split('/')[-3].replace('.hermes', 'default')} {j.get('id')} '{(j.get('name') or '')[:40]}'")
+print("; ".join(out))
+PY
+)
+[ -n "$pj" ] && p+=("paused jobs not listed in ~/agents/paused-ok.txt: $pj. Resume each once its cause is fixed, or list it there with the reason")
 # fast growth is the early warning (the 85% line comes too late): workspace-clean samples disk use every 6 h
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
