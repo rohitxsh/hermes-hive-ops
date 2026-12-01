@@ -82,6 +82,8 @@ for b in "$HOME"/.local/bin/*; do
 done
 # disk space
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
+# /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)
+t=$(df --output=pcent /tmp 2>/dev/null | tail -1 | tr -dc 0-9); [ "${t:-0}" -ge 70 ] && p+=("/tmp is ${t}% full (RAM, per-user quota on some VMs): move large scratch to ~/work/tmp")
 # fast growth is the early warning (the 85% line comes too late): workspace-clean samples disk use every 6 h
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
