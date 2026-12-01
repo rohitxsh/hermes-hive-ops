@@ -142,16 +142,22 @@ def in_use():
 FAMILY_ORDER = ("sol", "terra", "astra", "luna")  # replacement preference when the account loses a family
 
 
-def candidates(used, best, listed=None):
-    """{old: new} for used names whose family has a newer listed model. With `listed` (the account's full list), a used
-    model the account no longer lists moves to its family's newest, or, when the whole family is gone, to the first
-    listed family in FAMILY_ORDER (an account that drops sol/astra at a plan change must not leave every job failing)."""
+# Moving off a model the account no longer lists (to an older or weaker one) is OFF by default: the owner prefers the
+# pinned model with work stopped over a weaker free model (1 Dec). Opt in per VM with MODEL_FOLLOW_ALLOW_DOWNGRADE=1.
+ALLOW_DOWNGRADE = os.environ.get("MODEL_FOLLOW_ALLOW_DOWNGRADE") == "1"
+
+
+def candidates(used, best, listed=None, allow_downgrade=None):
+    """{old: new} for used names whose family has a newer listed model. Only with allow_downgrade (and `listed`, the
+    account's full list) does a model the account no longer lists move to its family's newest, or to the first listed
+    family in FAMILY_ORDER."""
+    allow = ALLOW_DOWNGRADE if allow_downgrade is None else allow_downgrade
     out = {}
     for s in used:
         g = GPT.fullmatch(s)
         if g and g[2] in best and gver(best[g[2]]) > gver(s):
             out[s] = best[g[2]]
-        elif g and listed is not None and s not in listed:
+        elif allow and g and listed is not None and s not in listed:
             alt = best.get(g[2]) or next((best[f] for f in FAMILY_ORDER if f in best), None)
             if alt and alt != s:
                 out[s] = alt
@@ -275,10 +281,12 @@ def selftest():
     assert candidates({"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"}, best) == {"gpt-6.1-sol": "gpt-6.2-sol"}
     lunas = ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-reserve"]  # an account that lost sol and astra
     lb = newest_gpt(lunas)
-    assert candidates({"gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-terra"}, lb, set(lunas)) == {
-        "gpt-6.1-sol": "gpt-5.6-terra", "gpt-6-astra": "gpt-5.6-terra"}, candidates({"gpt-6.1-sol", "gpt-6-astra"}, lb, set(lunas))
-    assert candidates({"gpt-6-luna"}, lb, set(lunas)) == {}
-    down = candidates({"gpt-6.1-sol"}, lb, set(lunas))
+    # default: a model the plan no longer lists stays pinned (no weaker stand-in)
+    assert candidates({"gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra"}, lb, set(lunas)) == {}
+    assert candidates({"gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-terra"}, lb, set(lunas), allow_downgrade=True) == {
+        "gpt-6.1-sol": "gpt-5.6-terra", "gpt-6-astra": "gpt-5.6-terra"}
+    assert candidates({"gpt-6-luna"}, lb, set(lunas), allow_downgrade=True) == {}
+    down = candidates({"gpt-6.1-sol"}, lb, set(lunas), allow_downgrade=True)
     assert downgrades(down, set(lunas)) == {"gpt-5.6-terra": "sol"}, downgrades(down, set(lunas))
     full = ["gpt-6.2-sol", "gpt-6-luna"]  # plan renewed: sol is back
     assert restores({"gpt-6-luna": "sol"}, {"gpt-6-luna"}, newest_gpt(full), {}) == {"gpt-6-luna": "gpt-6.2-sol"}
