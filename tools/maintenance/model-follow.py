@@ -139,14 +139,53 @@ def in_use():
     return used
 
 
-def candidates(used, best):
-    """{old: new} for used names whose family has a newer listed model."""
+FAMILY_ORDER = ("sol", "terra", "astra", "luna")  # replacement preference when the account loses a family
+
+
+def candidates(used, best, listed=None):
+    """{old: new} for used names whose family has a newer listed model. With `listed` (the account's full list), a used
+    model the account no longer lists moves to its family's newest, or, when the whole family is gone, to the first
+    listed family in FAMILY_ORDER (an account that drops sol/astra at a plan change must not leave every job failing)."""
     out = {}
     for s in used:
         g = GPT.fullmatch(s)
         if g and g[2] in best and gver(best[g[2]]) > gver(s):
             out[s] = best[g[2]]
+        elif g and listed is not None and s not in listed:
+            alt = best.get(g[2]) or next((best[f] for f in FAMILY_ORDER if f in best), None)
+            if alt and alt != s:
+                out[s] = alt
     return out
+
+
+FALLBACK = f"{H}/.local/state/model-follow-fallback.json"  # {stand-in model: family it replaced}
+
+
+def load_fallback():
+    try:
+        return json.load(open(FALLBACK))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_fallback(d):
+    os.makedirs(os.path.dirname(FALLBACK), exist_ok=True)
+    json.dump(d, open(FALLBACK, "w"), indent=1, sort_keys=True)
+
+
+def downgrades(moves, listed):
+    """{stand-in: original family} for moves made because the account stopped listing the old model's family."""
+    out = {}
+    for old, new in moves.items():
+        go, gn = GPT.fullmatch(old), GPT.fullmatch(new)
+        if go and gn and old not in listed and go[2] != gn[2]:
+            out[new] = go[2]
+    return out
+
+
+def restores(fallback, used, best, moves):
+    """{stand-in: newest of its original family} once that family is listed again."""
+    return {alt: best[fam] for alt, fam in fallback.items() if alt in used and fam in best and alt not in moves}
 
 
 def openai_key():
@@ -234,6 +273,17 @@ def selftest():
     best = newest_gpt(["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-reserve", "codex-auto-review"])
     assert best == {"sol": "gpt-6.2-sol", "astra": "gpt-6.2-astra", "terra": "gpt-6.1-terra"}, best
     assert candidates({"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"}, best) == {"gpt-6.1-sol": "gpt-6.2-sol"}
+    lunas = ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-reserve"]  # an account that lost sol and astra
+    lb = newest_gpt(lunas)
+    assert candidates({"gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-terra"}, lb, set(lunas)) == {
+        "gpt-6.1-sol": "gpt-5.6-terra", "gpt-6-astra": "gpt-5.6-terra"}, candidates({"gpt-6.1-sol", "gpt-6-astra"}, lb, set(lunas))
+    assert candidates({"gpt-6-luna"}, lb, set(lunas)) == {}
+    down = candidates({"gpt-6.1-sol"}, lb, set(lunas))
+    assert downgrades(down, set(lunas)) == {"gpt-5.6-terra": "sol"}, downgrades(down, set(lunas))
+    full = ["gpt-6.2-sol", "gpt-6-luna"]  # plan renewed: sol is back
+    assert restores({"gpt-6-luna": "sol"}, {"gpt-6-luna"}, newest_gpt(full), {}) == {"gpt-6-luna": "gpt-6.2-sol"}
+    assert downgrades({"gpt-6-luna": "gpt-6.2-sol"}, set(full)) == {}  # a restore is not recorded as a downgrade
+    assert restores({"gpt-6-luna": "sol"}, {"gpt-6-luna"}, lb, {}) == {}  # sol still missing: stay
     y = ("model:\n  base_url: x\n  default: gpt-6.1-sol\n  provider: openai-codex\n"
          "fallback_providers:\n- provider: claude-subscription-directsdk-experimental\n  model: claude-opus-5-5[1m]\n"
          "- provider: openai-api\n  model: gpt-6.1-sol\n  key_env: OPENAI_API_KEY\n"
@@ -256,9 +306,16 @@ def main():
     used = in_use()
     found, moves, kept = {}, {}, []
     try:  # Codex: free, from the CLI's cache
-        found["codex"] = candidates(used["codex"], newest_gpt(
-            m.get("slug", "") for m in json.load(open(f"{H}/.codex/models_cache.json")).get("models", [])
-            if m.get("visibility", "list") == "list"))
+        listed = {m.get("slug", "") for m in json.load(open(f"{H}/.codex/models_cache.json")).get("models", [])
+                  if m.get("visibility", "list") == "list"}
+        best = newest_gpt(listed)
+        found["codex"] = candidates(used["codex"], best, listed if listed else None)
+        # Remember family downgrades (a plan change) and undo them once the original family is listed again.
+        fallback = load_fallback()
+        fallback.update(downgrades(found["codex"], listed))
+        found["codex"].update(restores(fallback, used["codex"], best, found["codex"]))
+        if not dry:
+            save_fallback({a: f for a, f in fallback.items() if a in used["codex"] or a in found["codex"].values()})
     except (OSError, ValueError):
         pass
     key = openai_key() if used["openai-api"] else None
