@@ -347,6 +347,10 @@ def release(tid, reason, to=None):
     code = ("import sys; from hermes_cli import kanban_db as kb, kanban_db_connect as kbc\n"
             "with kbc.connect_closing() as c: sys.exit(0 if kb.specify_triage_task(c, sys.argv[1]) else 1)")
     if status_of(tid)[0] == "blocked":   # a block waiting on a question that no longer needs a person
+        # Assign first: unblocking makes the card ready at once and the dispatcher re-claimed it for the old
+        # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
+        if to and status_of(tid)[1] != to:
+            subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
         rc = subprocess.run([hermes, "kanban", "unblock", tid], capture_output=True).returncode
     else:
         rc = subprocess.run([py, "-I", "-c", code, tid]).returncode
