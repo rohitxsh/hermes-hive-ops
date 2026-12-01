@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""quota-switch (2026-12-02): put a fresher subscription provider first when the primary is nearly used up. No LLM.
+
+Hermes falls back only when a provider refuses; this treats a configured threshold (default 95%) of any 5-hour or
+weekly window as the limit instead. For every profile matching ~/.hermes/quota-switch.json {"profiles": ["team-*"],
+"threshold": 95}: when the primary provider (model.provider) is at or over the threshold and a later
+subscription provider in fallback_providers is under it, the two swap places (provider and model). When the original
+primary is under the threshold again, they swap back. API-key providers (no usage windows) are never promoted.
+Run by a no-model scheduled job every 5 minutes; prints one line per change (Hermes posts it).
+  quota-switch            apply   |   quota-switch --dry-run   |   quota-switch --selftest
+"""
+import fnmatch
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
+H = os.path.expanduser("~")
+CONF = f"{H}/.hermes/quota-switch.json"
+STATE = f"{H}/.hermes/quota-switch-state.json"
+
+
+def peak(windows):
+    """Highest use (%) across a provider's windows, or None when unknown."""
+    return max((w["used"] for w in windows), default=None) if windows else None
+
+
+def block(text, key):
+    """(start, end) of a top-level YAML block `key:` (up to the next top-level key)."""
+    m = re.search(rf"(?m)^{key}:[^\n]*\n", text)
+    if not m:
+        return None
+    n = re.search(r"(?m)^\S", text[m.end():])
+    return m.start(), (m.end() + n.start()) if n else len(text)
+
+
+def primary(text):
+    s, e = block(text, "model")
+    b = text[s:e]
+    prov = re.search(r"(?m)^[ \t]+provider:[ \t]*\"?([^\s\"#]+)", b)
+    mod = re.search(r"(?m)^[ \t]+(?:default|model):[ \t]*\"?([^\s\"#]+)", b)
+    return (prov.group(1) if prov else None), (mod.group(1) if mod else None)
+
+
+def fallbacks(text):
+    r = block(text, "fallback_providers")
+    if not r:
+        return []
+    out = []
+    for m in re.finditer(r"(?m)^[ \t]*- provider:[ \t]*([^\s#]+)[ \t]*\n[ \t]+model:[ \t]*([^\s#]+)", text[r[0]:r[1]]):
+        out.append((m.group(1), m.group(2)))
+    return out
+
+
+def swap(text, a, b):
+    """Swap primary (provider, model) a with fallback entry b in config text."""
+    s, e = block(text, "model")
+    mb = text[s:e]
+    mb = re.sub(r"(?m)^([ \t]+provider:[ \t]*)\"?" + re.escape(a[0]) + r"\"?", lambda m: m.group(1) + b[0], mb, count=1)
+    mb = re.sub(r"(?m)^([ \t]+(?:default|model):[ \t]*)\"?" + re.escape(a[1]) + r"\"?", lambda m: m.group(1) + b[1], mb, count=1)
+    text = text[:s] + mb + text[e:]
+    s, e = block(text, "fallback_providers")
+    fb = text[s:e]
+    fb = re.sub(r"(?m)^([ \t]*- provider:[ \t]*)" + re.escape(b[0]) + r"([ \t]*\n[ \t]+model:[ \t]*)" + re.escape(b[1]),
+                lambda m: m.group(1) + a[0] + m.group(2) + a[1], fb, count=1)
+    return text[:s] + fb + text[e:]
+
+
+def decide(text, use, threshold, swapped):
+    """('swap', a, b) | ('back', a, b) | None. use(provider) -> peak % or None (API key / unknown)."""
+    a = primary(text)
+    if swapped:  # a is the stand-in; swap back once the original (now in fallbacks) is under the threshold
+        orig = tuple(swapped["orig"])
+        pe = use(orig[0])
+        if orig in fallbacks(text) and pe is not None and pe < threshold:
+            return ("back", a, orig)
+        return None
+    pa = use(a[0])
+    if pa is None or pa < threshold:
+        return None
+    for b in fallbacks(text):
+        pb = use(b[0])
+        if pb is not None and pb < threshold and b[0] != a[0]:
+            return ("swap", a, b)
+    return None
+
+
+def selftest():
+    cfg = ("model:\n  default: gpt-6.2-sol\n  provider: openai-codex\nother: 1\nfallback_providers:\n"
+           "  - provider: claude-subscription-directsdk-experimental\n    model: claude-opus-5-5[1m]\n"
+           "  - provider: openai-api\n    model: gpt-6.2-sol\n    key_env: OPENAI_API_KEY\nlast: 2\n")
+    assert primary(cfg) == ("openai-codex", "gpt-6.2-sol"), primary(cfg)
+    assert fallbacks(cfg)[0] == ("claude-subscription-directsdk-experimental", "claude-opus-5-5[1m]")
+    use = {"openai-codex": 96.0, "claude-subscription-directsdk-experimental": 40.0, "openai-api": None}.get
+    d = decide(cfg, use, 95, None)
+    assert d and d[0] == "swap", d
+    t = swap(cfg, d[1], d[2])
+    assert primary(t) == ("claude-subscription-directsdk-experimental", "claude-opus-5-5[1m]"), primary(t)
+    assert fallbacks(t)[0] == ("openai-codex", "gpt-6.2-sol") and "other: 1" in t and "last: 2" in t, t
+    assert decide(t, use, 95, {"orig": ["openai-codex", "gpt-6.2-sol"]}) is None       # Codex still at 96%
+    use2 = {"openai-codex": 10.0, "claude-subscription-directsdk-experimental": 97.0}.get
+    d2 = decide(t, use2, 95, {"orig": ["openai-codex", "gpt-6.2-sol"]})
+    assert d2 and d2[0] == "back"
+    assert swap(t, d2[1], d2[2]) == cfg
+    assert decide(cfg, {"openai-codex": 96.0, "claude-subscription-directsdk-experimental": 99.0}.get, 95, None) is None
+    assert decide(cfg, {"openai-codex": 50.0}.get, 95, None) is None
+    print("ok")
+
+
+def main():
+    if "--selftest" in sys.argv:
+        return selftest()
+    try:
+        conf = json.load(open(CONF))
+    except (OSError, ValueError):
+        return  # not configured on this machine
+    import quota_lib as q
+    pats, thr = conf.get("profiles") or [], float(conf.get("threshold", 95))
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    cache = {}
+
+    def use(provider):
+        if provider not in cache:
+            cache[provider] = peak(q.usage(provider)) if provider and (provider == "openai-codex" or q.is_claude(provider)) else None
+        return cache[provider]
+
+    dry = "--dry-run" in sys.argv
+    for name, home in q.profiles():
+        if not any(fnmatch.fnmatch(name, p) for p in pats):
+            continue
+        path = os.path.join(home, "config.yaml")
+        text = open(path).read()
+        d = decide(text, use, thr, state.get(name))
+        if not d:
+            continue
+        kind, a, b = d
+        new = swap(text, a, b)
+        import yaml
+        yaml.safe_load(new)  # never write a config that doesn't parse
+        print(f"{'would ' if dry else ''}{'put' if kind == 'swap' else 'restore'} {b[1]} first in {name} "
+              f"({q.provider_name(a[0])} {'at' if kind == 'swap' else 'back from'} {use(a[0] if kind == 'swap' else b[0]):.0f}%)")
+        if dry:
+            continue
+        open(path, "w").write(new)
+        if kind == "swap":
+            state[name] = {"orig": list(a)}
+        else:
+            state.pop(name, None)
+    if not dry:
+        json.dump(state, open(STATE, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
