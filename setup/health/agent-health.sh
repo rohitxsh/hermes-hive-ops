@@ -60,6 +60,17 @@ for jf in [f"{H}/cron/jobs.json"] + glob.glob(f"{H}/profiles/*/cron/jobs.json"):
                   f"{str(j.get('last_delivery_error') or j.get('last_error') or '')[:200]}")
 PY
 )
+# Supabase connector target (3 Dec 2026): every profile's Supabase MCP project_ref must be the one in
+# ~/agents/supabase-ref.txt (shared beta, the 'dev' branch). On 3 Dec devops' connector pointed at the production
+# branch and a release run reached it; this flags that before anyone uses it.
+if [ -s "$HOME/agents/supabase-ref.txt" ]; then
+  want=$(tr -dc 'a-z' < "$HOME/agents/supabase-ref.txt")
+  for c in "$HOME"/.hermes/config.yaml "$HOME"/.hermes/profiles/*/config.yaml; do
+    for ref in $(grep -o 'mcp\.supabase\.com/mcp?project_ref=[a-z]*' "$c" 2>/dev/null | sed 's/.*=//'); do
+      [ "$ref" = "$want" ] || p+=("Supabase connector in ${c#"$HOME"/} points at project $ref, not the expected $want (~/agents/supabase-ref.txt): fix the project_ref in its mcp url before anyone uses it")
+    done
+  done
+fi
 # scheduled copies: cron runs ~/.hermes/scripts/<name> (and a profile's own scripts/), so a tool updated only in
 # ~/agents/src leaves old code live. Matches <name> or, for <name>.py, ~/agents/src/*/<name> without the extension.
 for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
