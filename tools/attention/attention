@@ -395,7 +395,7 @@ def ci_finished(prs):
     gh = f"{H}/.local/bin/gh"
     for slug, num in prs:
         rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json",
-                      "state,headRefOid,statusCheckRollup"], timeout=60)
+                      "state,isDraft,headRefOid,statusCheckRollup"], timeout=60)
         try:
             d = json.loads(js or "{}") if rc == 0 else {}
         except ValueError:
@@ -425,6 +425,8 @@ def ci_finished(prs):
                    (c.get("status") or "COMPLETED").upper()) for c in checks]
         if any(status != "COMPLETED" or concl in ("", "PENDING", "EXPECTED") for _, concl, status in states):
             continue
+        if d.get("isDraft") is True and all(concl in ("SKIPPED", "NEUTRAL") for _, concl, _ in states):
+            continue  # draft PR: nothing ran, so there is no result to act on (a ready docs-only PR still wakes)
         evidence, times = set(), []
         for check, (name, conclusion, _) in zip(checks, states):
             url = check.get("detailsUrl") or check.get("targetUrl") or ""
