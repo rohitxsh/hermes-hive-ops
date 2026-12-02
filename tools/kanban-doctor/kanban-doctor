@@ -8,7 +8,10 @@
                                      triage uses the same call as pr-resume, blocked uses `hermes kanban unblock`). Released cards go back to the lane they came from; with --to, a card
                                      that lands in review is reopened and handed to PROFILE as a normal run (a QA card
                                      going back to its developer), and any other card is reassigned to PROFILE
-  kanban-doctor handbacks            release every blocked (or loop-held triage) card whose block reason starts "HANDBACK to <profile>: ..." to
+  kanban-doctor provider-retries     release cards the dispatcher gave up on after a provider/subscription error (payment
+                                     past due, quota, rejected credential) once that profile's provider is usable again
+  kanban-doctor handbacks            release blocked cards and unambiguous ordinary-phase loop-held cards whose
+                                     current block reason starts "HANDBACK to <profile>: ..." to
                                      that profile as a normal run (a reviewer returning work without the admin; run by a
                                      no-model scheduled job every few minutes). The profile must exist and not be default.
   kanban-doctor --selftest
@@ -21,8 +24,10 @@ a day, so the agent re-checks whether the question was answered or became unnece
 created it. Whether a listed card really waits on a person is the agent's call.
 """
 import glob
+from contextlib import closing
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -322,23 +327,61 @@ def parse_handback(reason):
 
 
 def handbacks(db):
-    """[(card, profile, text)] for blocked cards whose latest block asks for a handback to an existing profile, and for
-    triage cards parked by Hermes's block-loop guard on such a handback (a second HANDBACK on one card trips it, 2 Dec)."""
-    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
-    rows = c.execute("""select t.id, e.payload from tasks t join task_events e on e.id = (select max(id) from task_events
-                        where task_id = t.id and kind in ('blocked', 'block_loop_detected'))
-                        where (t.status = 'blocked' and e.kind = 'blocked')
-                           or (t.status = 'triage' and e.kind = 'block_loop_detected')""").fetchall()
-    c.close()
+    """Existing blocked handbacks plus current, idle ordinary-phase loop handbacks."""
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as c:
+        has_checkpoints = c.execute("select 1 from sqlite_master where name='task_human_approvals' and type='table'").fetchone()
+        checkpoint = ("not exists (select 1 from task_human_approvals a where a.task_id=t.id and a.state='pending')"
+                      if has_checkpoints else "1")
+        rows = c.execute(f"""select t.id, t.status, e.payload from tasks t join task_events e on e.id =
+            (select max(id) from task_events where task_id=t.id and kind in ('blocked','block_loop_detected'))
+            where (t.status='blocked' and e.kind='blocked')
+              or (t.status='triage' and e.kind='block_loop_detected' and {LOOP_HELD}
+                  and t.current_run_id is null and t.claim_lock is null and t.worker_pid is null and {checkpoint}
+                  and not exists (select 1 from task_comments m where m.task_id=t.id and m.created_at>e.created_at)
+                  and not exists (select 1 from task_comments m where m.task_id=t.id and m.created_at=e.created_at
+                                  and m.author in ('default', ?) ))""", (pm_author(),)).fetchall()
     out = []
-    for tid, payload in rows:
+    for tid, status, payload in rows:
         try:
-            hb = parse_handback(json.loads(payload or "{}").get("reason"))
+            event = json.loads(payload or "{}")
         except ValueError:
-            hb = None
-        if hb and hb[0] != "default" and os.path.isdir(f"{H}/.hermes/profiles/{hb[0]}"):
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get('reason'), str):
+            continue
+        if status == 'triage' and event.get('source_status') != 'ready':
+            continue  # a reviewer must not dispatch under the implementer's name
+        hb = parse_handback(event['reason'])
+        if hb and hb[1] and hb[0] != "default" and os.path.isdir(f"{H}/.hermes/profiles/{hb[0]}"):
             out.append((tid, hb[0], hb[1]))
     return out
+
+
+def release_ready_loop(tid, to, text):
+    """No assignment event before native specification: the gateway watches assignments."""
+    if status_of(tid)[0] != 'triage' or (tid, to, text) not in handbacks(DB):
+        return
+    hermes = f"{H}/.local/bin/hermes"
+    runtime = json.loads(subprocess.check_output([hermes, '--print-runtime-command'], text=True))
+    entry = "runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)"
+    if not runtime[-1].endswith(entry):
+        sys.exit('kanban-doctor: cannot verify managed CLI entry for loop handback')
+    dispatch = f"runpy.run_path({os.path.abspath(__file__)!r}, run_name='__main__')"
+    runtime[-1] = runtime[-1][:-len(entry)] + dispatch
+    if subprocess.run(runtime + ['--ordinary-loop-handback', tid, to, text]).returncode:
+        sys.exit(f'kanban-doctor: loop handback {tid} refused')
+    if subprocess.run([hermes, 'kanban', 'comment', tid, f'Handback to {to} (no-model sweep): {text[:500]}'], capture_output=True).returncode:
+        sys.exit(f'kanban-doctor: released {tid}, but could not record the handback comment')
+    print(f"released {tid} to {to} ({' '.join(status_of(tid))})")
+
+
+def specify_ordinary_loop(tid, to, text):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    if status_of(tid)[0] != 'triage' or (tid, to, text) not in handbacks(DB):
+        return False
+    with kbc.connect_closing(Path(DB)) as c:
+        if kb._resume_status_from_events(c, tid) != 'ready':
+            return False
+        return kb.specify_triage_task(c, tid, assignee=to)
 
 
 def release(tid, reason, to=None):
@@ -349,11 +392,11 @@ def release(tid, reason, to=None):
     py = json.load(open(f))["packages"]["venv"]["environment"] + "/bin/python"
     code = ("import sys; from hermes_cli import kanban_db as kb, kanban_db_connect as kbc\n"
             "with kbc.connect_closing() as c: sys.exit(0 if kb.specify_triage_task(c, sys.argv[1]) else 1)")
-    # Assign first: releasing makes the card ready at once and the dispatcher re-claimed it for the old
-    # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
-    if to and status_of(tid)[1] != to:
-        subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
     if status_of(tid)[0] == "blocked":   # a block waiting on a question that no longer needs a person
+        # Assign first: unblocking makes the card ready at once and the dispatcher re-claimed it for the old
+        # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
+        if to and status_of(tid)[1] != to:
+            subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
         rc = subprocess.run([hermes, "kanban", "unblock", tid], capture_output=True).returncode
     else:
         rc = subprocess.run([py, "-I", "-c", code, tid]).returncode
@@ -362,35 +405,77 @@ def release(tid, reason, to=None):
     for step in after_release(*status_of(tid), to):
         args = [hermes, "kanban", step[0], tid] + step[1:]
         if subprocess.run(args, capture_output=True).returncode:
-            if to and status_of(tid) == ("running", to):  # the dispatcher already started it for `to`: done
-                break
             sys.exit(f"kanban-doctor: released {tid}, but `{' '.join(args[1:])}` failed: fix it by hand")
     print(f"released {tid}" + (f" to {to} ({' '.join(status_of(tid))})" if to else ""))
 
 
+PROVIDER_ERROR = re.compile(r"terminal.provider|exit 78|past due|payment|quota|usage limit|rate.limit|credential or model|not allowed for this organization", re.I)
+
+
+def provider_blocked(db, now, min_age=15 * 60):
+    """[(card, assignee, age_s)] for blocked cards whose latest lifecycle event is a dispatcher give-up on a provider error.
+    A lapsed subscription (30 Nov) left such cards blocked for days: nothing retried them once the provider was back."""
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    rows = c.execute("""select t.id, coalesce(t.assignee, ''), e.created_at, e.payload from tasks t join task_events e on e.id =
+                        (select max(id) from task_events where task_id = t.id and kind in ('gave_up', 'blocked', 'unblocked', 'claimed'))
+                        where t.status = 'blocked' and e.kind = 'gave_up'""").fetchall()
+    c.close()
+    return [(tid, who, now - at) for tid, who, at, payload in rows
+            if now - at >= min_age and PROVIDER_ERROR.search(payload or "")]
+
+
+def provider_usable(profile):
+    """True/False when the profile's primary provider has readable usage (under 95%), None when it can't be told."""
+    sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
+    try:
+        import quota_lib as q
+        prov = (q.load_config(q.profile_home(profile)).get("model") or {}).get("provider")
+        if not prov or not (prov == "openai-codex" or q.is_claude(prov)):
+            return None
+        w = q.usage(prov, fresh=True)
+        return None if not w else max(x["used"] for x in w) < 95
+    except Exception:
+        return None
+
+
 def selftest():
     import tempfile
+    global H
     assert parse_handback("HANDBACK to app-dev: fix the cold restart") == ("app-dev", "fix the cold restart")
     assert parse_handback("handback to App-Dev:x") == ("app-dev", "x")
     assert parse_handback("waiting on a person; HANDBACK to app-dev: x") is None  # must lead the reason
     assert parse_handback(None) is None
     with tempfile.TemporaryDirectory() as d:
-        db = f"{d}/h.db"
+        db = f"{d}/p.db"
         c = sqlite3.connect(db)
-        c.executescript("""create table tasks (id, status); create table task_events (id integer primary key, task_id, kind, payload);
-            insert into tasks values ('x', 'triage'), ('y', 'triage'), ('z', 'blocked'), ('w', 'triage');
-            insert into task_events (task_id, kind, payload) values
-              ('x', 'block_loop_detected', '{"reason": "HANDBACK to default: pass"}'),
-              ('y', 'block_loop_detected', '{"reason": "same block"}'),
-              ('z', 'blocked', '{"reason": "HANDBACK to default: fix"}'),
-              ('w', 'blocked', '{"reason": "HANDBACK to default: old"}'), ('w', 'block_loop_detected', '{"reason": "other"}');""")
+        c.executescript("""create table tasks (id, status, assignee); create table task_events (id integer primary key, task_id, kind, created_at, payload);
+            insert into tasks values ('a', 'blocked', 'dev'), ('b', 'blocked', 'dev'), ('c', 'blocked', 'dev'), ('d', 'blocked', 'dev'), ('e', 'ready', 'dev');
+            insert into task_events (task_id, kind, created_at, payload) values
+              ('a', 'gave_up', 0, '{"error": "exited on a terminal provider error (exit 78): payment is past due"}'),
+              ('b', 'gave_up', 0, '{"error": "tests failed"}'),
+              ('c', 'gave_up', 0, '{"error": "terminal provider"}'), ('c', 'blocked', 10, '{"reason": "asked a person"}'),
+              ('d', 'gave_up', 9990, '{"error": "usage limit reached"}'),
+              ('e', 'gave_up', 0, '{"error": "quota"}');""")
         c.commit(); c.close()
-        global H
+        got = provider_blocked(db, 10000)
+        assert [x[0] for x in got] == ["a"], got   # b: not a provider error; c: re-blocked since; d: too fresh; e: not blocked
+    with tempfile.TemporaryDirectory() as d:
+        db = f'{d}/handbacks.db'
+        with closing(sqlite3.connect(db)) as c:
+            c.executescript('''create table tasks(id,status,current_run_id,claim_lock,worker_pid);
+                create table task_events(id integer primary key,task_id,kind,payload,created_at);
+                create table task_comments(task_id,author,created_at);
+                insert into tasks values ('a','triage',null,null,null),('b','triage',null,null,null),('c','blocked',null,null,null);
+                insert into task_events(task_id,kind,payload,created_at) values
+                  ('a','block_loop_detected','{"source_status":"ready","reason":"HANDBACK to dev: fix"}',1),
+                  ('b','block_loop_detected','{"source_status":"review","reason":"HANDBACK to dev: pass"}',1),
+                  ('c','blocked','{"source_status":"review","reason":"HANDBACK to dev: pass"}',1);''')
+        os.makedirs(f'{d}/.hermes/profiles/dev')
         h0, H = H, d
-        os.makedirs(f"{d}/.hermes/profiles/qa")
-        c = sqlite3.connect(db); c.execute("update task_events set payload = replace(payload, 'to default', 'to qa')"); c.commit(); c.close()
-        got = sorted(handbacks(db)); H = h0
-        assert got == [("x", "qa", "pass"), ("z", "qa", "fix")], got
+        try:
+            assert sorted(handbacks(db)) == [('a','dev','fix'), ('c','dev','pass')]
+        finally:
+            H = h0
     with tempfile.TemporaryDirectory() as d:
         db = f"{d}/k.db"
         c = sqlite3.connect(db)
@@ -538,12 +623,28 @@ if __name__ == "__main__":
         to = a[a.index("--to") + 1] if "--to" in a and a.index("--to") + 1 < len(a) else None
         words = [w for i, w in enumerate(a[2:], 2) if w != "--to" and (i == 0 or a[i - 1] != "--to")]
         release(a[1], " ".join(words), to)
+    elif a == ["provider-retries"]:
+        for tid, who, age in (provider_blocked(DB, time.time()) if os.path.exists(DB) else []):
+            ok = provider_usable(who)
+            if ok is False or (ok is None and age < 3600):
+                continue   # still at or over the limit, or unknown and blocked less than an hour: next sweep
+            try:
+                release(tid, "Resumed (no-model sweep): this card stopped on a provider or subscription error and the provider "
+                             "is usable again. Carry on from where it stopped.")
+            except SystemExit as e:
+                print(f"kanban-doctor: provider retry {tid} failed: {e}", file=sys.stderr)
     elif a == ["handbacks"]:
         for tid, to, text in (handbacks(DB) if os.path.exists(DB) else []):
             try:
-                release(tid, f"Handback to {to} (no-model sweep): {text[:500]}", to)
+                status = status_of(tid)[0]
+                if status == 'triage':
+                    release_ready_loop(tid, to, text)
+                elif status == 'blocked':
+                    release(tid, f"Handback to {to} (no-model sweep): {text[:500]}", to)
             except SystemExit as e:  # one bad card must not stop the others
                 print(f"kanban-doctor: handback {tid} -> {to} failed: {e}", file=sys.stderr)
+    elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
+        sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
     elif not a:
         rows = candidates(DB, time.time(), diagnostics()) if os.path.exists(DB) else []
         print("\n".join(rows) if rows else "no stuck-looking cards")
