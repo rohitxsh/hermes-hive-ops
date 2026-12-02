@@ -407,6 +407,17 @@ def ci_finished(prs):
         if any(not isinstance(c.get(k), (str, type(None))) for c in checks for k in
                ("status", "conclusion", "state", "detailsUrl", "targetUrl", "name", "context")):
             continue
+        # A skipped standalone CodeSmith Proof is PR tracking, not a hosted run.
+        # Do not let it supply the only completion or a new deduplication key.
+        checks = [c for c in checks if not (
+            c.get("__typename") == "CheckRun" and c.get("name") == "Proof"
+            and c.get("workflowName") == "" and c.get("status") == "COMPLETED"
+            and c.get("conclusion") == "SKIPPED"
+            and re.fullmatch(r"https://dashboardbackend\.blacksmith\.sh/track/run-proof\?"
+                             r"(?:[^#&]+&)*ref=codesmith_check(?:&[^#&]+)*", c.get("detailsUrl") or "")
+        )]
+        if not checks:
+            continue
         states = [(c.get("name") or c.get("context") or "?",
                    (c.get("conclusion") or "").upper() if c.get("__typename") != "StatusContext" else (c.get("state") or "").upper(),
                    (c.get("status") or "COMPLETED").upper()) for c in checks]
@@ -481,7 +492,8 @@ def pr_approved(slug, num, since, owner):
                              "body": r.get("body"), "commit": {"oid": r.get("commit_id")}}
                             for page in pages for r in page]
         cfg = load("config.json", {})
-        ok, why = pr_verdict(d, since, owner, cfg.get("agent_github_logins", []), cfg.get("owner_gate_labels", ["human-signoff"]))
+        ok, why = pr_verdict(d, since, owner, cfg.get("agent_github_logins", []), cfg.get("owner_gate_labels", ["human-signoff"]),
+                                 cfg.get("qa_passed_releases", True))
         if ok is True and d.get("state") == "OPEN":
             rc, current = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug,
                                "--json", "headRefOid,state"], timeout=60)
@@ -502,11 +514,13 @@ def pr_approved(slug, num, since, owner):
     return ok, f"{why} at {d['headRefOid'][:7]}{qa}" if ok is True and d.get("headRefOid") else why
 
 
-def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",)):
+def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_label_releases=True):
     """(True, why) approved/merged; ("changes", why) a reviewer asked for changes or a person commented after the
     card was blocked; (None, "closed unmerged") for a PR closed without merging (superseded: ignored); (False, "waiting")
     otherwise. agents: the agents' own GitHub logins (their comments don't count). gate_labels (config
-    owner_gate_labels): labels that mean a person must approve, so QA's qa-passed label alone doesn't release the PR."""
+    owner_gate_labels): labels that mean a person must approve. qa_label_releases (config qa_passed_releases, default
+    true): QA's qa-passed label releases a PR that needs no person's sign-off; set false where only an exact-head human
+    review may release a PR (the label survives pushes and proves neither the tested commit nor who ran QA)."""
     if d.get("state") == "CLOSED" and not d.get("mergedAt"):
         return None, "closed unmerged"
     after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
@@ -534,9 +548,11 @@ def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",)):
         return True, "approved in review"
     if not human_gate and names & {"approved", "owner-approved"}:
         return True, "labelled approved"
-    if qa_passed and not names & {g.lower() for g in gate_labels}:
+    if qa_label_releases and qa_passed and not human_gate:
         # QA's pass label is the merge release for a PR that needs no person's sign-off (no review approval is given there)
         return True, "qa passed"
+    # qa-passed is PR-wide and survives pushes; it proves neither the tested
+    # commit nor who ran QA. Journalled QA handbacks are a separate route.
     after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
     bots = {a.lower() for a in agents}
     for c in (d.get("comments") or []) + ([] if human_gate else (d.get("reviews") or [])):
@@ -914,7 +930,10 @@ def selftest():
     assert pr_verdict({"reviewDecision": "APPROVED", "headRefOid": "a" * 40, "reviews": [dict(old[0], submittedAt="2026-11-03T10:00:00Z")]}, since, "")[0] is True
     assert pr_verdict({"state": "MERGED", "mergedAt": "2026-11-01T10:00:00Z"}, since, "") == (None, "merged before the card waited")
     assert pr_verdict({"state": "CLOSED", "mergedAt": None}, since, "") == (None, "closed unmerged")
-    assert pr_verdict({"reviewDecision": "", "labels": [{"name": "qa-passed"}]}, since, "") == (True, "qa passed")
+    assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
+                       "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=False) == (False, "waiting")
+    assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
+                       "labels": [{"name": "qa-passed"}]}, since, "") == (True, "qa passed")
     assert pr_verdict({"state": "OPEN", "labels": [{"name": "qa"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "human-signoff"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "owner-review"}]}, since, "", (), ["human-signoff", "owner-review"]) == (False, "waiting")
