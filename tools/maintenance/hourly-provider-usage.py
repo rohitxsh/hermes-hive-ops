@@ -96,6 +96,7 @@ def actions_line():
 
 
 BLACKSMITH_FREE = 3000  # free x64 2-vCPU minutes per org per month (docs.blacksmith.sh/blacksmith-runners/pricing)
+BLACKSMITH_RATE = 0.004  # USD per x64 2-vCPU minute after the free minutes (list price; the billing page is exact)
 BLACKSMITH_CACHE = Path.home() / ".hermes/cache/blacksmith-usage.json"
 
 
@@ -158,10 +159,8 @@ def blacksmith_line(now, max_new=400):
             "2-vCPU minutes, a 4-vCPU minute counts as 2)")
     if partial:
         line += f", still counting {len(todo) - max_new} older runs"
-    if pct >= 100:
-        line += ". ⚠️ Free minutes used up: Blacksmith now bills per minute."
-    elif pct >= 80:
-        line += ". ⚠️ Nearly used up: after the free minutes Blacksmith bills per minute."
+    if used > BLACKSMITH_FREE:  # paid usage is expected (card and spend limit on file): report it, no warning
+        line += f"; about {used - BLACKSMITH_FREE:.0f} paid minutes, roughly ${(used - BLACKSMITH_FREE) * BLACKSMITH_RATE:.2f}"
     return line
 
 
