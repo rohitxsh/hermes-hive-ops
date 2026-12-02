@@ -14,6 +14,7 @@
                                      current block reason starts "HANDBACK to <profile>: ..." to
                                      that profile as a normal run (a reviewer returning work without the admin; run by a
                                      no-model scheduled job every few minutes). The profile must exist and not be default.
+                                     Also return idle scheduled lifecycle-repair cards without human holds.
   kanban-doctor --selftest
 
 A card is listed when it is: blocked for >30 min on anything but another card (needs_input blocks are left out: those
@@ -373,16 +374,23 @@ def repair_handbacks(db):
     """[(card, profile, text)] for idle cards parked as "Implementation admission pending lifecycle repair": QA asks the
     admin to return the card to its implementer. The assistant did this by hand three times on 2 Dec."""
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as c:
-        rows = c.execute("""select t.id, coalesce(t.assignee, ''), e.payload from tasks t join task_events e on e.id =
+        has_checkpoints = c.execute("select 1 from sqlite_master where name='task_human_approvals' and type='table'").fetchone()
+        checkpoint = ("not exists (select 1 from task_human_approvals a where a.task_id=t.id and a.state='pending')"
+                      if has_checkpoints else "1")
+        rows = c.execute(f"""select t.id, coalesce(t.assignee, ''), e.payload from tasks t join task_events e on e.id =
             (select max(id) from task_events where task_id=t.id and kind='scheduled')
-            where t.status='scheduled' and t.claim_lock is null and t.current_run_id is null""").fetchall()
+            where t.status='scheduled' and t.claim_lock is null and t.current_run_id is null
+            and t.worker_pid is null and {checkpoint}
+            and not exists (select 1 from task_comments m where m.task_id=t.id
+                            and m.created_at>=e.created_at and m.author in ('default', ?))""", (pm_author(),)).fetchall()
     out = []
     for tid, who, payload in rows:
         try:
-            reason = (json.loads(payload or "{}") or {}).get("reason") or ""
-        except (ValueError, AttributeError):
+            event = json.loads(payload or "{}")
+        except ValueError:
             continue
-        if reason.startswith(REPAIR):
+        reason = event.get("reason") if isinstance(event, dict) else None
+        if isinstance(reason, str) and reason.startswith(REPAIR):
             to = repair_target(reason[len(REPAIR):], who)
             if to:
                 out.append((tid, to, reason[len(REPAIR):].strip()))
@@ -429,7 +437,8 @@ def release(tid, reason, to=None):
         # Assign first: unblocking makes the card ready at once and the dispatcher re-claimed it for the old
         # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
         if to and status_of(tid)[1] != to:
-            subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
+            if subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True).returncode:
+                sys.exit(f"kanban-doctor: could not assign {tid} to {to}; unblock skipped")
         rc = subprocess.run([hermes, "kanban", "unblock", tid], capture_output=True).returncode
     else:
         rc = subprocess.run([py, "-I", "-c", code, tid]).returncode
@@ -487,6 +496,65 @@ def selftest():
         assert repair_target(" return the card to team-qa", "team-qa") is None      # already its owner
         assert repair_target(" hand it to nobody-here", "team-qa") is None          # unknown profile
     globals()["H"] = h0
+    # Run the real CLI dispatch and SQLite selectors; fake only the board-writing CLI.
+    import io
+    import runpy
+    from contextlib import redirect_stdout, redirect_stderr
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as d:
+        home = Path(d)
+        for name in ('team-dev', 'team-qa'):
+            (home / '.hermes' / 'profiles' / name).mkdir(parents=True)
+        (home / '.hermes/installs/test').mkdir(parents=True)
+        (home / '.hermes/installs/test/facts.json').write_text(
+            json.dumps({'packages': {'venv': {'environment': '/not-used'}}}))
+        with closing(sqlite3.connect(home / '.hermes/kanban.db')) as c:
+            c.executescript('''create table tasks (id, status, assignee, claim_lock, current_run_id, worker_pid);
+                create table task_events (id integer primary key, task_id, kind, created_at, payload);
+                create table task_comments (task_id, author, created_at);
+                create table task_human_approvals (task_id, state);''')
+            for tid in ('repair', 'assign-fails', 'human-hold', 'approval', 'worker', 'rescheduled', 'standard'):
+                status = 'blocked' if tid == 'standard' else 'scheduled'
+                c.execute('insert into tasks values (?, ?, ?, null, null, ?)',
+                          (tid, status, 'team-qa', 42 if tid == 'worker' else None))
+                reason = 'HANDBACK to team-dev: normal review return' if tid == 'standard' else (
+                    REPAIR + ' Return the card to the original team-dev implementer.')
+                c.execute('insert into task_events (task_id, kind, created_at, payload) values (?, ?, 1, ?)',
+                          (tid, status, json.dumps({'reason': reason})))
+            c.execute("insert into task_comments values ('human-hold', 'default', 2)")
+            c.execute("insert into task_human_approvals values ('approval', 'pending')")
+            c.execute("insert into task_events (task_id, kind, created_at, payload) values ('rescheduled','scheduled',2,?)",
+                      (json.dumps({'reason': 'Waiting for a person'}),))
+            c.commit()
+            calls = {}
+
+            def board_cli(args, *, capture_output):
+                assert args[:2] == [f'{d}/.local/bin/hermes', 'kanban'] and capture_output, args
+                command, tid, *rest = args[2:]
+                calls.setdefault(tid, []).append(command)
+                if command == 'assign':
+                    if tid == 'assign-fails':
+                        return subprocess.CompletedProcess(args, 1)
+                    c.execute('update tasks set assignee=? where id=?', (rest[0], tid))
+                elif command == 'unblock':
+                    c.execute("update tasks set status='ready' where id=?", (tid,))
+                else:
+                    assert command == 'comment', args
+                c.commit()
+                return subprocess.CompletedProcess(args, 0)
+
+            output, errors = io.StringIO(), io.StringIO()
+            with (patch.dict(os.environ, {'HOME': d, 'DOCTOR_PM_AUTHOR': 'team-pm'}),
+                  patch.object(sys, 'argv', [__file__, 'handbacks']), patch.object(subprocess, 'run', board_cli),
+                  redirect_stdout(output), redirect_stderr(errors)):
+                runpy.run_path(__file__, run_name='__main__')
+            assert calls.get('repair') == ['comment', 'assign', 'unblock'], calls
+            assert calls.get('standard') == ['comment', 'assign', 'unblock'], calls
+            assert calls.get('assign-fails') == ['comment', 'assign'], calls
+            assert set(calls) == {'repair', 'standard', 'assign-fails'}, calls
+            assert c.execute("select status,assignee from tasks where id='repair'").fetchone() == ('ready', 'team-dev')
+            assert c.execute("select status,assignee from tasks where id='assign-fails'").fetchone() == ('scheduled', 'team-qa')
     with tempfile.TemporaryDirectory() as d:
         db = f"{d}/p.db"
         c = sqlite3.connect(db)
@@ -685,13 +753,13 @@ if __name__ == "__main__":
                     release(tid, f"Handback to {to} (no-model sweep): {text[:500]}", to)
             except SystemExit as e:  # one bad card must not stop the others
                 print(f"kanban-doctor: handback {tid} -> {to} failed: {e}", file=sys.stderr)
-    elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
-        sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
         for tid, to, text in (repair_handbacks(DB) if os.path.exists(DB) else []):
             try:
                 release(tid, f"Returned to {to} (no-model sweep, lifecycle repair): {text[:500]}", to)
             except SystemExit as e:
                 print(f"kanban-doctor: repair handback {tid} -> {to} failed: {e}", file=sys.stderr)
+    elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
+        sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
     elif not a:
         rows = candidates(DB, time.time(), diagnostics()) if os.path.exists(DB) else []
         print("\n".join(rows) if rows else "no stuck-looking cards")
