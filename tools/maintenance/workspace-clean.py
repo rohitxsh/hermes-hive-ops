@@ -12,7 +12,7 @@ This removes:
     stamp, four or more digits) untouched for RUN_DAYS (default 2) that are a git checkout or bigger than RUN_MIN_MB
     (default 100), always keeping the card's KEEP_RUNS (default 2) newest. Small dated folders (usually evidence an
     agent may reread), directories with stable names (app, repo, source-repair, ...) and plain files stay;
-  - in /tmp: directories this user owns that nothing touched for TMP_DAYS (default 3), except system, tmux, Claude and
+  - in /tmp and ~/work/tmp: directories this user owns that nothing touched for TMP_DAYS (default 3) / WORK_TMP_DAYS (default 2), except system, tmux, Claude and
     Hermes folders;
   - in ~/work/<project>/ and ~/work/<project>/*-worktrees/: dated git worktrees (a `.git` file, a date in the name)
     untouched for WORK_DAYS (default 7).
@@ -44,6 +44,7 @@ RUN_DAYS = float(os.environ.get("WORKSPACE_RUN_DAYS", 2))
 KEEP_RUNS = int(os.environ.get("WORKSPACE_KEEP_RUNS", 2))
 RUN_MIN_MB = float(os.environ.get("WORKSPACE_RUN_MIN_MB", 100))
 TMP_DAYS = float(os.environ.get("WORKSPACE_TMP_DAYS", 3))
+WORK_TMP_DAYS = float(os.environ.get("WORKSPACE_WORK_TMP_DAYS", 2))  # ~/work/tmp: agent scratch since 1 Dec
 WORK_DAYS = float(os.environ.get("WORKSPACE_WORK_DAYS", 7))
 GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
 TEMP = re.compile(r"^(ci-[\w.-]+|.*\.tmp[\w.-]*|[\w.-]+-\d{8}-\d{4}\.[A-Za-z0-9]{6})$")  # local-CI runs, mktemp dirs
@@ -155,7 +156,8 @@ def plan(conn, ws, now, cwds=frozenset()):
     return out
 
 
-def plan_tmp(tmp, now, uid, cwds=frozenset()):
+def plan_tmp(tmp, now, uid, cwds=frozenset(), days=None):
+    days = TMP_DAYS if days is None else days
     out = []
     for e in sorted(os.listdir(tmp)):
         q = os.path.join(tmp, e)
@@ -166,8 +168,8 @@ def plan_tmp(tmp, now, uid, cwds=frozenset()):
         if TMP_KEEP.match(e) or st.st_uid != uid or not os.path.isdir(q) or os.path.islink(q) or busy(q, cwds):
             continue
         when = newest(q, 3)
-        if now - when > TMP_DAYS * 86400:
-            out.append((q, f"/tmp folder untouched {int((now - when) / 86400)} days"))
+        if now - when > days * 86400:
+            out.append((q, f"{tmp.replace(H, '~')} folder untouched {int((now - when) / 86400)} days"))
     return out
 
 
@@ -249,6 +251,7 @@ def selftest():
         tmp = mk(d, "tmp")
         mk(tmp, "proj-472", age=old); mk(tmp, "fresh-work"); mk(tmp, "claude-1000", age=old); mk(tmp, "systemd-private-x", age=old)
         assert [os.path.basename(p) for p, _ in plan_tmp(tmp, now, os.getuid())] == ["proj-472"]
+        assert plan_tmp(tmp, now, os.getuid(), days=10 ** 6) == []  # a long window keeps everything
         work = mk(d, "work")
         for name, age in (("wt-beta-install-20261109", old - 7 * 86400), ("docs", old - 7 * 86400), ("ci-pr-off-20261124-2342", now)):
             q = mk(work, "proj", name)
@@ -290,7 +293,8 @@ def main():
         pass
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     now, cwds = time.time(), live_cwds()
-    items = plan(conn, WS, now, cwds) + plan_tmp("/tmp", now, os.getuid(), cwds) + plan_work(f"{H}/work", now, cwds)
+    work_tmp = plan_tmp(f"{H}/work/tmp", now, os.getuid(), cwds, WORK_TMP_DAYS) if os.path.isdir(f"{H}/work/tmp") else []
+    items = plan(conn, WS, now, cwds) + plan_tmp("/tmp", now, os.getuid(), cwds) + work_tmp + plan_work(f"{H}/work", now, cwds)
     before, removed = free_bytes(), 0
     for p, why in items:
         if "--dry-run" in sys.argv:
