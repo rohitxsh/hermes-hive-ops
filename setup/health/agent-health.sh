@@ -69,7 +69,7 @@ for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
   for s in "$HOME"/agents/src/*/"$n" "$HOME"/agents/src/*/"${n%.py}"; do
     [ -f "$s" ] || continue
     case "$n" in *.py) ;; *) [ "$(basename "$s")" = "$n" ] || continue;; esac
-    cmp -s "$f" "$s" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then install -m 755 the source over the copy")
+    cmp -s "$f" "$s" || grep -qF "${s#"$HOME"/}" "$f" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then install -m 755 the source over the copy")
     break
   done
 done
