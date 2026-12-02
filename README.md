@@ -162,8 +162,8 @@ a date, each run once a day, for subscriptions with a status command. For exampl
 For `pr-resume`: `github_owner` (whose comment approvals count; unset: any human except `agent_github_logins`),
 `agent_github_logins` (the agents' own GitHub accounts, ignored), and `owner_gate_labels` (default `["human-signoff"]`):
 PR labels that mean a person must approve, so QA's `qa-passed` label alone doesn't wake the waiting card. `qa_passed_releases`
-(default `true`): QA's `qa-passed` label releases a PR that needs no person's sign-off; set `false` where only an exact-head
-human review may release a PR (the label survives pushes). A skipped CodeSmith "Proof" check is ignored. `pm_author` (default `pm`): the team lead
+(default `false`: only an exact-head human review releases a PR, since the label survives pushes); set `true` where QA's
+`qa-passed` label is the merge release for PRs that need no person's sign-off. A skipped CodeSmith "Proof" check is ignored. `pm_author` (default `pm`): the team lead
 profile whose `FOCUS HOLD` comment on a parked card keeps every automatic wake off it until a `FOCUS HOLD LIFTED:` comment.
 A card parked on a model quota (its reason names the model or provider and the quota or limit) wakes once that
 provider's usage is under the quota caps again, so a manual limit reset frees it without waiting for `SCHEDULED_UNTIL`.
