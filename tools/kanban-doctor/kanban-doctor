@@ -8,7 +8,7 @@
                                      triage uses the same call as pr-resume, blocked uses `hermes kanban unblock`). Released cards go back to the lane they came from; with --to, a card
                                      that lands in review is reopened and handed to PROFILE as a normal run (a QA card
                                      going back to its developer), and any other card is reassigned to PROFILE
-  kanban-doctor handbacks            release every blocked card whose block reason starts "HANDBACK to <profile>: ..." to
+  kanban-doctor handbacks            release every blocked (or loop-held triage) card whose block reason starts "HANDBACK to <profile>: ..." to
                                      that profile as a normal run (a reviewer returning work without the admin; run by a
                                      no-model scheduled job every few minutes). The profile must exist and not be default.
   kanban-doctor --selftest
@@ -322,10 +322,13 @@ def parse_handback(reason):
 
 
 def handbacks(db):
-    """[(card, profile, text)] for blocked cards whose latest block asks for a handback to an existing profile."""
+    """[(card, profile, text)] for blocked cards whose latest block asks for a handback to an existing profile, and for
+    triage cards parked by Hermes's block-loop guard on such a handback (a second HANDBACK on one card trips it, 2 Dec)."""
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
     rows = c.execute("""select t.id, e.payload from tasks t join task_events e on e.id = (select max(id) from task_events
-                        where task_id = t.id and kind = 'blocked') where t.status = 'blocked'""").fetchall()
+                        where task_id = t.id and kind in ('blocked', 'block_loop_detected'))
+                        where (t.status = 'blocked' and e.kind = 'blocked')
+                           or (t.status = 'triage' and e.kind = 'block_loop_detected')""").fetchall()
     c.close()
     out = []
     for tid, payload in rows:
@@ -346,11 +349,11 @@ def release(tid, reason, to=None):
     py = json.load(open(f))["packages"]["venv"]["environment"] + "/bin/python"
     code = ("import sys; from hermes_cli import kanban_db as kb, kanban_db_connect as kbc\n"
             "with kbc.connect_closing() as c: sys.exit(0 if kb.specify_triage_task(c, sys.argv[1]) else 1)")
+    # Assign first: releasing makes the card ready at once and the dispatcher re-claimed it for the old
+    # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
+    if to and status_of(tid)[1] != to:
+        subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
     if status_of(tid)[0] == "blocked":   # a block waiting on a question that no longer needs a person
-        # Assign first: unblocking makes the card ready at once and the dispatcher re-claimed it for the old
-        # assignee within seconds, before the later assign ran (a QA handback went straight back to QA, 1 Dec).
-        if to and status_of(tid)[1] != to:
-            subprocess.run([hermes, "kanban", "assign", tid, to], capture_output=True)
         rc = subprocess.run([hermes, "kanban", "unblock", tid], capture_output=True).returncode
     else:
         rc = subprocess.run([py, "-I", "-c", code, tid]).returncode
@@ -359,6 +362,8 @@ def release(tid, reason, to=None):
     for step in after_release(*status_of(tid), to):
         args = [hermes, "kanban", step[0], tid] + step[1:]
         if subprocess.run(args, capture_output=True).returncode:
+            if to and status_of(tid) == ("running", to):  # the dispatcher already started it for `to`: done
+                break
             sys.exit(f"kanban-doctor: released {tid}, but `{' '.join(args[1:])}` failed: fix it by hand")
     print(f"released {tid}" + (f" to {to} ({' '.join(status_of(tid))})" if to else ""))
 
@@ -369,6 +374,23 @@ def selftest():
     assert parse_handback("handback to App-Dev:x") == ("app-dev", "x")
     assert parse_handback("waiting on a person; HANDBACK to app-dev: x") is None  # must lead the reason
     assert parse_handback(None) is None
+    with tempfile.TemporaryDirectory() as d:
+        db = f"{d}/h.db"
+        c = sqlite3.connect(db)
+        c.executescript("""create table tasks (id, status); create table task_events (id integer primary key, task_id, kind, payload);
+            insert into tasks values ('x', 'triage'), ('y', 'triage'), ('z', 'blocked'), ('w', 'triage');
+            insert into task_events (task_id, kind, payload) values
+              ('x', 'block_loop_detected', '{"reason": "HANDBACK to default: pass"}'),
+              ('y', 'block_loop_detected', '{"reason": "same block"}'),
+              ('z', 'blocked', '{"reason": "HANDBACK to default: fix"}'),
+              ('w', 'blocked', '{"reason": "HANDBACK to default: old"}'), ('w', 'block_loop_detected', '{"reason": "other"}');""")
+        c.commit(); c.close()
+        global H
+        h0, H = H, d
+        os.makedirs(f"{d}/.hermes/profiles/qa")
+        c = sqlite3.connect(db); c.execute("update task_events set payload = replace(payload, 'to default', 'to qa')"); c.commit(); c.close()
+        got = sorted(handbacks(db)); H = h0
+        assert got == [("x", "qa", "pass"), ("z", "qa", "fix")], got
     with tempfile.TemporaryDirectory() as d:
         db = f"{d}/k.db"
         c = sqlite3.connect(db)
