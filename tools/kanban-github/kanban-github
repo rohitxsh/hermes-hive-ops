@@ -326,6 +326,11 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
         mp["back_since"] = now_iso  # first run: start from now, don't replay history
         return []
     repo, agents = conf["repo"], {a.lower() for a in conf.get("agent_logins", [])}
+    if not agents:  # unset: the agents post as this token's own account, so its comments must not wake cards (3 Dec)
+        try:
+            agents = {gh("api", "user", "--jq", ".login").strip().lower()} - {""}
+        except Exception:
+            agents = set()
     by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and isinstance(v, int)}
     names = {g: p.get("display") or p.get("name") or p["key"] for p in people for g in p.get("github", [])}
     notes = []
