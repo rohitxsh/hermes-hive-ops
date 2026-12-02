@@ -375,6 +375,8 @@ def pr_refs(text, reason, repo):
     return sorted(refs)
 
 
+APPROVAL_WAIT = re.compile(r"\b(?:human|GitHub|owner|merge|required)\s+(?:GitHub\s+)?(?:merge\s+)?approval\b"
+                           r"|\bawaiting\s+(?:a\s+)?(?:human\s+)?(?:GitHub\s+)?approval\b", re.I)
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
                      r"|\bCI\b.{0,20}\b(?:finish|complete)", re.I)
 
@@ -751,6 +753,10 @@ def pr_resume():
         if not (fb or approved) or (approved and used.get(t["id"]) == why):
             # A previously consumed approval must not mask a new hosted result.
             records = ci_finished(prs) if CI_WAIT.search(reason) else []
+            if APPROVAL_WAIT.search(reason):
+                # Green checks alone can't move a card that also waits for a person's approval: its approval wake
+                # brings it back. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
+                records = [r for r in records if ": FAILED " in r[0]]
             already = set(ci_seen.get(t["id"], []))
             before = set(already)
             old = used.get(t["id"], "").split("; ") if not already else []
@@ -895,6 +901,11 @@ def renewal_cmd(args):
 
 
 def selftest():
+    assert APPROVAL_WAIT.search("Waiting on hosted checks for PR #5, then human merge approval")
+    assert APPROVAL_WAIT.search("After hosted green and the human GitHub approval, resume the lane")
+    assert APPROVAL_WAIT.search("Ready to merge once the normal GitHub approval lands")
+    assert not APPROVAL_WAIT.search("Waiting for hosted checks, then hand to QA; the existing approval carries")
+    assert not APPROVAL_WAIT.search("hosted checks then independent QA")
     past = dt.datetime(2026, 11, 14, 12, tzinfo=dt.timezone.utc)
     assert until_due("waiting; SCHEDULED_UNTIL=2026-11-13T23:11:00+05:30 then resume", past) == "2026-11-13T23:11:00+05:30"
     assert until_due("SCHEDULED_UNTIL=2026-12-07T09:30:00+05:30", past) is None
