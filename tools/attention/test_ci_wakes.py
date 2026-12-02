@@ -178,6 +178,67 @@ class CheckWakes(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.wakes), 1)
 
+    def proof_only(self, **overrides):
+        check = {
+            '__typename': 'CheckRun', 'name': 'Proof', 'workflowName': '',
+            'status': 'COMPLETED', 'conclusion': 'SKIPPED',
+            'detailsUrl': 'https://dashboardbackend.blacksmith.sh/track/run-proof?pr_number=49&ref=codesmith_check',
+            'startedAt': '2026-12-02T18:09:05Z', 'completedAt': '2026-12-02T18:09:04Z',
+        }
+        check.update(overrides)
+        self.views['49'] = dict(state='OPEN', headRefOid=HEAD, statusCheckRollup=[check])
+
+    def test_skipped_blacksmith_proof_alone_is_not_hosted_ci(self):
+        self.proof_only()
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.assertNotIn('pr-ci-resumed.json', self.state)
+        self.assertFalse(self.state.get('state.json', {}).get('pr_resumed'))
+
+    def test_genuine_hosted_completion_after_skipped_proof_wakes_once(self):
+        self.proof_only()
+        self.tick()
+        self.check('49', 499, 1, 491, conclusion='SUCCESS', append=True)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('1 passed', self.wakes[0])
+
+    def test_late_skipped_proof_does_not_rewake_a_completed_attempt(self):
+        self.proof_only()
+        proof = self.views['49']['statusCheckRollup'][0]
+        self.check('49', 499, 1, 491, conclusion='SUCCESS')
+        self.tick()
+        self.views['49']['statusCheckRollup'].append(proof)
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertEqual(len(self.state['pr-ci-resumed.json']['target']), 1)
+
+    def test_other_lone_terminal_checks_retain_existing_semantics(self):
+        for override, summary in (
+            ({'conclusion': 'SUCCESS'}, '1 passed'),
+            ({'conclusion': 'FAILURE'}, 'FAILED Proof'),
+            ({'detailsUrl': 'https://dashboardbackend.blacksmith.sh.example/track/run-proof?ref=codesmith_check'}, '0 passed'),
+            ({'workflowName': 'Secret scan'}, '0 passed'),
+            ({'name': 'Another check'}, '0 passed'),
+        ):
+            with self.subTest(override=override):
+                self.state.clear()
+                self.wakes.clear()
+                self.proof_only(**override)
+                self.tick()
+                self.assertEqual(len(self.wakes), 1, self.wakes)
+                self.assertIn(summary, self.wakes[0])
+
+    def test_draft_pr_with_only_skipped_checks_does_not_wake(self):
+        self.proof_only(name='Another check')
+        self.views['49']['isDraft'] = True
+        self.tick()
+        self.assertEqual(self.wakes, [])
+        self.views['49']['isDraft'] = False  # the same rollup on a ready PR still wakes (docs-only PRs)
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+
     def test_legacy_last_wake_does_not_replay_but_new_same_summary_runs_survive(self):
         self.check('49', 499, 1, 491)
         old = f'{REPO}#49 hosted checks finished at aaaaaaa: FAILED Test'
