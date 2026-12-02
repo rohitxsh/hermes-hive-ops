@@ -493,7 +493,7 @@ def pr_approved(slug, num, since, owner):
                             for page in pages for r in page]
         cfg = load("config.json", {})
         ok, why = pr_verdict(d, since, owner, cfg.get("agent_github_logins", []), cfg.get("owner_gate_labels", ["human-signoff"]),
-                                 cfg.get("qa_passed_releases", True))
+                                 cfg.get("qa_passed_releases", False))
         if ok is True and d.get("state") == "OPEN":
             rc, current = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug,
                                "--json", "headRefOid,state"], timeout=60)
@@ -514,13 +514,13 @@ def pr_approved(slug, num, since, owner):
     return ok, f"{why} at {d['headRefOid'][:7]}{qa}" if ok is True and d.get("headRefOid") else why
 
 
-def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_label_releases=True):
+def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_label_releases=False):
     """(True, why) approved/merged; ("changes", why) a reviewer asked for changes or a person commented after the
     card was blocked; (None, "closed unmerged") for a PR closed without merging (superseded: ignored); (False, "waiting")
     otherwise. agents: the agents' own GitHub logins (their comments don't count). gate_labels (config
     owner_gate_labels): labels that mean a person must approve. qa_label_releases (config qa_passed_releases, default
-    true): QA's qa-passed label releases a PR that needs no person's sign-off; set false where only an exact-head human
-    review may release a PR (the label survives pushes and proves neither the tested commit nor who ran QA)."""
+    false): only an exact-head human review releases a PR; set true where QA's qa-passed label is the merge release for
+    PRs that need no person's sign-off (the label survives pushes and proves neither the tested commit nor who ran QA)."""
     if d.get("state") == "CLOSED" and not d.get("mergedAt"):
         return None, "closed unmerged"
     after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
@@ -931,9 +931,9 @@ def selftest():
     assert pr_verdict({"state": "MERGED", "mergedAt": "2026-11-01T10:00:00Z"}, since, "") == (None, "merged before the card waited")
     assert pr_verdict({"state": "CLOSED", "mergedAt": None}, since, "") == (None, "closed unmerged")
     assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
-                       "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=False) == (False, "waiting")
+                       "labels": [{"name": "qa-passed"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
-                       "labels": [{"name": "qa-passed"}]}, since, "") == (True, "qa passed")
+                       "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=True) == (True, "qa passed")
     assert pr_verdict({"state": "OPEN", "labels": [{"name": "qa"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "human-signoff"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "owner-review"}]}, since, "", (), ["human-signoff", "owner-review"]) == (False, "waiting")
