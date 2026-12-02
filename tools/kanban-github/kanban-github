@@ -263,6 +263,9 @@ def gh_read_only(args):
 
 
 def gh_retryable(args, err):
+    # issue create does several requests; even a dial failure might be in a post-create request.
+    if tuple(args[:2]) == ("issue", "create"):
+        return False
     return bool(GH_PRE_SEND.search(err)) or (bool(GH_TRANSIENT.search(err)) and gh_read_only(args))
 
 
@@ -392,6 +395,20 @@ def repair_titles(conf, repairs):
     return changed
 
 
+def save_sync_map(mp):
+    """Publish a whole sync map without exposing partial create checkpoints."""
+    checkpoint = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=D,
+                                         prefix=".map-create-", delete=False) as out:
+            checkpoint = out.name
+            json.dump(mp, out, indent=1)
+        os.replace(checkpoint, f"{D}/map.json")
+    finally:
+        if checkpoint is not None and os.path.exists(checkpoint):
+            os.unlink(checkpoint)
+
+
 def main(args):
     if args[:1] == ["repair-titles"]:
         if len(args) != 2:
@@ -427,21 +444,25 @@ def main(args):
     mp = json.load(open(f"{D}/map.json")) if os.path.exists(f"{D}/map.json") else {}
     dry = not args or args[0] == "plan"
     repo, owner, num = conf["repo"], conf["owner"], str(conf["project"])
-    todo = [c for c in cards(conf) if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp)]
+    holds = {k.removeprefix("pending-create:") for k in mp if k.startswith("pending-create:")}
+    todo = [c for c in cards(conf) if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp or c["id"] in holds)]
     if dry:
-        new = [c for c in todo if c["id"] not in mp and not referenced_issue(c)]
-        print(f"{len(todo)} cards mirrored: {len(new)} new issues, {len(todo) - len(new)} existing")
+        new = [c for c in todo if c["id"] not in holds and c["id"] not in mp and not referenced_issue(c)]
+        held = sum(c["id"] in holds for c in todo)
+        print(f"{len(todo)} cards mirrored: {len(new)} new issues, {len(todo) - len(new) - held} existing"
+              + (f", {held} create outcome(s) to check" if held else ""))
         every = cards(conf)
         for c in todo:
             d = desired(c, conf, people)
             if c["status"] == "done" and unfinished_issue_work(c, every, mp):
                 d["status"] = "Held (unfinished work)"
-            tag =f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else "NEW"
+            tag = ("CHECK" if c["id"] in holds else
+                   f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else "NEW")
             print(f"  {tag:5} {d['status'] or '-':24} {d['milestone'] or '-':22} {','.join(d['assignees']) or '-':40} {d['title'][:70]}")
         return
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # taken before reading GitHub
     noted = pull_back(conf, mp, {c["id"]: c for c in cards(conf)}, people, now_iso)
-    json.dump(mp, open(f"{D}/map.json", "w"), indent=1)
+    save_sync_map(mp)
     if noted:
         print(f"kanban-github: {len(noted)} change(s) from people on GitHub copied to their cards")
     proj = json.loads(gh("project", "view", num, "--owner", owner, "--format", "json"))
@@ -471,7 +492,11 @@ def main(args):
     # Board workflows and people can move a lane behind the sync's back; the state cache below would never notice.
     # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself.
     refresh = time.time() - float(mp.get("_refreshed_at", 0) or 0) > float(conf.get("full_refresh_hours", 6)) * 3600
+    unresolved = []
     for c in todo:
+        if c["id"] in holds:
+            unresolved.append(c["id"])
+            continue  # an earlier issue create may have committed; no automatic retry or binding
         # veto both the issue close and project Done (which can auto-close it) while linked work is live
         if c["status"] == "done" and unfinished_issue_work(c, every, mp):
             continue
@@ -486,21 +511,17 @@ def main(args):
                 args_ += ["--label", lb]
             if d["milestone"]:
                 args_ += ["--milestone", d["milestone"]]
-            url = gh(*args_).strip().splitlines()[-1]
-            n = int(url.rsplit("/", 1)[1])
+            pending_key = f"pending-create:{c['id']}"
+            mp[pending_key] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            save_sync_map(mp)  # crash or error after this point is uncertain, not permission to create again
+            result = gh(*args_).strip().splitlines()
+            match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)", result[-1]) if result else None
+            if match is None:
+                raise RuntimeError("GitHub issue create returned no verified issue URL; check the pending create before retrying")
+            n = int(match[1])
             mp[c["id"]], mp[f"created:{c['id']}"], mp[f"init:{c['id']}"] = n, True, True
-            # Keep the acknowledged issue even if a later notice or project call fails.
-            # Replace in the same directory so map readers see a complete snapshot.
-            checkpoint = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=D,
-                                                 prefix=".map-create-", delete=False) as out:
-                    checkpoint = out.name
-                    json.dump(mp, out, indent=1)
-                os.replace(checkpoint, f"{D}/map.json")
-            finally:
-                if checkpoint is not None and os.path.exists(checkpoint):
-                    os.unlink(checkpoint)
+            del mp[pending_key]
+            save_sync_map(mp)  # acknowledge before any fallible notice or project request
             created = True
             changed += 1
             print(f"created #{n}: {d['title'][:80]}")
@@ -535,7 +556,7 @@ def main(args):
                 changed += 1
             keep = conf.get("keep_open_label")
             if c["status"] == "done" and keep and keep in {lb["name"] for lb in iss["labels"]}:
-                json.dump(mp, open(f"{D}/map.json", "w"), indent=1)
+                save_sync_map(mp)
                 continue  # a feature issue stays open and off Done until the feature itself ships; people close it
             if c["status"] == "done" and created and iss["state"] == "OPEN":
                 gh("issue", "close", str(n), "-R", repo, "--reason", "completed")
@@ -550,7 +571,7 @@ def main(args):
                 mp[f"noted:{c['id']}"] = True
         state = [d["status"], d["waiting"]]
         if not refresh and mp.get(f"state:{c['id']}") == state:
-            json.dump(mp, open(f"{D}/map.json", "w"), indent=1)
+            save_sync_map(mp)
             continue  # nothing changed since the last run: skip the project calls
         url = f"https://github.com/{repo}/issues/{n}"
         item = json.loads(gh("project", "item-add", num, "--owner", owner, "--url", url, "--format", "json"))["id"]
@@ -574,12 +595,14 @@ def main(args):
         else:
             gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", wf["id"], "--clear")
         mp[f"state:{c['id']}"] = state
-        json.dump(mp, open(f"{D}/map.json", "w"), indent=1)
+        save_sync_map(mp)
     if refresh:
         mp["_refreshed_at"] = time.time()
-        json.dump(mp, open(f"{D}/map.json", "w"), indent=1)
+        save_sync_map(mp)
     if changed:
         print(f"kanban-github: {changed} change(s)")
+    if unresolved:
+        raise RuntimeError(f"{len(unresolved)} uncertain issue create outcome(s); use 'kanban-github plan' to identify CHECK rows")
 
 
 def selftest():
