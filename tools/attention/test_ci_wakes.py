@@ -296,6 +296,50 @@ class CheckWakes(unittest.TestCase):
                 self.assertNotIn('QA carries', self.wakes[0])
                 self.assertIn('step that waited for these checks', self.wakes[0])
 
+    def qa_round(self, body, cid='IC_1', when='2034-01-01T00:00:00Z'):
+        """A QA verdict comment on PR #49, which the waiting card names in its park reason."""
+        self.reason = 'Resume on QA feedback for PR #49'
+        if not hasattr(self, 'owner'):  # the waiting card's assignee posted the PR URL on it
+            self.owner = True
+            p = patch.dict(G, owns_pr=lambda *a: self.owner)
+            p.start()
+            self.addCleanup(p.stop)
+        self.views.setdefault('49', {'state': 'OPEN'}).setdefault('comments', []).append(
+            {'id': cid, 'url': f'https://github.com/{REPO}/pull/49#issuecomment-{cid}', 'createdAt': when, 'body': body})
+
+    def test_qa_changes_requested_round_wakes_implementer_once(self):
+        self.qa_round('### QA round 1 — changes requested\n\nThe dialog buttons are too small.')
+        self.tick()
+        self.tick()  # same comment on a later tick (the card re-parked): no second wake
+        self.assertEqual(self.woken, ['dev'], self.wakes)
+        self.assertIn(f'https://github.com/{REPO}/pull/49#issuecomment-IC_1', self.wakes[0])
+        self.qa_round('**QA round 2 — changes needed.** One gap remains.', cid='IC_2')
+        self.tick()
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+        self.assertIn('IC_2', self.wakes[1])
+
+    def test_qa_pass_round_older_round_and_qa_card_do_not_wake(self):
+        self.qa_round('## QA round 2 — passed\n\nThe changes requested in round 1 are fixed.')
+        self.qa_round('### QA round 1 — changes requested', cid='IC_0', when='2026-01-01T00:00:00Z')  # before the park
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.qa_round('### QA round 3 — changes requested', cid='IC_3')
+        self.owner = False  # a card that only names the PR (waits for it to merge) is not its implementer
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.owner, self.holder = True, 'qa'  # QA's own card: its verdict is not news to it
+        self.tick()
+        self.assertEqual(self.attempts, [])
+
+    def test_failed_qa_round_wake_retries(self):
+        self.qa_round('### QA round 1 — changes requested')
+        self.outcome = 1
+        self.tick()
+        self.outcome = 0
+        self.tick()
+        self.tick()
+        self.assertEqual((len(self.attempts), len(self.wakes)), (2, 1))
+
 
 if __name__ == '__main__':
     unittest.main()

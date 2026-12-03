@@ -178,6 +178,14 @@ PY
   [ -n "$hits" ] && p+=("a term from ~/agents/private-terms.sha256 appears in: $hits. Reword it out: this machine's users must not see the owner's other machines or home network")
 fi
 
+# orphan waits: a card parked on a role ("when Dev can provide ...") while no open card of that role names the same
+# PR or issue never wakes (3 Dec). kanban-doctor orphan-waits is read-only; one self-check line per card and role.
+kd="$HOME/agents/src/kanban-doctor/kanban-doctor"
+if [ -f "$kd" ]; then
+  if ow=$(/usr/bin/python3 "$kd" orphan-waits 2>&1); then
+    while IFS= read -r l; do [ -n "$l" ] && p+=("orphan wait: $l"); done <<< "$ow"
+  else p+=("kanban-doctor orphan-waits failed: $(tail -1 <<< "$ow" | cut -c1-200)"); fi
+fi
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi

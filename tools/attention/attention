@@ -14,7 +14,10 @@
                              (config github_owner; unset: any human but the agents) after the card was blocked; the agent then carries on by itself.
                              Finished hosted checks wake a card that waits for them; when they are green on a head that only
                              merged or rebased the base branch since the card's "QA passed at <sha>" (same PR diff), the QA
-                             pass carries and the card goes to its implementer to merge instead of waking QA again
+                             pass carries and the card goes to its implementer to merge instead of waking QA again.
+                             A "QA round N — changes requested" comment on the PR wakes a waiting non-QA card that names
+                             it and whose assignee posted the PR URL on the card, once per comment (QA posts as the agents'
+                             account, which counts as no person)
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
@@ -641,6 +644,44 @@ def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_la
     return False, "waiting"
 
 
+QA_ROUND = re.compile(r"QA round \d+\b", re.I)
+QA_CHANGES = re.compile(r"\bchanges? (?:requested|needed|required)\b|\b(?:update|fix|rework)s? (?:needed|required)\b"
+                        r"|\bpropose fix\b|\bneeds? (?:an? )?(?:fix|update|rework|changes?)\b", re.I)
+QA_PROFILE = re.compile(r"(?:^|[-_])(?:qa|review(?:er)?)$", re.I)
+
+
+def qa_asks_changes(body):
+    """True for a QA verdict comment ("QA round N — changes requested", "... update needed", "PROPOSE FIX") whose
+    verdict (its first sentence) asks for a change. PASS rounds and other comments are False."""
+    first = re.sub(r"[#*_`]", "", (body or "").strip().split("\n", 1)[0]).strip()
+    return bool(QA_ROUND.match(first)) and bool(QA_CHANGES.search(re.split(r"\.(?:\s|$)", first, 1)[0]))
+
+
+def owns_pr(conn, task_id, who, slug, num):
+    """True when the card's assignee posted the PR's URL in a comment on it: the card that carries the PR, not one that
+    only names it while it waits for that PR to merge."""
+    try:
+        rows = conn.execute("select body from task_comments where task_id = ? and author = ? and body like ?",
+                            (task_id, who, f"%github.com/{slug}/pull/{num}%")).fetchall()
+    except sqlite3.Error:
+        return False
+    url = re.compile(rf"github\.com/{re.escape(slug)}/pull/{num}(?!\d)", re.I)
+    return any(url.search(body or "") for body, in rows)
+
+
+def qa_change_rounds(slug, num, since):
+    """[(comment id, url)] for QA verdicts asking for changes on a PR, posted after `since`. QA posts as the agents'
+    GitHub account, so pr_verdict ignores them; an implementer parked on QA feedback in its own card slept on (3 Dec)."""
+    rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "comments"], timeout=60)
+    try:
+        comments = (json.loads(js or "{}") or {}).get("comments") if rc == 0 else None
+    except (ValueError, AttributeError):
+        comments = None
+    after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
+    return [(c["id"], c.get("url") or f"{slug}#{num}") for c in comments or [] if isinstance(c, dict) and c.get("id")
+            and (c.get("createdAt") or "") >= after and qa_asks_changes(c.get("body"))]
+
+
 UNTIL = re.compile(r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:?\d{2})?)")
 SHARED_LOCAL_CI_SLOT = re.compile(
     r"^waiting for the shared (?:(?:heavy )?local ci slot\b|heavy[ -]test slot"
@@ -749,6 +790,7 @@ def pr_resume():
     done = state.setdefault("pr_resumed", {})
     # an approval is timeless: without this, every re-block of the same card resumes it again (block loop)
     used = state.setdefault("pr_resumed_why", {})
+    qa_woken = state.get("qa_round_woken", [])   # "<card>:<comment id>": each QA verdict wakes a card once
     # Separate from the periodic alert writer and from the most recent approval/timer reason.
     ci_seen = load("pr-ci-resumed.json", {})
     ci_changed = False
@@ -797,6 +839,18 @@ def pr_resume():
                       load("config.json", {}).get("default_repo", ""))
         if not prs:
             continue
+        if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
+            rounds = [(cid, url) for slug, num in prs if owns_pr(c, t["id"], t["who"], slug, num)
+                      for cid, url in qa_change_rounds(slug, num, t["since"]) if f"{t['id']}:{cid}" not in qa_woken]
+            if rounds:
+                links = ", ".join(url for _, url in rounds)
+                rc, out = resume_card(t, f"QA asked for changes on the PR: {links}. Read that QA round, fix it on this "
+                                         f"card, then hand the PR back to QA.")
+                if rc == 0:
+                    done[t["id"]] = t["since"]
+                    qa_woken = state["qa_round_woken"] = (qa_woken + [f"{t['id']}:{cid}" for cid, _ in rounds])[-500:]
+                    print(f"🔁 {t['id']} ({t['who']}) resumed for QA changes: {links}")
+                continue
         results = [(slug, num, *pr_approved(slug, num, t["since"], owner)) for slug, num in prs]
         results = [r for r in results if r[2] is not None]  # superseded PRs don't count
         if not results:
@@ -1041,6 +1095,22 @@ def selftest():
     assert clip("one two three four", 12) == "one two…" and clip("short", 10) == "short" and len(clip("x" * 50, 20)) == 20
     assert PR_URL.findall("see https://github.com/a/b/pull/3 and PR #4") == [("a/b", "3")]
     assert APPROVE_WORDS.match("Approved, go ahead") and APPROVE_WORDS.match("LGTM") and not APPROVE_WORDS.match("not approved")
+    # QA verdict wording seen on PRs: only the verdict sentence counts, so a PASS that mentions earlier changes stays quiet
+    for body in ("### QA round 1 — changes requested\n\nx", "**QA round 1 — changes needed.** Keep it draft.",
+                 "QA round 1 — **Changes requested.** The harness", "## QA round 1 — Local checks passed; update needed before merge",
+                 "QA round 2, AC7: PROPOSE FIX for the logo"):
+        assert qa_asks_changes(body), body
+    for body in ("## QA round 2 — passed\n\nchanges requested earlier are fixed", "**QA round 3 — passed.** The changes requested are in.",
+                 "### QA round 3 follow-up — hosted checks passed", "Details — QA round 1: changes requested", "", None):
+        assert not qa_asks_changes(body), body
+    assert QA_PROFILE.search("team-qa") and QA_PROFILE.search("qa") and not QA_PROFILE.search("team-dev")
+    oc = sqlite3.connect(":memory:")
+    assert not owns_pr(oc, "t", "team-dev", "o/r", "67")   # no comments table: no wake, no crash
+    oc.executescript("create table task_comments(task_id, author, body);"
+                     "insert into task_comments values ('t', 'team-dev', 'opened https://github.com/o/r/pull/677'),"
+                     "('t', 'team-qa', 'see https://github.com/o/r/pull/5');")
+    assert owns_pr(oc, "t", "team-dev", "o/r", "677") and not owns_pr(oc, "t", "team-dev", "o/r", "67")
+    assert not owns_pr(oc, "t", "team-dev", "o/r", "5")    # posted by someone else
     # pr-resume: dev asks for review, QA passes and parks the card, a person approves -> back to dev, then resumed;
     # a FOCUS HOLD card with an approved PR stays parked
     h0, H = H, tempfile.mkdtemp(dir=D)
@@ -1055,7 +1125,8 @@ def selftest():
     kc.commit()
     assert implementer(kc, "t_1", "team-dev") is None and implementer(kc, "t_2", "team-qa") is None
     calls, g = [], globals()
-    saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished")}
+    saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished", "qa_change_rounds")}
+    g["qa_change_rounds"] = lambda *a: []
     g["kanban_waiting"] = lambda: [
         {"id": "t_1", "who": "team-qa", "title": "x", "since": 5, "reason": "waiting on https://github.com/o/r/pull/7", "status": "scheduled"},
         {"id": "t_2", "who": "team-dev", "title": "y", "since": 5, "reason": "FOCUS HOLD (x) https://github.com/o/r/pull/8", "status": "scheduled"},
