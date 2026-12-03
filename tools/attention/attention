@@ -11,12 +11,16 @@
   renewals add --date DATE NAME [--note TEXT] | remove NAME | list
   attention pr-resume        scheduled every few minutes: unblocks a blocked Kanban card whose GitHub PR (full URL in the
                              card) was approved, merged, labelled `approved`, or approved in a comment by the owner
-                             (config github_owner; unset: any human but the agents) after the card was blocked; the agent then carries on by itself
+                             (config github_owner; unset: any human but the agents) after the card was blocked; the agent then carries on by itself.
+                             Finished hosted checks wake a card that waits for them; when they are green on a head that only
+                             merged or rebased the base branch since the card's "QA passed at <sha>" (same PR diff), the QA
+                             pass carries and the card goes to its implementer to merge instead of waking QA again
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import re
@@ -469,6 +473,58 @@ def ci_finished(prs):
     return done
 
 
+QA_PASS = re.compile(r"\bQA passed at ([0-9a-f]{40})\b")
+
+
+def qa_passed_head(conn, task_id):
+    """The newest full SHA a card records as "QA passed at <sha>" (comments, park and block reasons), else None."""
+    try:
+        rows = conn.execute("select body, created_at from task_comments where task_id = ? union all "
+                            "select payload, created_at from task_events where task_id = ? and kind in "
+                            "('blocked', 'block_loop_detected', 'scheduled') order by 2 desc", (task_id, task_id)).fetchall()
+    except sqlite3.Error:
+        return None
+    return next((QA_PASS.findall(text)[-1] for text, _ in rows if QA_PASS.search(text or "")), None)
+
+
+def pr_diff_id(slug, base, sha):
+    """Digest of a revision's own changes (three-dot compare from its merge base with the base branch); None if unreadable."""
+    rc, out = run([f"{H}/.local/bin/gh", "api", "-H", "Accept: application/vnd.github.diff",
+                   f"repos/{slug}/compare/{base}...{sha}"], timeout=60)
+    if rc or not out.strip():
+        return None
+    # shortcut: hunk positions and blob ids drop out but context lines stay, so a base change right next to the PR's
+    # own lines counts as a PR change (QA wakes as before); compare with git range-diff if that proves too strict
+    return hashlib.sha256("\n".join(l for l in out.splitlines() if not l.startswith(("index ", "@@"))).encode()).hexdigest()
+
+
+def qa_carry(conn, task_id, prs, fresh):
+    """Why the card's QA pass carries, when every fresh hosted result is green and is for a head that differs from the
+    QA-passed revision only by merging or rebasing the base branch (the PR's own diff is identical). None otherwise:
+    a failure, a changed or unreadable diff, or a head that moved again wakes the card as before."""
+    passed = qa_passed_head(conn, task_id)
+    if not passed or any(": FAILED " in f for f in fresh):
+        return None
+    notes = []
+    for slug, num in prs:
+        if not any(f.startswith(f"{slug}#{num} hosted checks ") for f in fresh):
+            continue
+        rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "headRefOid,baseRefName"], timeout=60)
+        try:
+            d = json.loads(js) if rc == 0 else None
+        except ValueError:
+            d = None
+        head, base = (d.get("headRefOid"), d.get("baseRefName")) if isinstance(d, dict) else (None, None)
+        if (not isinstance(head, str) or not isinstance(base, str) or not base or head == passed
+                or not any(f.startswith(f"{slug}#{num} hosted checks finished at {head[:7]}:") for f in fresh)):
+            return None
+        old = pr_diff_id(slug, base, passed)
+        if old is None or old != pr_diff_id(slug, base, head):
+            return None
+        notes.append(f"QA carries to {head[:8]}: only {base} changed since the QA pass at {passed[:8]} (same PR diff)")
+    return "; ".join(notes) or None
+
+
 def pr_approved(slug, num, since, owner):
     """(approved, why) for one PR, via the gh wrapper (it picks the repo's sealed token from -R)."""
     rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
@@ -773,11 +829,19 @@ def pr_resume():
                     keys.update(evidence)
             if fresh:
                 ci = "; ".join(fresh)
-                rc, out = resume_card(t, f"Resumed automatically: {ci}. Carry on with the step that waited for these checks.")
+                carry = qa_carry(c, t["id"], prs, fresh)
+                # A base-only update keeps the QA pass: green checks go to the implementer to merge, not to QA for
+                # another run (QA re-ran after every unrelated base merge: 78 runs on one card)
+                who = carry and implementer(c, t["id"], t["who"])
+                if who and run([f"{H}/.local/bin/hermes", "kanban", "reassign", t["id"], who])[0] == 0:
+                    t = dict(t, who=who)
+                note = (f"{carry}. Hosted checks: {ci}. No new QA run; carry on with the merge step." if carry
+                        else f"{ci}. Carry on with the step that waited for these checks.")
+                rc, out = resume_card(t, f"Resumed automatically: {note}")
                 if rc == 0:
                     done[t["id"]] = t["since"]
                     already.update(keys)
-                    print(f"🔓 {t['id']} ({t['who']}) resumed: {ci}")
+                    print(f"🔓 {t['id']} ({t['who']}) resumed: {carry or ci}")
             if already != before:
                 ci_seen[t["id"]] = sorted(already)
                 ci_changed = True
