@@ -19,6 +19,7 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   (title codes GO-LIVE / POST-LAUNCH keep the go-live / post-launch label on the issue; a retitled card updates the title it created)
   full_refresh_hours              re-apply every card's Status/Waiting on this often, healing lanes moved elsewhere (default 6)
   keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
+  keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
 A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
 in its comments) maps to it; otherwise one issue is created. The
 mapping lives in ~/agents/kanban-github/map.json; GitHub never sees card ids or VM paths. Status follows the card
@@ -99,7 +100,8 @@ REPORTER_LINE = re.compile(r"(?im)^[ \t]*Reporter:.*$")
 
 def reporter(text, people):
     """GitHub login of the person a "Reporter: <alias>" line names (who asked for the work), or None. A reporter is
-    named in the issue body and never becomes an assignee."""
+    named in the issue body and never becomes an assignee (owner decision 17 Nov 2026: issues he asked for show
+    "Reported by @<login>"; the raw alias line itself stays internal)."""
     m = REPORTER.search(text or "")
     if not m:
         return None
@@ -281,7 +283,9 @@ def gh(*args, check=True):
 
 
 def desired(card, conf, people):
-    who = owners(card["body"], people)
+    # The raw "Reporter: <alias>" line stays internal; only the resolved "Reported by @login" line is published.
+    source = REPORTER_LINE.sub("", card["body"])
+    who = owners(source, people)
     logins = (sorted({g for p in who for g in p.get("github", [])}) or conf.get("role_github", {}).get(card["assignee"], [])
               or ([conf["default_assignee"]] if conf.get("default_assignee") else []))
     labels = list(conf.get("role_labels", {}).get(card["assignee"], []))
@@ -289,14 +293,14 @@ def desired(card, conf, people):
         labels.append(conf["owner_label"])
     # Only the first introductory sentence is a public-summary candidate.
     # Do not copy detailed work instructions, even when written on one line.
-    lead = (REPORTER_LINE.sub("", card["body"]).strip().splitlines() or [""])[0]
+    lead = (source.strip().splitlines() or [""])[0]
     summary = public_text(re.split(r"(?<=[.!?])\s+", lead, maxsplit=1)[0])[:1800]
     rep = reporter(card["body"], people)
     body = (f"{summary}\n\n" + (f"Reported by @{rep}.\n\n" if rep else "") + "---\n"
             "Use this issue for requirements, deliverables and review evidence. "
             "Creating this issue does not grant implementation, merge or release approval.").strip()
     return {"title": (public_text(card["title"]) or FALLBACK_TITLE)[:240], "body": body, "assignees": logins, "labels": sorted(set(labels)),
-            "milestone": week_for(card["title"] + " " + card["body"][:400], conf.get("weeks", [])),
+            "milestone": week_for(card["title"] + " " + source[:400], conf.get("weeks", [])),
             "status": "Done" if card["status"] == "done" else status_for(card["status"], card["kind"], card["reason"], people),
             "waiting": waiting_on(card["status"], card["reason"], people)}
 
@@ -448,6 +452,10 @@ def main(args):
     people = json.load(open(os.path.expanduser(conf["people_from"])))["people"] if conf.get("people_from") else []
     mp = json.load(open(f"{D}/map.json")) if os.path.exists(f"{D}/map.json") else {}
     dry = not args or args[0] == "plan"
+    keep_open = conf.get("keep_open_issues", [])
+    if not isinstance(keep_open, list) or any(type(n) is not int or n <= 0 for n in keep_open):
+        raise ValueError("keep_open_issues must be a list of positive issue numbers")
+    keep_open = set(keep_open)
     repo, owner, num = conf["repo"], conf["owner"], str(conf["project"])
     holds = {k.removeprefix("pending-create:") for k in mp if k.startswith("pending-create:")}
     todo = [c for c in cards(conf) if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp or c["id"] in holds)]
@@ -459,8 +467,11 @@ def main(args):
         every = cards(conf)
         for c in todo:
             d = desired(c, conf, people)
-            if c["status"] == "done" and unfinished_issue_work(c, every, mp):
-                d["status"] = "Held (unfinished work)"
+            if c["status"] == "done":
+                if (mp.get(c["id"]) or referenced_issue(c)) in keep_open:
+                    d["status"] = "Held (manual completion)"
+                elif unfinished_issue_work(c, every, mp):
+                    d["status"] = "Held (unfinished work)"
             tag = ("CHECK" if c["id"] in holds else
                    f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else "NEW")
             print(f"  {tag:5} {d['status'] or '-':24} {d['milestone'] or '-':22} {','.join(d['assignees']) or '-':40} {d['title'][:70]}")
@@ -502,11 +513,11 @@ def main(args):
         if c["id"] in holds:
             unresolved.append(c["id"])
             continue  # an earlier issue create may have committed; no automatic retry or binding
-        # veto both the issue close and project Done (which can auto-close it) while linked work is live
-        if c["status"] == "done" and unfinished_issue_work(c, every, mp):
+        n = mp.get(c["id"]) or referenced_issue(c)
+        # Block both explicit close and project Done (which can auto-close).
+        if c["status"] == "done" and (n in keep_open or unfinished_issue_work(c, every, mp)):
             continue
         d = desired(c, conf, people)
-        n = mp.get(c["id"]) or referenced_issue(c)
         created = c["id"] in mp and mp.get(f"created:{c['id']}")
         if not n:
             args_ = ["issue", "create", "-R", repo, "--title", d["title"], "--body", d["body"]]
@@ -620,12 +631,13 @@ def selftest():
     assert week_for("O4 · by 13 Nov: decisions", weeks) == "Week 1 · 9–15 Nov"
     people = [{"key": "a", "aliases": ["owner2"], "github": ["gh-a"]}, {"key": "f", "aliases": ["founder1"], "github": []}]
     assert [p["key"] for p in owners("Human owner owner2; QA x. AC1 founder1 approves", people)] == ["a"]
-    # a Reporter line names who asked for the work in the issue body; it never makes them an owner
+    # A Reporter line is private even when its alias resolves to a GitHub login.
     rep_card = {"id": "t_r", "status": "ready", "kind": "", "reason": "", "assignee": "team-dev", "title": "R x",
                 "body": "Clean up the docs.\nReporter: owner2 (Owner Two).\nMore detail."}
-    d = desired(rep_card, {"role_github": {"team-dev": ["gh-dev"]}}, people)
-    assert d["assignees"] == ["gh-dev"] and "Reported by @gh-a." in d["body"] and d["body"].startswith("Clean up the docs."), d
-    assert reporter("Reporter: nobody", people) is None and owners("Reporter: owner2", people) == []
+    conf = {"role_github": {"team-dev": ["gh-dev"]}}
+    d = desired(rep_card, conf, people)
+    assert d == desired(dict(rep_card, body="Clean up the docs.\nMore detail."), conf, people), d
+    assert d["assignees"] == ["gh-dev"] and d["body"].startswith("Clean up the docs."), d
     assert sanitize("See t_1234abcd and ~/work/x/docs/a.md in the Kanban card") == "See and in the task task"
     assert status_for("scheduled", "", "waiting on founder1 for facts", people) == "Awaiting Human Approval"
     assert status_for("scheduled", "", "waiting on capacity after v1.0", people) == "Paused"
