@@ -95,6 +95,12 @@ done
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)
 t=$(df --output=pcent /tmp 2>/dev/null | tail -1 | tr -dc 0-9); [ "${t:-0}" -ge 70 ] && p+=("/tmp is ${t}% full (RAM, per-user quota on some VMs): move large scratch to ~/work/tmp")
+# Report only unresolved approval waits tied to an active, admitted Kanban run (read-only; never prints prompts)
+if ka=$(/usr/bin/python3 "$HOME/agents/src/approval-notify/kanban-approval-health.py"); then
+  [ -z "$ka" ] || p+=("$ka")
+else
+  p+=("Kanban approval wait health check could not read the approval queue or board")
+fi
 # paused jobs: an outage pauses failing jobs and their issues close as "job paused", so nobody resumed them (1 Dec)
 pj=$(python3 - <<'PY'
 import glob, json, os
