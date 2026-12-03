@@ -21,7 +21,9 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
   keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
 A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
-in its comments) maps to it; otherwise one issue is created. The
+in its comments) maps to it; so does exactly one OPEN issue no card maps to, with the same title code (text before
+" · ") and title words, or the same code and named in the card body (several such issues: nothing is created and the sync fails with a
+line naming the card); otherwise one issue is created. The
 mapping lives in ~/agents/kanban-github/map.json; GitHub never sees card ids or VM paths. Status follows the card
 (todo Backlog, ready Ready, running In Progress, review In Review, waiting on a person Awaiting Human Approval, parked
 Paused, blocked Blocked, needs_input Needs Clarification) except while the issue has a linked PR (board-sync owns those).
@@ -180,6 +182,33 @@ def referenced_issue(card):
             if m is None and card.get("comment_issue") == int(number):
                 return None
     return int(next(g for g in m.groups() if g)) if m else card.get("comment_issue")
+
+
+def title_key(title):
+    """(code, words) of a card or issue title: the code before " · " without a "#N" added to it, and the remaining
+    words with case and punctuation folded ("C1-APP #613 · Delete it!" and "C1-APP · delete it" compare equal)."""
+    code, sep, rest = (title or "").partition(" · ")
+    if not sep:
+        code, rest = "", code
+    return re.sub(r"\s*#\d+\b", "", code).strip().upper(), re.findall(r"[^\W_]+", rest.lower())
+
+
+def same_work_issues(card, issues, mp):
+    """Open issues (gh issue list rows) already carrying this card's work, so creating one would duplicate it (agents
+    opened issues by hand, 1-2 Dec): not mapped to any card, and the same code and title words, or the same code and
+    named in the card body. A shared classification code (GO-LIVE) alone is not the same work: trackers carry it too."""
+    if not public_text(card["title"]):
+        return []  # a private title is published as the fallback title, which must never match
+    code, words = title_key(card["title"])
+    named = {int(n) for n in re.findall(r"(?:#|/issues/)(\d{1,5})\b", card.get("body", ""))}
+    taken = {v for k, v in mp.items() if k.startswith("t_")}
+    return sorted(i["number"] for i in issues if i["number"] not in taken and title_key(i["title"])[0] == code
+                  and (words and title_key(i["title"])[1] == words or code not in ("", *CODE_LABELS) and i["number"] in named))
+
+
+def open_issues(repo):
+    # shortcut: the newest 1000 open issues only; page through gh api if a repo ever keeps more open
+    return json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "1000", "--json", "number,title"))
 
 
 def unfinished_issue_work(card, all_cards, mapping):
@@ -462,7 +491,12 @@ def main(args):
     if dry:
         new = [c for c in todo if c["id"] not in holds and c["id"] not in mp and not referenced_issue(c)]
         held = sum(c["id"] in holds for c in todo)
-        print(f"{len(todo)} cards mirrored: {len(new)} new issues, {len(todo) - len(new) - held} existing"
+        issues = open_issues(repo) if new else []
+        same = {c["id"]: same_work_issues(c, issues, mp) for c in new}
+        adopt = sum(len(v) == 1 for v in same.values())
+        several = sum(len(v) > 1 for v in same.values())
+        print(f"{len(todo)} cards mirrored: {len(new) - adopt - several} new issues, {len(todo) - len(new) - held} existing"
+              + (f", {adopt} open issue(s) to adopt" if adopt else "") + (f", {several} with several matching open issues" if several else "")
               + (f", {held} create outcome(s) to check" if held else ""))
         every = cards(conf)
         for c in todo:
@@ -473,7 +507,9 @@ def main(args):
                 elif unfinished_issue_work(c, every, mp):
                     d["status"] = "Held (unfinished work)"
             tag = ("CHECK" if c["id"] in holds else
-                   f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else "NEW")
+                   f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else
+                   f"ADOPT #{same[c['id']][0]}" if len(same[c["id"]]) == 1 else
+                   "SEVERAL " + ",".join(f"#{x}" for x in same[c["id"]]) if same[c["id"]] else "NEW")
             print(f"  {tag:5} {d['status'] or '-':24} {d['milestone'] or '-':22} {','.join(d['assignees']) or '-':40} {d['title'][:70]}")
         return
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # taken before reading GitHub
@@ -508,7 +544,7 @@ def main(args):
     # Board workflows and people can move a lane behind the sync's back; the state cache below would never notice.
     # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself.
     refresh = time.time() - float(mp.get("_refreshed_at", 0) or 0) > float(conf.get("full_refresh_hours", 6)) * 3600
-    unresolved = []
+    unresolved, ambiguous = [], []
     for c in todo:
         if c["id"] in holds:
             unresolved.append(c["id"])
@@ -519,6 +555,16 @@ def main(args):
             continue
         d = desired(c, conf, people)
         created = c["id"] in mp and mp.get(f"created:{c['id']}")
+        if not n:  # an open issue may already carry this work: adopt it like a referenced one instead of creating
+            same = same_work_issues(c, open_issues(repo), mp)
+            if len(same) > 1:
+                print(f"kanban-github: {c['id']} matches several open issues ({', '.join(f'#{x}' for x in same)}); none created. "
+                      "Name the right one as 'issue #N' early in the card body, or close the duplicates.", file=sys.stderr)
+                ambiguous.append(c["id"])
+                continue
+            if same:
+                n = same[0]
+                print(f"adopted open #{n} for {c['id']} (same code and title, or named in its body); no new issue")
         if not n:
             args_ = ["issue", "create", "-R", repo, "--title", d["title"], "--body", d["body"]]
             for a in d["assignees"]:
@@ -617,8 +663,11 @@ def main(args):
         save_sync_map(mp)
     if changed:
         print(f"kanban-github: {changed} change(s)")
-    if unresolved:
-        raise RuntimeError(f"{len(unresolved)} uncertain issue create outcome(s); use 'kanban-github plan' to identify CHECK rows")
+    problems = ([f"{len(unresolved)} uncertain issue create outcome(s); use 'kanban-github plan' to identify CHECK rows"] if unresolved else []) + (
+        [f"{len(ambiguous)} card(s) match several open issues, so none was created ({', '.join(ambiguous)}); "
+         "see SEVERAL rows in 'kanban-github plan'"] if ambiguous else [])
+    if problems:  # a failed run is what the self-check reports
+        raise RuntimeError("; ".join(problems))
 
 
 def selftest():
@@ -636,8 +685,17 @@ def selftest():
                 "body": "Clean up the docs.\nReporter: owner2 (Owner Two).\nMore detail."}
     conf = {"role_github": {"team-dev": ["gh-dev"]}}
     d = desired(rep_card, conf, people)
-    assert d == desired(dict(rep_card, body="Clean up the docs.\nMore detail."), conf, people), d
+    plain = desired(dict(rep_card, body="Clean up the docs.\nMore detail."), conf, people)
+    assert dict(d, body="") == dict(plain, body="") and "owner2" not in d["body"] and "Reporter" not in d["body"], d
+    assert d["body"] == plain["body"].replace("docs.\n\n", "docs.\n\nReported by @gh-a.\n\n", 1), d  # only the attribution line
     assert d["assignees"] == ["gh-dev"] and d["body"].startswith("Clean up the docs."), d
+    assert title_key("C1-APP #613 · 30 Nov–6 Dec: Delete it!") == ("C1-APP", ["30", "nov", "6", "dec", "delete", "it"])
+    issues = [{"number": 11, "title": "C1-APP · 30 Nov–6 Dec: delete it"}, {"number": 12, "title": "C1-QA · 30 Nov–6 Dec: delete it"}]
+    assert same_work_issues({"title": "C1-APP · 30 Nov-6 Dec: Delete it", "body": ""}, issues, {}) == [11]
+    assert same_work_issues({"title": "C1-APP · 30 Nov-6 Dec: Delete it", "body": ""}, issues, {"t_1": 11}) == []  # another card's
+    assert same_work_issues({"title": "C1-QA · other words", "body": "Checks issue #11 and #12."}, issues, {}) == [12]  # same code only
+    assert same_work_issues({"title": "Delete it", "body": "#11"}, issues, {}) == []  # no code: titles must match
+    assert same_work_issues({"title": "GO-LIVE · check x", "body": "on tracker #3"}, [{"number": 3, "title": "GO-LIVE · tracker"}], {}) == []
     assert sanitize("See t_1234abcd and ~/work/x/docs/a.md in the Kanban card") == "See and in the task task"
     assert status_for("scheduled", "", "waiting on founder1 for facts", people) == "Awaiting Human Approval"
     assert status_for("scheduled", "", "waiting on capacity after v1.0", people) == "Paused"
