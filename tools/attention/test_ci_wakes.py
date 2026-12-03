@@ -33,14 +33,19 @@ class CheckWakes(unittest.TestCase):
         self.jobs = {}
         self.wakes = []
         self.attempts = []
+        self.woken = []
+        self.reassigns = []
+        self.diffs = {}
+        self.passed = None
+        self.holder = 'dev'
         self.outcome = 0
         self.approval = (False, 'waiting')
         self.reason = 'waiting on current hosted checks for PR #49'
         self.since = 2000000000
         fake = dict(H=str(self.home), load=self.load, save=self.save, newer_focus_hold=lambda *a: False,
                     kanban_waiting=self.waiting, quota_back=lambda _: None,
-                    pr_approved=lambda *a: self.approval, implementer=lambda *a: None,
-                    run=self.provider, resume_card=self.resume)
+                    pr_approved=lambda *a: self.approval, implementer=lambda *a: 'dev' if self.passed else None,
+                    qa_passed_head=lambda *a: self.passed, run=self.provider, resume_card=self.resume)
         p = patch.dict(G, fake)
         p.start()
         self.addCleanup(p.stop)
@@ -52,7 +57,7 @@ class CheckWakes(unittest.TestCase):
         self.state[name] = json.loads(json.dumps(data))
 
     def waiting(self):
-        return [{'id': 'target', 'who': 'dev', 'title': '', 'since': self.since,
+        return [{'id': 'target', 'who': self.holder, 'title': '', 'since': self.since,
                  'reason': self.reason, 'status': 'scheduled'}]
 
     def provider(self, cmd, **kwargs):
@@ -63,6 +68,12 @@ class CheckWakes(unittest.TestCase):
             if cmd[-1] == 'headRefOid,state':
                 view = self.recheck.get(cmd[3], view)
             return 0, json.dumps(view)
+        if cmd[1:3] == ['kanban', 'reassign']:
+            self.reassigns.append(cmd[3:])
+            return 0, ''
+        if '/compare/' in cmd[-1]:
+            diff = self.diffs.get(cmd[-1].rsplit('...', 1)[1])
+            return (0, diff) if diff else (1, '')
         self.assertEqual(cmd[1], 'api')  # any unexpected operation fails the test
         self.assertTrue(cmd[2].startswith(f'repos/{REPO}/actions/jobs/'), cmd)
         job = self.jobs.get(int(cmd[2].split('/')[-1]))
@@ -74,7 +85,7 @@ class CheckWakes(unittest.TestCase):
         checks = list(view.get('statusCheckRollup', [])) if append else []
         checks.append(dict(__typename='CheckRun', name=label, status=status, conclusion=conclusion,
                            detailsUrl=f'https://github.com/{REPO}/actions/runs/{run}/job/{job}', completedAt=completed))
-        view.update(state='OPEN', headRefOid=head, statusCheckRollup=checks)
+        view.update(state='OPEN', headRefOid=head, baseRefName='main', statusCheckRollup=checks)
         self.jobs[job] = dict(id=job, run_id=run, run_attempt=attempt, head_sha=head,
                               status=status.lower(), conclusion=conclusion.lower(), completed_at=completed)
 
@@ -82,6 +93,7 @@ class CheckWakes(unittest.TestCase):
         self.attempts.append(why)
         if self.outcome == 0:
             self.wakes.append(why)
+            self.woken.append(task['who'])
         return self.outcome, ''
 
     def tick(self):
@@ -248,6 +260,41 @@ class CheckWakes(unittest.TestCase):
         self.check('49', 500, 1, 501, completed='2026-11-29T19:22:00Z')
         self.tick()
         self.assertEqual(len(self.wakes), 1, self.wakes)
+
+    def qa_passed_then_refreshed(self, own_change=False, conclusion='SUCCESS'):
+        """QA passed at HEAD (card with QA, Dev implemented); the PR is now at OTHER_HEAD with finished checks."""
+        self.passed, self.holder = HEAD, 'qa'
+        self.diffs[HEAD] = 'diff --git a/x b/x\nindex 1111..2222 100644\n@@ -1,2 +1,2 @@ f\n a\n-b\n+c\n'
+        self.diffs[OTHER_HEAD] = ('diff --git a/x b/x\nindex 3333..4444 100644\n@@ -40,2 +40,2 @@ f\n a\n-b\n+'
+                                  + ('d' if own_change else 'c') + '\n')
+        self.check('49', 500, 1, 501, head=OTHER_HEAD, conclusion=conclusion)
+
+    def test_base_only_update_carries_qa_and_hands_green_checks_to_implementer_once(self):
+        self.qa_passed_then_refreshed()
+        self.tick()
+        self.tick()  # same attempt on a later tick: no second note
+        self.assertEqual(self.reassigns, [['target', 'dev']])
+        self.assertEqual(self.woken, ['dev'], self.wakes)
+        self.assertIn('QA carries to bbbbbbbb: only main changed since the QA pass at aaaaaaaa', self.wakes[0])
+        self.assertIn('1 passed', self.wakes[0])
+        self.assertNotIn('step that waited', self.wakes[0])
+
+    def test_own_diff_change_failure_or_unreadable_diff_wakes_as_before(self):
+        for case in ('own change', 'failure', 'unreadable'):
+            with self.subTest(case=case):
+                self.state.clear()
+                self.wakes.clear()
+                self.woken.clear()
+                self.qa_passed_then_refreshed(own_change=case == 'own change',
+                                              conclusion='FAILURE' if case == 'failure' else 'SUCCESS')
+                if case == 'unreadable':
+                    del self.diffs[OTHER_HEAD]
+                self.tick()
+                self.assertEqual(self.reassigns, [])
+                self.assertEqual(self.woken, ['qa'])
+                self.assertEqual(len(self.wakes), 1, self.wakes)
+                self.assertNotIn('QA carries', self.wakes[0])
+                self.assertIn('step that waited for these checks', self.wakes[0])
 
 
 if __name__ == '__main__':
