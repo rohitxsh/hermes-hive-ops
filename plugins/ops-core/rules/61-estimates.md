@@ -1,0 +1,6 @@
+---
+profiles: @team
+---
+- Estimates come from data: read `~/agents/estimation.md` before you give one. kanban-stats refreshes it every morning from this machine's history: real created→done times per role, PR open→merge time, QA rounds per PR, CI and parked-wait times, the current queue and capacity (parallel cards, CPU/RAM, exclusive locks, model quotas). Don't estimate from a guess or from how long the work "should" take.
+- When work starts, the person it's for gets an estimate with it. A PM starting a module or feature tells the human owner, in the kickoff message and on its GitHub issue. The implementer starting a ticket posts it on the card's issue, and states it in the first update to a human teammate who's waiting on it. Give a range, likely (median) to worst (p80), as dates or hours, plus: the tickets on the critical path, the expected QA rounds, any security review, each human approval or decision (add the p80 parked wait for each), and the single biggest risk. One line each.
+- Keep it honest. When the likely date moves by more than half a day, or a new blocker appears, tell the same person once with the new range and the reason, and update the issue. A PM's status update on a module lists each open ticket's current range.
