@@ -64,6 +64,13 @@ def _date_stamp(s):
         return False
 
 
+def _stamp_tail(text, m):
+    """True when the match ends in an unseparated YYYYMMDD that continues as a -HHMM stamp right after it,
+    e.g. the '2975-20261201' in 'verdict-2975-20261201-2310.md'. Spaced 4 4 4 numbers are still checked."""
+    g, nxt = m.group(), re.match(r"-(\d{4})(?!\d)", text[m.end():])
+    return bool(nxt and re.fullmatch(r"\d{8}", g[-8:]) and _date_stamp(g[-8:] + "-" + nxt.group(1)))
+
+
 def find(text):
     """[(kind, masked)] for sensitive-looking values in text."""
     out = []
@@ -73,7 +80,7 @@ def find(text):
             out.append(("payment card number", f"****{d[-4:]}"))
     for m in AADHAAR.finditer(text):
         d = re.sub(r"\D", "", m.group())
-        if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()):
+        if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()) and not _stamp_tail(text, m):
             out.append(("Aadhaar number", f"********{d[-4:]}"))
     for m in PAN.finditer(text):
         out.append(("PAN", f"{m.group()[:2]}*******{m.group()[-1]}"))
@@ -201,6 +208,14 @@ if __name__ == "__main__":
     assert find("cp -r qa/pr38-evidence-20261106-0006/ x && 202611060006.png") == []   # date-time stamps
     assert find("aadhaar 2026 1106 0006")[0][0] == "Aadhaar number"                    # same digits, spaced: checked
     assert find("aadhaar 2026-1106-0006") and find("id 202613060001")                  # not a stamp / no 13th month
+    _v = "gh pr comment 521 --body-file qa521-verdict-2975-20261201-2310.md"
+    assert find("aadhaar 297520261201") and _verhoeff("297520261201")             # these digits do pass Verhoeff
+    assert find(_v) == []                                                         # number + date-time stamp in a filename
+    assert find("aadhaar 2975 2026 1201-2310") and find("id 2975-20261201 x")      # spaced, or no -HHMM after: checked
+    assert find("f-2975-20261201-2510.md")                                        # bad hour: checked
+    _bad = "f-2975-20261301-2310.md"                                              # bad month: no exemption
+    assert not _stamp_tail(_bad, AADHAAR.search(_bad))
+    assert pre_tool_call("terminal", {"command": _v}) is None
     assert find("PAN ABCPE1234F") == [("PAN", "AB*******F")]
     assert find("ticket 1793531152 and ts 1793473582.3978465") == []
     assert pre_tool_call("send_message", {"message": "my card 4111111111111111"})["action"] == "approve"
