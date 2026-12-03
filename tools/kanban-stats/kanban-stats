@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""kanban-stats: write an estimation brief from this machine's own Kanban history (no model).
+
+Agents estimate tickets, features and modules from it: how long cards and PRs really take per role, how many QA
+rounds a PR needs, how long CI and waits take, the current queue and the machine's capacity.
+
+  kanban-stats [--days 14] [--repo OWNER/NAME] [--out PATH]
+
+--repo adds GitHub PR numbers (via gh): open-to-merge time and QA rounds (comments that start "QA round").
+--out defaults to ~/agents/estimation.md. Run daily from cron; `--selftest` checks the math.
+"""
+import json, os, re, sqlite3, statistics, subprocess, sys, time
+
+H = os.path.expanduser("~")
+
+
+def pct(xs, p):
+    """p-th percentile (0-100) of xs by nearest rank, or None."""
+    xs = sorted(x for x in xs if x is not None)
+    if not xs:
+        return None
+    k = max(0, min(len(xs) - 1, round(p / 100 * len(xs) + 0.5) - 1))
+    return xs[k]
+
+
+def hours(x):
+    if x is None:
+        return "–"
+    return f"{x / 60:.0f} min" if x < 3600 else (f"{x / 3600:.1f} h" if x < 72 * 3600 else f"{x / 86400:.1f} d")
+
+
+def card_stats(db, since):
+    """Per assignee: cards finished in the window, median/p80 ready-to-done time, median run length, QA returns."""
+    rows = db.execute("""
+        select t.id, t.assignee,
+               (select min(created_at) from task_events e where e.task_id=t.id and e.kind='created') c,
+               (select max(created_at) from task_events e where e.task_id=t.id and e.kind='completed') d,
+               (select count(*) from task_events e where e.task_id=t.id and e.kind in ('changes_requested','blocked')) back
+        from tasks t where t.status='done'""").fetchall()
+    out = {}
+    for _id, who, c, d, back in rows:
+        if c is None or d is None or d < since:
+            continue
+        s = out.setdefault(who or "?", {"n": 0, "cycle": [], "back": []})
+        s["n"] += 1; s["cycle"].append(d - c); s["back"].append(back)
+    runs = db.execute("select profile, ended_at-started_at from task_runs where started_at>=? and ended_at is not null",
+                      (since,)).fetchall()
+    for who, dur in runs:
+        out.setdefault(who or "?", {"n": 0, "cycle": [], "back": []}).setdefault("runs", []).append(dur)
+    return out
+
+
+def waits(db, since):
+    """Median/p80 time a card stays parked (scheduled or blocked) before it runs again."""
+    ev = db.execute("""select task_id, kind, created_at from task_events where created_at>=? and kind in
+        ('scheduled','blocked','unblocked','claimed') order by task_id, created_at""", (since,)).fetchall()
+    out, open_ = [], {}
+    for tid, kind, at in ev:
+        if kind in ("scheduled", "blocked"):
+            open_.setdefault(tid, at)
+        elif tid in open_:
+            out.append(at - open_.pop(tid))
+    return out
+
+
+def queue(db):
+    return db.execute("""select coalesce(assignee,'?'), sum(status='ready'), sum(status='running'), sum(status='todo'),
+        sum(status in ('scheduled','blocked')) from tasks where status in ('ready','running','todo','scheduled','blocked')
+        group by 1 order by 1""").fetchall()
+
+
+def gh_json(args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+
+
+def pr_stats(repo, since_iso):
+    prs = gh_json(["pr", "list", "-R", repo, "--state", "merged", "-L", "200", "--search", f"merged:>={since_iso}",
+                   "--json", "number,createdAt,mergedAt,comments"])
+    cyc, rounds, fails = [], [], 0
+    for p in prs:
+        t0 = time.mktime(time.strptime(p["createdAt"], "%Y-%m-%dT%H:%M:%SZ"))
+        t1 = time.mktime(time.strptime(p["mergedAt"], "%Y-%m-%dT%H:%M:%SZ"))
+        cyc.append(t1 - t0)
+        qa = [c for c in p.get("comments") or [] if re.match(r"\W*QA round", c.get("body") or "", re.I)]
+        rounds.append(len(qa))
+        fails += sum(1 for c in qa if re.search(r"(?i)\bfail|changes requested|update needed", c["body"][:120]))
+    runs = gh_json(["run", "list", "-R", repo, "-L", "200", "--json", "workflowName,createdAt,updatedAt,conclusion"])
+    ci = {}
+    for r in runs:
+        if r.get("conclusion") != "success":
+            continue
+        d = time.mktime(time.strptime(r["updatedAt"], "%Y-%m-%dT%H:%M:%SZ")) - time.mktime(
+            time.strptime(r["createdAt"], "%Y-%m-%dT%H:%M:%SZ"))
+        ci.setdefault(r["workflowName"], []).append(d)
+    return len(prs), cyc, rounds, fails, ci
+
+
+def capacity():
+    cfg = open(f"{H}/.hermes/config.yaml").read() if os.path.exists(f"{H}/.hermes/config.yaml") else ""
+    m = re.search(r"(?m)^\s*max_in_progress:\s*(\d+)", cfg)
+    mem = next((int(l.split()[1]) // 1048576 for l in open("/proc/meminfo") if l.startswith("MemTotal")), None) \
+        if os.path.exists("/proc/meminfo") else None
+    q = subprocess.run([f"{H}/.local/bin/quota-status"], capture_output=True, text=True, timeout=60) \
+        if os.path.exists(f"{H}/.local/bin/quota-status") else None
+    quota = [l.strip() for l in (q.stdout if q else "").splitlines() if re.search(r"\d+% used", l)][:4]
+    locks = sorted(os.path.basename(p) for p in __import__("glob").glob(f"{H}/.local/state/*.lock"))
+    return (m.group(1) if m else "?"), os.cpu_count(), mem, quota, locks
+
+
+def brief(days, repo):
+    now = time.time(); since = now - days * 86400
+    db = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True)
+    L = [f"# Estimation brief (generated {time.strftime('%d %b %Y %H:%M %Z')}, last {days} days, no model)", "",
+         "Estimate from these numbers, not from guesses. Give a range: likely (median) and worst (p80), then add each "
+         "known dependency: QA rounds, a person's approval, security review, CI, the heavy-test slot, quota resets.", "",
+         "## Cards finished, by assignee", "",
+         "| Assignee | Cards | Created→done median | p80 | Median run | Median returns (changes/blocks) |", "|---|---|---|---|---|---|"]
+    for who, s in sorted(card_stats(db, since).items()):
+        if not s.get("n") and not s.get("runs"):
+            continue
+        L.append(f"| {who} | {s['n']} | {hours(pct(s['cycle'], 50))} | {hours(pct(s['cycle'], 80))} | "
+                 f"{hours(pct(s.get('runs', []), 50))} | {pct(s['back'], 50) if s['back'] else '–'} |")
+    w = waits(db, since)
+    L += ["", f"Parked waits (scheduled/blocked until the next run): median {hours(pct(w, 50))}, p80 {hours(pct(w, 80))}, "
+          f"n={len(w)}.", ""]
+    if repo:
+        n, cyc, rounds, fails, ci = pr_stats(repo, time.strftime("%Y-%m-%d", time.gmtime(since)))
+        L += ["## Pull requests", "", f"{n} merged. Open→merge median {hours(pct(cyc, 50))}, p80 {hours(pct(cyc, 80))}. "
+              f"QA rounds per PR: median {pct(rounds, 50) if rounds else '–'}, p80 {pct(rounds, 80) if rounds else '–'}; "
+              f"{fails} QA rounds asked for changes.", "", "CI (successful runs, queue + run):", ""]
+        for wf, ds in sorted(ci.items(), key=lambda x: -len(x[1]))[:8]:
+            L.append(f"- {wf}: median {hours(pct(ds, 50))}, p80 {hours(pct(ds, 80))} (n={len(ds)})")
+        L.append("")
+    L += ["## Current queue", "", "| Assignee | Ready | Running | Todo | Parked |", "|---|---|---|---|---|"]
+    L += [f"| {a} | {r} | {u} | {t} | {p} |" for a, r, u, t, p in queue(db)]
+    mx, cpu, mem, quota, locks = capacity()
+    L += ["", "## Capacity", "", f"- Cards in progress at once (max_in_progress): {mx}; CPUs {cpu}; RAM {mem} GB.",
+          f"- Exclusive locks (one holder at a time; queue behind them): {', '.join(locks) or 'none'}.",
+          "- Model quotas (95% of a window is the limit):"] + [f"  - {q}" for q in quota] + [
+          "", "## How to estimate", "",
+          "- Ticket: the implementer's median created→done plus one QA round per expected round (median above); add the "
+          "security review when the change touches sign-in, sessions, passwords or data access; add the p80 parked wait "
+          "for every human approval or decision it needs.",
+          "- Feature or module: sum its tickets on the critical path (tickets that must go in order), then divide the "
+          "rest by the cards that can run in parallel (max_in_progress, minus the current queue). Add design and "
+          "architecture approval waits before development starts.",
+          "- Say the range (likely–worst), the assumptions and the biggest risk in one line each. Re-estimate and tell "
+          "the person when the likely date moves by more than half a day or a new blocker appears."]
+    return "\n".join(L) + "\n"
+
+
+def selftest():
+    assert pct([1, 2, 3, 4], 50) == 2 and pct([1, 2, 3, 4, 5], 80) == 4 and pct([], 50) is None
+    assert hours(90) == "2 min" and hours(7200) == "2.0 h" and hours(4 * 86400) == "4.0 d" and hours(None) == "–"
+    db = sqlite3.connect(":memory:")
+    db.executescript("""create table tasks(id, assignee, status); create table task_events(task_id, kind, created_at);
+        create table task_runs(profile, started_at, ended_at);
+        insert into tasks values ('a','dev','done'),('b','dev','ready');
+        insert into task_events values ('a','created',0),('a','completed',7200),('a','changes_requested',3600),
+                                       ('b','scheduled',100),('b','unblocked',700);
+        insert into task_runs values ('dev',10,610);""")
+    s = card_stats(db, -1)["dev"]
+    assert s["n"] == 1 and s["cycle"] == [7200] and s["back"] == [1] and s["runs"] == [600]
+    assert waits(db, -1) == [600]
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if "--selftest" in a:
+        selftest(); sys.exit()
+    opt = lambda k, d=None: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else d
+    out = os.path.expanduser(opt("--out", "~/agents/estimation.md"))
+    text = brief(int(opt("--days", 14)), opt("--repo"))
+    tmp = out + ".tmp"
+    open(tmp, "w").write(text); os.replace(tmp, out)
+    print(f"wrote {out} ({len(text)} chars)")
