@@ -8,12 +8,14 @@ from pathlib import Path
 import runpy
 
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 TARGET = os.environ.get('ATTENTION_TARGET', str(Path(__file__).with_name('attention')))
 NS = runpy.run_path(TARGET, run_name='attention_ci_wakes_test')
 G = NS['pr_resume'].__globals__
+PR_APPROVED = G['pr_approved']
 REPO = 'example/team'
 HEAD = 'a' * 40
 OTHER_HEAD = 'b' * 40
@@ -38,6 +40,7 @@ class CheckWakes(unittest.TestCase):
         self.diffs = {}
         self.passed = None
         self.holder = 'dev'
+        self.fetches = 0
         self.outcome = 0
         self.approval = (False, 'waiting')
         self.reason = 'waiting on current hosted checks for PR #49'
@@ -62,6 +65,7 @@ class CheckWakes(unittest.TestCase):
 
     def provider(self, cmd, **kwargs):
         if cmd[1:3] == ['pr', 'view']:
+            self.fetches += cmd[-1] != 'headRefOid,state'
             view = self.views.get(cmd[3])
             if view is None:
                 return 1, ''
@@ -71,6 +75,8 @@ class CheckWakes(unittest.TestCase):
         if cmd[1:3] == ['kanban', 'reassign']:
             self.reassigns.append(cmd[3:])
             return 0, ''
+        if cmd[1] == 'api' and cmd[-1].endswith('/reviews?per_page=100'):
+            return 0, '[[]]'
         if '/compare/' in cmd[-1]:
             diff = self.diffs.get(cmd[-1].rsplit('...', 1)[1])
             return (0, diff) if diff else (1, '')
@@ -331,7 +337,7 @@ class CheckWakes(unittest.TestCase):
                  '47351875457 and Secret scan 47351875404. QA and approval carry because the patch is unchanged.')
 
     def test_mergeable_pr_wakes_unmatched_wording_once_per_head(self):
-        self.reason = self.UNMATCHED
+        self.reason, self.since = self.UNMATCHED, time.time() - 3600
         self.assertIsNone(G['CI_WAIT'].search(self.reason))
         self.mergeable()
         self.tick()
@@ -361,7 +367,7 @@ class CheckWakes(unittest.TestCase):
                 self.state.clear()
                 self.views.clear()
                 self.attempts.clear()
-                self.reason = self.UNMATCHED
+                self.reason, self.since = self.UNMATCHED, time.time() - 3600
                 self.mergeable()
                 check = {k: change.pop(k) for k in ('status', 'conclusion') if k in change}
                 if check:
@@ -375,6 +381,42 @@ class CheckWakes(unittest.TestCase):
                                 if n == 'config.json' else self.state.get(n, d)):
                     self.tick()
                 self.assertEqual(self.attempts, [])
+
+    def test_fallback_waits_ten_minutes_after_the_park(self):
+        self.reason, self.since = self.UNMATCHED, time.time() - 300
+        self.mergeable()
+        self.tick()
+        self.assertEqual((self.attempts, self.fetches), ([], 0))
+        self.since = time.time() - 660
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+
+    def test_wait_for_someone_elses_merge_skips_the_fallback(self):
+        # a card waiting on another lane's PR (5 Dec) was woken while that PR was merely CLEAN, only to re-park
+        self.reason = ('Waiting for PR #49 to merge in the existing DevOps lane, then for hosted verification that the '
+                       'guard rejects both prohibited binaries. GitHub review 6190266364 approved head; PR remains open.')
+        self.since = time.time() - 3600
+        self.mergeable()
+        self.tick()
+        self.assertEqual((self.attempts, self.fetches), ([], 0))
+
+    def test_two_cards_naming_one_pr_cost_one_fetch(self):
+        self.since = time.time() - 3600
+        self.mergeable()
+        cards = [{'id': i, 'who': 'dev', 'title': '', 'since': self.since, 'reason': self.UNMATCHED, 'status': 'scheduled'}
+                 for i in ('first', 'second')]
+        with patch.dict(G, kanban_waiting=lambda: cards):
+            self.tick()
+        self.assertEqual(self.fetches, 1)
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+
+    def test_fallback_reuses_the_view_pr_approved_read(self):
+        self.reason, self.since = self.UNMATCHED, time.time() - 3600
+        self.mergeable()
+        with patch.dict(G, pr_approved=PR_APPROVED):
+            self.tick()
+        self.assertEqual(self.fetches, 1)   # pr_approved's own view; merge_ready read it from PR_VIEWS
+        self.assertEqual(len(self.wakes), 1, self.wakes)
 
     def test_approval_carry_wording_is_not_an_approval_wait(self):
         # PR #741-style park (5 Dec): its approval wake was used; green checks must still wake it
