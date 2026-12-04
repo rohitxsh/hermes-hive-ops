@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""heavy-slot: run a heavy test command under the VM's single heavy-test lock, in priority-then-arrival order.
+
+  heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]
+  heavy-slot --status
+  heavy-slot --selftest
+
+Plain `flock` wakes waiters in no particular order, so a short release-relevant check (QA's real-backend journey)
+could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
+in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. Tickets of
+dead processes are removed. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
+"""
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+STATE = os.environ.get("HEAVY_SLOT_DIR") or os.path.expanduser("~/.local/state")
+LOCK = os.path.join(STATE, "heavy-tests.lock")       # the same lock plain flock users take
+QUEUE = os.path.join(STATE, "heavy-slot-queue")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def tickets():
+    out = []
+    for name in os.listdir(QUEUE) if os.path.isdir(QUEUE) else []:
+        try:
+            prio, arrived, pid = name.split("-")
+            out.append((int(prio), int(arrived), int(pid), name))
+        except ValueError:
+            continue
+    live = []
+    for t in sorted(out):
+        if alive(t[2]):
+            live.append(t)
+        else:
+            try:
+                os.unlink(os.path.join(QUEUE, t[3]))
+            except FileNotFoundError:
+                pass
+    return live
+
+
+def acquire(priority, wait, pid=None, poll=2.0):
+    """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout."""
+    os.makedirs(QUEUE, exist_ok=True)
+    pid = pid or os.getpid()
+    name = f"{0 if priority else 1}-{time.time_ns()}-{pid}"
+    path = os.path.join(QUEUE, name)
+    open(path, "w").close()
+    deadline = time.monotonic() + wait
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        while True:
+            live = tickets()
+            if live and live[0][3] == name:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    pass  # a plain-flock user still holds it
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(poll)
+    finally:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def main(argv):
+    if argv[:1] == ["--selftest"]:
+        return selftest()
+    if argv[:1] == ["--status"]:
+        for prio, arrived, pid, _ in tickets():
+            print(f"{'priority' if prio == 0 else 'normal'} pid={pid} waiting {time.time() - arrived / 1e9:.0f}s")
+        return 0
+    priority, wait = False, 1800
+    while argv and argv[0] != "--":
+        if argv[0] == "--priority":
+            priority = True
+            argv = argv[1:]
+        elif argv[0] == "--wait" and len(argv) > 1:
+            wait = int(argv[1])
+            argv = argv[2:]
+        else:
+            sys.exit("usage: heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]")
+    cmd = argv[1:]
+    if not cmd:
+        sys.exit("usage: heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]")
+    fd = acquire(priority, wait)
+    if fd is None:
+        print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
+        return 75
+    try:
+        return subprocess.call(cmd)
+    finally:
+        os.close(fd)
+
+
+def selftest():
+    import tempfile
+    import threading
+    global STATE, LOCK, QUEUE
+    with tempfile.TemporaryDirectory() as d:
+        STATE, LOCK, QUEUE = d, os.path.join(d, "heavy-tests.lock"), os.path.join(d, "q")
+        holder = acquire(False, 5)
+        assert holder is not None
+        order = []
+
+        def waiter(tag, prio, delay):
+            time.sleep(delay)
+            fd = acquire(prio, 10, pid=os.getpid(), poll=0.05)
+            order.append(tag)
+            time.sleep(0.1)
+            os.close(fd)
+
+        ts = [threading.Thread(target=waiter, args=("normal", False, 0.0)),
+              threading.Thread(target=waiter, args=("priority", True, 0.2))]
+        for t in ts:
+            t.start()
+        time.sleep(0.5)
+        os.close(holder)          # release: the priority waiter must go first despite arriving later
+        for t in ts:
+            t.join()
+        assert order == ["priority", "normal"], order
+        assert acquire(False, 0.2, poll=0.05) is not None   # free again
+        open(os.path.join(QUEUE, "0-1-999999"), "w").close()  # dead pid ticket is dropped
+        assert all(t[2] != 999999 for t in tickets())
+    print("heavy-slot selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
