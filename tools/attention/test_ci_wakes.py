@@ -101,6 +101,29 @@ class CheckWakes(unittest.TestCase):
             NS['pr_resume']()
         self.since += 60  # same task re-parks; watcher state round-trips through JSON
 
+    def test_explicit_automatic_actions_check_wait_wakes_after_both_runs_finish(self):
+        self.reason = ('Waiting for the automatic GitHub Actions checks for PR #49: '
+                       'Flutter 123456789 and secret scan 123456790. On hosted completion verify runner time.')
+        self.check('49', 123456789, 1, 491, conclusion='SUCCESS')
+        self.check('49', 123456790, 1, 492, label='Secret scan', conclusion='SUCCESS', status='IN_PROGRESS', append=True)
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.views['49']['statusCheckRollup'][-1]['status'] = 'COMPLETED'
+        self.jobs[492]['status'] = 'completed'
+        self.tick()
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn('2 passed', self.wakes[0])
+        self.tick()
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_automatic_actions_check_context_and_approval_wait_do_not_wake(self):
+        self.check('49', 123456789, 1, 491, conclusion='SUCCESS')
+        self.reason = 'Waiting for the artifact; automatic GitHub Actions checks for PR #49 are background context.'
+        self.tick()
+        self.reason = 'Waiting for the automatic GitHub Actions checks for PR #49 and human approval.'
+        self.tick()
+        self.assertEqual(self.attempts, [])
+
     def test_same_attempt_does_not_wake_again_when_pr_reference_set_shrinks_then_expands(self):
         self.check('49', 499, 1, 491)
         self.check('48', 488, 1, 481, head=OTHER_HEAD)
