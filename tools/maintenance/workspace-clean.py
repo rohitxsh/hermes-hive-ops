@@ -12,6 +12,9 @@ This removes:
     stamp, four or more digits) untouched for RUN_DAYS (default 2) that are a git checkout or bigger than RUN_MIN_MB
     (default 100), always keeping the card's KEEP_RUNS (default 2) newest. Small dated folders (usually evidence an
     agent may reread), directories with stable names (app, repo, source-repair, ...) and plain files stay;
+  - inside a card that is not running and has had no board event for CACHE_DAYS (default 2): the Flutter/Dart build
+    output (`build/` and `.dart_tool/` directories, rebuilt by the next build) inside its git checkouts, nested app
+    folders too, when git ignores the directory and tracks nothing in it. Nothing else in the checkout is touched;
   - in /tmp and ~/work/tmp: directories this user owns that nothing touched for TMP_DAYS (default 3) / WORK_TMP_DAYS (default 2), except system, tmux, Claude and
     Hermes folders;
   - in ~/work/<project>/ and ~/work/<project>/*-worktrees/: dated git worktrees (a `.git` file, a date in the name)
@@ -41,6 +44,8 @@ SAMPLES = f"{H}/.local/state/disk-samples"
 DONE_DAYS = float(os.environ.get("WORKSPACE_DONE_DAYS", 3))
 TEMP_HOURS = float(os.environ.get("WORKSPACE_TEMP_HOURS", 6))
 RUN_DAYS = float(os.environ.get("WORKSPACE_RUN_DAYS", 2))
+CACHE_DAYS = float(os.environ.get("WORKSPACE_CACHE_DAYS", 2))
+CACHES = ("build", ".dart_tool")
 KEEP_RUNS = int(os.environ.get("WORKSPACE_KEEP_RUNS", 2))
 RUN_MIN_MB = float(os.environ.get("WORKSPACE_RUN_MIN_MB", 100))
 TMP_DAYS = float(os.environ.get("WORKSPACE_TMP_DAYS", 3))
@@ -119,6 +124,33 @@ def busy(p, cwds):
     return any(c == p or c.startswith(p + os.sep) for c in cwds)
 
 
+def checkout(d, top):
+    """The git checkout (a `.git` dir or file) holding d, searched up to `top`, or None."""
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        if d == top or not d.startswith(top + os.sep):
+            return None
+        d = os.path.dirname(d)
+
+
+def caches(p, cwds=frozenset()):
+    """Build output dirs (CACHES) inside the git checkouts under p that git ignores and tracks nothing in."""
+    out = []
+    for root, dirs, _ in os.walk(p):
+        for e in [x for x in dirs if x in CACHES]:
+            dirs.remove(e)
+            c, repo = os.path.join(root, e), checkout(root, p)
+            if not repo or os.path.islink(c) or busy(repo, cwds):
+                continue
+            git = ["git", "-C", root]
+            if (subprocess.run(git + ["check-ignore", "-q", e + "/"], capture_output=True).returncode == 0
+                    and not subprocess.run(git + ["ls-files", "--", e], capture_output=True, text=True).stdout.strip()):
+                out.append(c)
+        dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]  # package contents are not build output
+    return out
+
+
 def plan(conn, ws, now, cwds=frozenset()):
     """[(path, why)] to remove from the card workspaces."""
     out = []
@@ -153,6 +185,10 @@ def plan(conn, ws, now, cwds=frozenset()):
         for when, q in runs[KEEP_RUNS:]:
             if now - when > RUN_DAYS * 86400 and disposable(q):
                 out.append((q, f"per-run copy, untouched {int((now - when) / 86400)} days"))
+        if now - float(last) > CACHE_DAYS * 86400:
+            gone = tuple(q + os.sep for q, _ in out)
+            out += [(c, f"build output, card idle {int((now - float(last)) / 86400)} days")
+                    for c in caches(p, cwds) if not c.startswith(gone)]
     return out
 
 
@@ -248,6 +284,21 @@ def selftest():
         assert got == {("t_done", "card"), ("t_new/ci-flutter-env-1.abc", "temporary"),
                        ("t_rdy/ci-flutter-env-1.abc", "temporary"), ("t_rdy/qa-r1-20261119-0144", "per-run"),
                        ("t_rdy/qa-r2-20261120-0100", "per-run")}, got
+        # build output: only ignored, untracked build/ and .dart_tool/ in checkouts of idle cards nothing runs in
+        ws2 = mk(d, "ws2")
+        for tid, age in (("t_idle", 3), ("t_fresh", 1), ("t_busy", 3)):
+            conn.execute("insert into tasks values(?,?)", (tid, "ready"))
+            conn.execute("insert into task_events values(?,?)", (tid, now - age * 86400))
+            r = mk(ws2, tid, "repo")
+            subprocess.run(["git", "init", "-q", r], check=True)
+            open(os.path.join(r, ".gitignore"), "w").write("build/\n.dart_tool/\n")
+            for sub in ("build/x", ".dart_tool/y", "apps/app2/build/z", "lib/build/keep.dart", "node_modules/pkg/build/k"):
+                os.makedirs(os.path.dirname(os.path.join(r, sub)), exist_ok=True)
+                open(os.path.join(r, sub), "w").write("x")
+            subprocess.run(["git", "-C", r, "add", "-f", "lib/build/keep.dart"], check=True)  # tracked source: stays
+            mk(ws2, tid, "notes", "build")                                                      # not a checkout: stays
+        got = sorted(os.path.relpath(p, ws2) for p, _ in plan(conn, ws2, now, {os.path.join(ws2, "t_busy", "repo", "lib")}))
+        assert got == ["t_idle/repo/.dart_tool", "t_idle/repo/apps/app2/build", "t_idle/repo/build"], got
         tmp = mk(d, "tmp")
         mk(tmp, "proj-472", age=old); mk(tmp, "fresh-work"); mk(tmp, "claude-1000", age=old); mk(tmp, "systemd-private-x", age=old)
         assert [os.path.basename(p) for p, _ in plan_tmp(tmp, now, os.getuid())] == ["proj-472"]
