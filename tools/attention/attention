@@ -488,16 +488,26 @@ def ci_finished(prs):
     return done
 
 
+PR_VIEWS = {}   # "repo#N" -> gh pr view of this pr-resume run (pr_approved's read or merge_ready's own), None if unreadable
+MERGE_FIELDS = "isDraft,headRefOid,reviewDecision,mergeStateStatus,latestReviews,statusCheckRollup"
+# the card waits for someone else to merge the PR: the merged-PR path wakes it, a merely CLEAN PR would only cost a re-park
+MERGE_WAIT = re.compile(r"(?:\bPR\s*#\d+|[\w.-]+/[\w.-]+#\d+|(?<![\w/])#\d+|/pull/\d+|\bthe PR)\s+(?:to\s+(?:be\s+)?merged?"
+                        r"|must\s+(?:be\s+)?merged?|(?:is|was|gets|has(?:\s+been)?)\s+merged|merges)\b", re.I)
+
+
 def merge_ready(slug, num, agents=()):
     """(open, head) for one PR; head only when it is ready to merge: not a draft, mergeStateStatus CLEAN, a person's
     non-dismissed approval stands, and every check finished green (at least one SUCCESS, the rest SKIPPED/NEUTRAL).
-    Wording-independent: parks that name the PR but match no wait pattern sat forever on mergeable PRs."""
-    rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
-                  "state,isDraft,headRefOid,reviewDecision,mergeStateStatus,latestReviews,statusCheckRollup"], timeout=60)
-    try:
-        d = json.loads(js) if rc == 0 else None
-    except ValueError:
-        d = None
+    Wording-independent: parks that name the PR but match no wait pattern sat forever on mergeable PRs.
+    Reads PR_VIEWS first, so a PR costs at most one GraphQL view per run however many cards name it."""
+    if f"{slug}#{num}" not in PR_VIEWS:
+        rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "state," + MERGE_FIELDS],
+                     timeout=60)
+        try:
+            PR_VIEWS[f"{slug}#{num}"] = json.loads(js) if rc == 0 else None
+        except ValueError:
+            PR_VIEWS[f"{slug}#{num}"] = None
+    d = PR_VIEWS[f"{slug}#{num}"]
     if not isinstance(d, dict) or d.get("state") != "OPEN":
         return False, None
     head, checks, bots = d.get("headRefOid"), d.get("statusCheckRollup"), {a.lower() for a in agents}
@@ -568,7 +578,7 @@ def qa_carry(conn, task_id, prs, fresh):
 def pr_approved(slug, num, since, owner):
     """(approved, why) for one PR, via the gh wrapper (it picks the repo's sealed token from -R)."""
     rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
-                  "state,reviewDecision,labels,comments,mergedAt,reviews,headRefOid"], timeout=60)
+                  "state,reviewDecision,labels,comments,mergedAt,reviews," + MERGE_FIELDS], timeout=60)
     if rc:
         # "PR #N" in a reason is sometimes an issue number; an issue can't approve, so it doesn't hold the card
         rc2, kind = run([f"{H}/.local/bin/gh", "api", f"repos/{slug}/issues/{num}", "--jq",
@@ -576,6 +586,7 @@ def pr_approved(slug, num, since, owner):
         return (None, "not a pull request") if rc2 == 0 and kind.strip() == "issue" else (False, "unreadable")
     try:
         d = json.loads(js or "{}")
+        PR_VIEWS[f"{slug}#{num}"] = dict(d)   # merge_ready reuses this read instead of a second view
         # gh pr view's aggregate approval can survive a push. Fetch every review,
         # including its commit binding; a failed/incomplete read grants nothing.
         if d.get("state") == "OPEN":
@@ -838,6 +849,7 @@ def pr_resume():
     qa_woken = state.get("qa_round_woken", [])   # "<card>:<comment id>": each QA verdict wakes a card once
     # Separate from the periodic alert writer and from the most recent approval/timer reason.
     ci_seen = load("pr-ci-resumed.json", {})
+    PR_VIEWS.clear()
     ci_changed = False
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
     limits = load("config.json", {}).get("model_wake_limits", {})
@@ -948,7 +960,9 @@ def pr_resume():
             if already != before:
                 ci_seen[t["id"]] = sorted(already)
                 ci_changed = True
-            if t["status"] == "scheduled" and not fresh:
+            # parked 10+ minutes and not waiting for someone else's merge (only then query the PR)
+            if (t["status"] == "scheduled" and not fresh and not MERGE_WAIT.search(reason)
+                    and dt.datetime.now().timestamp() - (t["since"] or 0) >= 600):
                 named = set(pr_refs(reason, reason, load("config.json", {}).get("default_repo", "")))
                 agents = load("config.json", {}).get("agent_github_logins", [])
                 views = [(slug, num, *merge_ready(slug, num, agents)) for slug, num, *_ in results if (slug, num) in named]
@@ -1101,6 +1115,14 @@ def selftest():
     assert approval_wait("Waiting for hosted checks on PR #5, then human approval")
     assert review_keys("t", "o/r#1 approved in review review-event:5,6 at abc1234 qa-passed; o/r#2 merged") == {"t:5", "t:6"}
     assert review_keys("t", "o/r#1 approved in review review-event:exact-head-verified at abc1234") == set()
+    # waits for someone else's merge skip the approved+green+CLEAN fallback; the merging card's own wording does not
+    for w in ("Waiting for PR #515 to merge in the existing DevOps lane", "after #9 merges, update the docs",
+              "once #12 is merged, rebase", "the PR must merge first", "after https://github.com/o/r/pull/9 merges",
+              "until o/r#4 has been merged", "PR #7 must be merged before this starts"):
+        assert MERGE_WAIT.search(w), w
+    for w in ("PR #741: merge only once required checks are green", "Ready to merge once the normal GitHub approval lands",
+              "Dev merges PR #5 after QA", "waiting on PR #5 merge approval", "then squash-merge PR #5 if green"):
+        assert not MERGE_WAIT.search(w), w
     past = dt.datetime(2026, 11, 14, 12, tzinfo=dt.timezone.utc)
     assert until_due("waiting; SCHEDULED_UNTIL=2026-11-13T23:11:00+05:30 then resume", past) == "2026-11-13T23:11:00+05:30"
     assert until_due("SCHEDULED_UNTIL=2026-12-07T09:30:00+05:30", past) is None
