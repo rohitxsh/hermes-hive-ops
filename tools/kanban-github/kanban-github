@@ -129,8 +129,16 @@ def status_for(status, kind, reason, people):
     if status == "blocked":
         return "Needs Clarification" if kind == "needs_input" else "Blocked"
     if status == "scheduled":
-        return "Awaiting Human Approval" if waiting_on(status, reason, people) else "Paused"
+        if waiting_on(status, reason, people):
+            return "Awaiting Human Approval"
+        # a PM plan hold ("FOCUS HOLD (12 Nov): ...", "POST-LAUNCH: ...") is deferred work, not a pause
+        return "Deferred" if re.match(r"\s*(?:FOCUS HOLD|POST-LAUNCH)\b", reason or "", re.I) else "Paused"
     return STATUS.get(status)
+
+
+def board_status(status, opts):
+    """The Status option to write: a board without a Deferred lane shows deferred work as Paused."""
+    return "Paused" if status == "Deferred" and status not in opts else status
 
 
 def waiting_scope(reason):
@@ -684,9 +692,10 @@ def main(args):
                   file=sys.stderr)
             continue
         has_pr = has_open_pr(linked["data"]["repository"]["issue"]["closedByPullRequestsReferences"])
-        if d["status"] in opts and not has_pr:
+        lane = board_status(d["status"], opts)
+        if lane in opts and not has_pr:
             gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", sf["id"],
-               "--single-select-option-id", opts[d["status"]])
+               "--single-select-option-id", opts[lane])
         if d["waiting"]:
             gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", wf["id"], "--text", d["waiting"])
         else:
@@ -735,6 +744,13 @@ def selftest():
     assert status_for("scheduled", "", "waiting on founder1 for facts", people) == "Awaiting Human Approval"
     assert status_for("scheduled", "", "waiting on capacity after v1.0", people) == "Paused"
     assert status_for("scheduled", "", "waiting on capacity after v1.0 (guard off the path, owner2 2026-11-09)", people) == "Paused"
+    assert status_for("scheduled", "", "FOCUS HOLD (12 Nov): parked to save quota until C1 ships", people) == "Deferred"
+    assert status_for("scheduled", "", "post-launch: after go-live", people) == "Deferred"
+    assert status_for("scheduled", "", "Parked; FOCUS HOLD later", people) == "Paused"  # only a reason that starts with it
+    assert status_for("scheduled", "", "FOCUS HOLD: waiting on founder1 for facts", people) == "Awaiting Human Approval"
+    assert status_for("blocked", "", "FOCUS HOLD: x", people) == "Blocked"
+    assert board_status("Deferred", {"Deferred": "x", "Paused": "y"}) == "Deferred"
+    assert board_status("Deferred", {"Paused": "y"}) == "Paused" and board_status("Ready", {"Paused": "y"}) == "Ready"
     names = {"gh-a": "Owner Two"}
     assert describe_event({"event": "assigned", "actor": {"login": "gh-a"}, "assignee": {"login": "gh-b"}}, names) == "Owner Two assigned gh-b"
     assert describe_event({"event": "milestoned", "actor": {"login": "x"}, "milestone": {"title": "Week 2"}}, names) == "x set the week to Week 2"
