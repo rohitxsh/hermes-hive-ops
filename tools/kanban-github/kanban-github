@@ -636,7 +636,12 @@ def main(args):
             save_sync_map(mp)
             continue  # nothing changed since the last run: skip the project calls
         url = f"https://github.com/{repo}/issues/{n}"
-        item = json.loads(gh("project", "item-add", num, "--owner", owner, "--url", url, "--format", "json"))["id"]
+        try:
+            item = json.loads(gh("project", "item-add", num, "--owner", owner, "--url", url, "--format", "json"))["id"]
+        except (RuntimeError, ValueError, KeyError, TypeError) as e:
+            # A transient GitHub answer (empty or non-JSON) must not stop the whole sync; this card retries next run.
+            print(f"kanban-github: skipped {c['id']} this run: project item-add failed ({str(e)[:120]})", file=sys.stderr)
+            continue
         try:
             linked = json.loads(gh("api", "graphql", "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
                                    "{issue(number:$n){closedByPullRequestsReferences(first:100,includeClosedPrs:true){totalCount nodes{state} pageInfo{hasNextPage}}}}}",
