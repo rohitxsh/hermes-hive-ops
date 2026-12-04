@@ -74,6 +74,10 @@ class Fail(Exception):
     """Fail closed: incomplete/inconsistent data; abort before any (further) mutation."""
 
 
+class CountChanged(Fail):
+    """Two pages of a connection reported different valid counts."""
+
+
 GH_TRANSIENT = re.compile(r"HTTP 50[234]|status code: 50[234]|connection reset by peer|unexpected EOF|i/o timeout|Client\.Timeout")
 
 
@@ -128,9 +132,12 @@ def pages(conn, more, what, key):
     while True:
         if not isinstance(conn, dict) or not isinstance(conn.get("nodes"), list) or not isinstance(conn.get("pageInfo"), dict):
             raise Fail(f"{what}: missing connection/pageInfo")
-        if not isinstance(conn.get("totalCount"), int) or total not in (None, conn["totalCount"]):
+        count = conn.get("totalCount")
+        if type(count) is not int or count < 0:
             raise Fail(f"{what}: missing or changing totalCount")
-        total = conn["totalCount"]
+        if total not in (None, count):
+            raise CountChanged(f"{what}: missing or changing totalCount")
+        total = count
         for n in conn["nodes"]:
             k = key(n) if isinstance(n, dict) else None
             if k is None or k in seen_key:
@@ -214,11 +221,19 @@ def collect(api, owner, num):
         p = (api.gql(ITEMS_Q, owner=owner, num=num, after=after).get("repositoryOwner") or {}).get("projectV2")
         need(isinstance(p, dict), f"project {owner}/{num} not found")
         return p
-    proj = page(None)
-    f = proj.get("field") or {}
-    need(isinstance(proj.get("id"), str) and isinstance(f.get("id"), str) and isinstance(f.get("options"), list),
-         "project Status field missing")
-    raw = pages(proj.get("items"), lambda cur: page(cur).get("items"), "project items", lambda n: n.get("id"))
+    for attempt in range(2):
+        proj = page(None)
+        f = proj.get("field") or {}
+        need(isinstance(proj.get("id"), str) and isinstance(f.get("id"), str) and isinstance(f.get("options"), list),
+             "project Status field missing")
+        try:
+            raw = pages(proj.get("items"), lambda cur: page(cur).get("items"), "project items", lambda n: n.get("id"))
+            break
+        except CountChanged:
+            if attempt:
+                raise
+            # A concurrent board edit can change the count. Discard the entire first read,
+            # including its cursor and Status field; never use part of either view as a plan.
     items = [norm_item(api, n) for n in raw]
     keys = [(i["kind"], i["repo"], i["number"]) for i in items if "repo" in i]
     need(len(keys) == len(set(keys)), "same PR/issue appears on more than one project item")
