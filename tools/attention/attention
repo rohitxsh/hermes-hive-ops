@@ -385,7 +385,8 @@ def pr_refs(text, reason, repo):
 APPROVAL_WAIT = re.compile(r"\b(?:human|GitHub|owner|merge|required)\s+(?:GitHub\s+)?(?:merge\s+)?approval\b"
                            r"|\bawaiting\s+(?:a\s+)?(?:human\s+)?(?:GitHub\s+)?approval\b", re.I)
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
-                     r"|\bCI\b.{0,20}\b(?:finish|complete)", re.I)
+                     r"|\bCI\b.{0,20}\b(?:finish|complete)"
+                     r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
 
 
 def ci_timestamp(value):
