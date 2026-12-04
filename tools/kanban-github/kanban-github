@@ -17,7 +17,8 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   owner_label                     label for items owned by people without GitHub logins (e.g. founders), optional
   default_assignee                GitHub login used when no person or role applies (so no issue is left unassigned), optional
   (title codes GO-LIVE / POST-LAUNCH keep the go-live / post-launch label on the issue; a retitled card updates the title it created)
-  full_refresh_hours              re-apply every card's Status/Waiting on this often, healing lanes moved elsewhere (default 6)
+  full_refresh_hours              re-apply every card's Status/Waiting on this often, healing lanes moved elsewhere (default 6;
+                                  rolling: at most REFRESH_BATCH unchanged cards per run, each stamped as it is re-applied)
   keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
   keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
 A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
@@ -46,6 +47,7 @@ GH = f"{H}/.local/bin/gh"
 STATUS = {"todo": "Backlog", "ready": "Ready", "running": "In Progress", "review": "In Review", "triage": "Blocked"}
 CODE_LABELS = {"GO-LIVE": "go-live", "POST-LAUNCH": "post-launch"}  # title code -> issue label
 MONTHS = {"Oct": 10, "Nov": 11, "Dec": 12, "Jan": 1}
+REFRESH_BATCH = 40  # unchanged cards re-applied per run (~4 gh calls each); a one-shot refresh of every card took 45+ min
 
 
 def sanitize(text):
@@ -311,6 +313,18 @@ def gh(*args, check=True):
     return r.stdout
 
 
+def gh_pages(path, stop=lambda page: False, limit=30):
+    """Every item of a REST list read 100 per page (a single page missed events on busy days), until a short page or
+    stop(page) says the rest is not needed."""
+    out = []
+    for p in range(1, limit + 1):  # shortcut: at most 3,000 items per list, far more than a run's window holds
+        page = json.loads(gh("api", f"{path}{'&' if '?' in path else '?'}per_page=100&page={p}"))
+        out += page
+        if len(page) < 100 or stop(page):
+            break
+    return out
+
+
 def desired(card, conf, people):
     # The raw "Reporter: <alias>" line stays internal; only the resolved "Reported by @login" line is published.
     source = REPORTER_LINE.sub("", card["body"])
@@ -367,12 +381,18 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
     by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and isinstance(v, int)}
     names = {g: p.get("display") or p.get("name") or p["key"] for p in people for g in p.get("github", [])}
     notes = []
-    for cm in json.loads(gh("api", f"repos/{repo}/issues/comments?since={since}&per_page=100")):
+    for cm in gh_pages(f"repos/{repo}/issues/comments?since={since}"):
         n = int(cm["issue_url"].rsplit("/", 1)[1])
         if n in by_issue and cm["user"]["login"].lower() not in agents and cm["created_at"] > since:
             who = names.get(cm["user"]["login"], cm["user"]["login"])
             notes.append((by_issue[n], f"[GitHub #{n}] {who} commented: {cm['body'][:1500]}", True))
-    for e in json.loads(gh("api", f"repos/{repo}/issues/events?per_page=100")):
+    # Events come newest first: stop at the first page that reaches back to the last run.
+    events = gh_pages(f"repos/{repo}/issues/events", stop=lambda page: min(e["created_at"] for e in page) <= since)
+    reopened = {(e.get("issue") or {}).get("number") for e in events if e["event"] == "reopened" and e["created_at"] > since}
+    if not dry:  # whoever reopened it, a done card's issue is no longer known closed: view it again next time
+        for k in [k for k, v in mp.items() if k.startswith("t_") and v in reopened]:
+            mp.pop(f"closed:{k}", None)
+    for e in events:
         n = (e.get("issue") or {}).get("number")
         if (n in by_issue and e["event"] in EVENTS and e["created_at"] > since and e.get("actor")
                 and e["actor"]["login"].lower() not in agents and not (e.get("issue") or {}).get("pull_request")):
@@ -542,8 +562,10 @@ def main(args):
     changed = 0
     every = cards(conf)
     # Board workflows and people can move a lane behind the sync's back; the state cache below would never notice.
-    # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself.
-    refresh = time.time() - float(mp.get("_refreshed_at", 0) or 0) > float(conf.get("full_refresh_hours", 6)) * 3600
+    # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself; a few
+    # cards per run, each stamped as it goes, so a refresh never makes one run long or restarts when one is cut short.
+    refresh_after = float(conf.get("full_refresh_hours", 6)) * 3600
+    refreshes = 0
     unresolved, ambiguous = [], []
     for c in todo:
         if c["id"] in holds:
@@ -591,7 +613,11 @@ def main(args):
         else:
             mp[c["id"]] = n
             first = not mp.get(f"init:{c['id']}")
-            if first or c["status"] == "done":
+            # A done card whose issue was seen closed needs no view: nothing below would change it (a reopen clears this).
+            if c["status"] != "done":
+                mp.pop(f"closed:{c['id']}", None)
+            check_done = c["status"] == "done" and not mp.get(f"closed:{c['id']}")
+            if first or check_done:
                 iss = json.loads(gh("issue", "view", str(n), "-R", repo, "--json", "title,state,assignees,labels,milestone"))
             edit = []
             if first:  # owners, labels and week only when the issue is first linked: afterwards people's edits on GitHub win
@@ -617,12 +643,14 @@ def main(args):
                 mp[f"code:{c['id']}"] = code
                 changed += 1
             keep = conf.get("keep_open_label")
-            if c["status"] == "done" and keep and keep in {lb["name"] for lb in iss["labels"]}:
+            if check_done and keep and keep in {lb["name"] for lb in iss["labels"]}:
                 save_sync_map(mp)
                 continue  # a feature issue stays open and off Done until the feature itself ships; people close it
-            if c["status"] == "done" and created and iss["state"] == "OPEN":
+            if check_done and created and iss["state"] == "OPEN":
                 gh("issue", "close", str(n), "-R", repo, "--reason", "completed")
                 changed += 1
+            if check_done and (iss["state"] != "OPEN" or created):
+                mp[f"closed:{c['id']}"] = True
         if not mp.get(f"noted:{c['id']}"):  # tell the card's agents once where its GitHub issue is
             r = subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", c["id"],
                                 f"GitHub issue for this card: #{n} https://github.com/{repo}/issues/{n} . Post deliverables there "
@@ -632,9 +660,11 @@ def main(args):
             if r.returncode == 0:
                 mp[f"noted:{c['id']}"] = True
         state = [d["status"], d["waiting"]]
-        if not refresh and mp.get(f"state:{c['id']}") == state:
-            save_sync_map(mp)
-            continue  # nothing changed since the last run: skip the project calls
+        if mp.get(f"state:{c['id']}") == state:
+            if refreshes >= REFRESH_BATCH or time.time() - float(mp.get(f"refreshed:{c['id']}", 0)) < refresh_after:
+                save_sync_map(mp)
+                continue  # nothing changed since the last run: skip the project calls
+            refreshes += 1
         url = f"https://github.com/{repo}/issues/{n}"
         try:
             item = json.loads(gh("project", "item-add", num, "--owner", owner, "--url", url, "--format", "json"))["id"]
@@ -662,9 +692,9 @@ def main(args):
         else:
             gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", wf["id"], "--clear")
         mp[f"state:{c['id']}"] = state
+        mp[f"refreshed:{c['id']}"] = time.time()
         save_sync_map(mp)
-    if refresh:
-        mp["_refreshed_at"] = time.time()
+    if mp.pop("_refreshed_at", None) is not None:  # the old whole-board refresh stamp
         save_sync_map(mp)
     if changed:
         print(f"kanban-github: {changed} change(s)")
@@ -732,7 +762,95 @@ def selftest():
     qa = {"id": "q", "status": "ready", "title": "QA PR 12", "body": "Review the fix.\nIssue: #93 (Refs #50)\n"}
     assert unfinished_issue_work(phase, [phase, qa], {"a": 93, "q": 99}) == ["q"]      # QA with its own issue names #93 as its deliverable
     assert unfinished_issue_work(phase, [phase, dict(qa, body="Refs #93")], {"a": 93, "q": 99}) == []
+    sync_selftest()
     print("kanban-github selftest ok")
+
+
+def sync_selftest():
+    """The sync loop against a fake gh: a done card whose issue is known closed is not viewed again, the refresh is
+    rolling and saved card by card, and the pull-back reads every page it needs (and no more)."""
+    import contextlib
+    import io
+    global D, cards, gh, REFRESH_BATCH
+    saved = D, cards, gh, REFRESH_BATCH
+    calls, fail, ev, cm = [], {"n=2"}, {}, {}
+
+    def fake_gh(*a, check=True):
+        calls.append(a)
+        page = re.search(r"[?&]page=(\d+)", a[1]) if a[0] == "api" else None
+        page = int(page[1]) if page else 1
+        if a[:2] == ("issue", "view"):
+            return json.dumps({"title": "x", "state": "OPEN" if a[2] == "3" else "CLOSED", "assignees": [], "labels": [], "milestone": None})
+        if a[:2] == ("project", "field-list"):
+            return json.dumps({"fields": [{"name": "Status", "id": "S", "options": [{"name": "Done", "id": "d"}, {"name": "Ready", "id": "r"}]},
+                                          {"name": "Waiting on", "id": "W"}]})
+        if a[:2] == ("api", "graphql"):
+            if a[-1] in fail:
+                raise RuntimeError("gh api graphql: HTTP 502")
+            return json.dumps({"data": {"repository": {"issue": {"closedByPullRequestsReferences": {
+                "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}}}}}})
+        if a[0] == "api":
+            return json.dumps(ev.get(page, []) if "/issues/events" in a[1] else cm.get(page, []) if "/issues/comments" in a[1] else [])
+        return {("project", "view"): '{"id": "P"}', ("project", "item-add"): '{"id": "I"}',
+                ("label", "list"): '[{"name": "go-live"}, {"name": "post-launch"}]'}.get(a[:2], "")
+
+    def run():
+        calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                main(["sync"])
+            except RuntimeError as e:
+                assert "HTTP 502" in str(e), e
+        return (json.load(open(f"{D}/map.json")), [int(a[2]) for a in calls if a[:2] == ("issue", "view")],
+                [int(a[2]) for a in calls if a[:2] == ("issue", "close")], sum(a[:2] == ("project", "item-add") for a in calls))
+
+    board = [{"id": f"t_{i}", "status": "done" if i <= 3 else "ready", "assignee": "dev", "title": f"C{i} · work {i}",
+              "body": "", "kind": "", "reason": "", "comment_issue": None} for i in range(1, 7)]
+    mp = {"back_since": "2026-12-01T00:00:00Z", "_refreshed_at": 1, "closed:t_1": True}
+    for c in board:
+        i = int(c["id"][2:])
+        mp.update({c["id"]: i, f"created:{c['id']}": True, f"init:{c['id']}": True, f"noted:{c['id']}": True,
+                   f"title:{c['id']}": f"C{i} · work {i}", f"state:{c['id']}": ["Done" if i <= 3 else "Ready", ""]})
+    with tempfile.TemporaryDirectory() as tmp:
+        D, cards, gh, REFRESH_BATCH = tmp, (lambda conf: [dict(c) for c in board]), fake_gh, 2
+        try:
+            json.dump({"repo": "o/r", "owner": "o", "project": 1, "agent_logins": ["bot"]}, open(f"{D}/config.json", "w"))
+            json.dump(mp, open(f"{D}/map.json", "w"))
+            # a run cut short keeps the cards it already refreshed; the next run carries on from there
+            m, views, closes, adds = run()
+            assert views == [2] and "refreshed:t_1" in m and "refreshed:t_2" not in m and "_refreshed_at" in m, (views, m)
+            fail.clear()
+            m, views, closes, adds = run()
+            assert views == [2, 3] and closes == [3] and adds == 2, (views, closes, adds)  # #1 known closed: no view
+            assert all(m.get(f"closed:t_{i}") for i in (1, 2, 3)) and "_refreshed_at" not in m, m
+            assert {k for k in m if k.startswith("refreshed:")} == {"refreshed:t_1", "refreshed:t_2", "refreshed:t_3"}, m
+            m, views, closes, adds = run()
+            assert views == [] and closes == [] and adds == 2 and "refreshed:t_5" in m and "refreshed:t_6" not in m
+            # events are newest first: page 2 reaches back past the last run, so page 3 is never read; a reopen
+            # (even by an agent) makes the card's issue be viewed again
+            ev.update({1: [{"event": "labeled", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 999},
+                            "actor": {"login": "p"}, "label": {"name": "x"}}] * 100,
+                       2: [{"event": "reopened", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 2}, "actor": {"login": "bot"}},
+                           {"event": "closed", "created_at": "2000-01-01T00:00:00Z", "issue": {"number": 5}, "actor": {"login": "p"}}],
+                       3: [{"event": "closed", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 6}, "actor": {"login": "p"}}]})
+            m, views, closes, adds = run()
+            assert views == [2] and closes == [] and adds == 1 and "refreshed:t_6" in m, (views, closes, adds)
+            assert [a[1] for a in calls if "/issues/events" in a[1]] == [f"repos/o/r/issues/events?per_page=100&page={p}" for p in (1, 2)]
+            pages = dict(ev)
+            ev.clear()
+            assert run()[1:] == ([], [], 0)  # every card fresh and every done issue known closed: no per-card calls
+            ev.update(pages)
+            # a person's comment on the second page of comments reaches its card
+            cm.update({1: [{"issue_url": "https://api.github.com/repos/o/r/issues/999", "user": {"login": "p"},
+                            "created_at": "2099-01-01T00:00:00Z", "body": "x"}] * 100,
+                       2: [{"issue_url": "https://api.github.com/repos/o/r/issues/4", "user": {"login": "p"},
+                            "created_at": "2099-01-01T00:00:00Z", "body": "hi"}]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4, "t_6": 6},
+                                  {}, [], "x", dry=True)
+            assert notes == [("t_4", "[GitHub #4] p commented: hi", True)], notes  # #6 is only on the unread page 3
+        finally:
+            D, cards, gh, REFRESH_BATCH = saved
 
 
 if __name__ == "__main__":
