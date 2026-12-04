@@ -319,6 +319,90 @@ class CheckWakes(unittest.TestCase):
                 self.assertNotIn('QA carries', self.wakes[0])
                 self.assertIn('step that waited for these checks', self.wakes[0])
 
+    def mergeable(self, number='49', head=HEAD, run=499, job=491, **overrides):
+        """PR approved by a person, every check green, GitHub mergeStateStatus CLEAN."""
+        self.check(number, run, 1, job, conclusion='SUCCESS', head=head)
+        self.views[number].update(isDraft=False, reviewDecision='APPROVED', mergeStateStatus='CLEAN',
+                                  latestReviews=[{'author': {'login': 'person'}, 'state': 'APPROVED'}])
+        self.views[number].update(overrides)
+
+    # PR #515-style park (5 Dec): names its checks by number only, so no CI wait pattern matches it
+    UNMATCHED = ('Waiting for both ordinary GitHub Actions runs for PR #49 on ' + HEAD + ': Flutter PR checks '
+                 '47351875457 and Secret scan 47351875404. QA and approval carry because the patch is unchanged.')
+
+    def test_mergeable_pr_wakes_unmatched_wording_once_per_head(self):
+        self.reason = self.UNMATCHED
+        self.assertIsNone(G['CI_WAIT'].search(self.reason))
+        self.mergeable()
+        self.tick()
+        self.tick()  # the card re-parked on the same head: no second wake
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn(f'{REPO}#49 is approved, every check passed', self.wakes[0])
+        self.assertIn('mergeable (CLEAN) at aaaaaaa', self.wakes[0])
+        self.mergeable(head=OTHER_HEAD, run=500, job=501)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+        self.assertIn('at bbbbbbb', self.wakes[1])
+
+    def test_mergeable_fallback_needs_green_checks_approval_clean_and_one_open_pr(self):
+        cases = {
+            'pending check': dict(status='IN_PROGRESS', conclusion=''),   # beside a green one
+            'failing check': dict(conclusion='FAILURE'),
+            'no approval': dict(reviewDecision='REVIEW_REQUIRED', latestReviews=[]),
+            'agent-only approval': dict(latestReviews=[{'author': {'login': 'Agents'}, 'state': 'APPROVED'}]),
+            'dismissed approval': dict(latestReviews=[{'author': {'login': 'person'}, 'state': 'DISMISSED'}]),
+            'not clean': dict(mergeStateStatus='BLOCKED'),
+            'draft': dict(isDraft=True),
+            'second open PR': {},
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.state.clear()
+                self.views.clear()
+                self.attempts.clear()
+                self.reason = self.UNMATCHED
+                self.mergeable()
+                check = {k: change.pop(k) for k in ('status', 'conclusion') if k in change}
+                if check:
+                    rollup = self.views['49']['statusCheckRollup']
+                    rollup.append(dict(rollup[0], name='Second', **check))
+                self.views['49'].update(change)
+                if case == 'second open PR':
+                    self.reason += ' PR #48 follows.'
+                    self.mergeable('48', run=480, job=481)  # two ready PRs: which one the card waits on is unclear
+                with patch.dict(G, load=lambda n, d: {'default_repo': REPO, 'agent_github_logins': ['agents']}
+                                if n == 'config.json' else self.state.get(n, d)):
+                    self.tick()
+                self.assertEqual(self.attempts, [])
+
+    def test_approval_carry_wording_is_not_an_approval_wait(self):
+        # PR #741-style park (5 Dec): its approval wake was used; green checks must still wake it
+        self.reason = ('Waiting on PR #49 hosted Flutter PR tests (run 47398139185) to finish on refreshed head ' + HEAD
+                       + '. Build and secret scan passed; independent QA and human approval carry from the unchanged '
+                       'patch. Merge only once required checks are green.')
+        self.approval = (True, 'approved in review review-event:6194282018 at aaaaaaa qa-passed')
+        self.state['state.json'] = {'pr_resumed_why': {'target': self.approval[1]}}
+        self.check('49', 499, 1, 491, conclusion='SUCCESS')
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('hosted checks finished at aaaaaaa: 1 passed', self.wakes[0])
+
+    def test_one_review_wakes_once_across_heads(self):
+        self.reason = 'Waiting for human approval on PR #49'
+        self.approval = (True, 'approved in review review-event:6193979010 at aaaaaaa qa-passed')
+        self.tick()
+        self.approval = (True, 'approved in review review-event:6193979010 at bbbbbbb qa-passed')  # review moved to the new head
+        self.tick()
+        self.state['state.json']['pr_resumed_why']['target'] = 'until 2026-12-05T10:00'  # another wake overwrote it
+        self.approval = (True, 'approved in review review-event:6193979010 at ccccccc qa-passed')
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.approval = (True, 'approved in review review-event:6193979010,6200000000 at ccccccc qa-passed')  # a new review
+        self.tick()
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+
     def qa_round(self, body, cid='IC_1', when='2034-01-01T00:00:00Z'):
         """A QA verdict comment on PR #49, which the waiting card names in its park reason."""
         self.reason = 'Resume on QA feedback for PR #49'
