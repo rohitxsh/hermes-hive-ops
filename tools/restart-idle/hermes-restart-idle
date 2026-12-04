@@ -13,12 +13,19 @@ issue NousResearch/hermes-agent#148593). --force restarts anyway after the wait 
 lets running turns finish first). --webui also restarts the
 web UI. Run it as root through systemd-run so it survives the restart it triggers:
   sudo systemd-run --unit hermes-restart-idle --collect ~/.local/bin/hermes-restart-idle --webui
+While it waits it drains the board: kanban.dispatch_profiles is set to [] (the quota guard's pause switch) so running
+tasks finish and no new ones start; a busy board otherwise never has an idle moment. The previous value is kept in
+~/.hermes/restart-idle-drain.json and written back after the restart, on give-up and on a crash. While that marker is
+live the quota guard writes its own allowlist into the marker instead of the config, so neither undoes the other; a
+marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
 """
 import argparse
 import datetime
 import glob
+import json
 import os
 import pwd
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -32,6 +39,7 @@ UNIT = "agent-worker@hermes"
 QUIET = 30
 CRON_LEAD = 90
 CLAIM_STALE = 6 * 3600   # a claimed/running execution older than this is a leftover, not a live run
+DRAIN = os.path.join(HERMES_DIR, "restart-idle-drain.json")  # same path and format in quota_lib (DRAIN)
 
 
 def log(msg):
@@ -167,6 +175,89 @@ def report(text):
         subprocess.run(cmd, capture_output=True)
 
 
+def read_dispatch():
+    """kanban.dispatch_profiles from the main config: a list, else None (absent = any profile; no value to restore)."""
+    try:
+        import yaml
+        with open(os.path.join(HERMES_DIR, "config.yaml")) as fh:
+            value = ((yaml.safe_load(fh) or {}).get("kanban") or {}).get("dispatch_profiles")
+    except Exception:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def set_dispatch(value):
+    """Write kanban.dispatch_profiles the way the quota guard does (`hermes config set`), as the owner."""
+    owner = pwd.getpwuid(os.stat(os.path.realpath(__file__)).st_uid)
+    cmd = [os.path.join(owner.pw_dir, ".local", "bin", "hermes"), "config", "set", "kanban.dispatch_profiles", json.dumps(value)]
+    if os.geteuid() == 0:
+        cmd = ["runuser", "-u", owner.pw_name, "--", "env", f"HOME={owner.pw_dir}", *cmd]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=180).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def read_marker():
+    try:
+        with open(DRAIN) as fh:
+            m = json.load(fh)
+        return m if isinstance(m, dict) and isinstance(m.get("saved"), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_marker(m):
+    tmp = f"{DRAIN}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(m, fh)
+    if os.geteuid() == 0:  # owned like ~/.hermes, so the quota guard can update it
+        st = os.stat(os.path.dirname(DRAIN))
+        os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, DRAIN)
+
+
+def drain_live(m, now=None):
+    """The run that wrote the marker is still going and before its deadline (quota_lib.restart_drain does the same)."""
+    try:
+        with open(f"/proc/{int(m['pid'])}/cmdline", "rb") as fh:
+            return b"restart-idle" in fh.read() and (now or time.time()) < float(m.get("until", 0))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def drain_start(until):
+    """Stop new Kanban claims while waiting. True when this run now owns the drain; not when another run drains, the
+    key is absent, or the quota guard already dispatches nothing."""
+    current = read_dispatch()
+    if os.path.exists(DRAIN) or not current:
+        return False
+    write_marker({"saved": current, "pid": os.getpid(), "until": until})
+    if set_dispatch([]):
+        return True
+    os.unlink(DRAIN)
+    return False
+
+
+def drain_end():
+    """Write back the saved allowlist; the quota guard may have replaced it in the marker during the wait."""
+    m = read_marker()
+    if m is None:
+        return
+    if set_dispatch(m["saved"]):
+        os.unlink(DRAIN)
+        log(f"Kanban dispatch restored ({len(m['saved'])} profiles)")
+    else:
+        log("could not restore kanban.dispatch_profiles; the quota guard restores it from the marker once this run ends")
+
+
+def recover_stale():
+    m = read_marker()
+    if m is not None and not drain_live(m):
+        log("an earlier run stopped while Kanban dispatch was paused for its restart: restoring dispatch")
+        drain_end()
+
+
 def selftest():
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -210,7 +301,76 @@ def selftest():
         assert cron_busy(now, [d]) == 0
         open(os.path.join(d, "cron", "jobs.json"), "w").write("{broken")
         assert cron_busy(now, [d]) is None
+    selftest_drain()
     print("hermes-restart-idle selftest ok")
+
+
+def selftest_drain():
+    """A busy board is drained while waiting and gets its allowlist back on success, give-up and crash; a quota-guard
+    pause ([] or a narrower list written into the marker) is what comes back; a stale marker is restored."""
+    import tempfile
+    g, sleep, argv = globals(), time.sleep, sys.argv
+    names = ("DRAIN", "log", "read_dispatch", "set_dispatch", "live_leases", "kanban_running", "cron_busy",
+             "last_inbound", "systemctl", "main_pid", "report", "restore_extras")
+    keep = {k: g[k] for k in names}
+    cfg, writes, seen = {}, [], []
+
+    def setv(v):
+        writes.append(v)
+        cfg["v"] = v
+        return True
+
+    def run(cfg_value, tasks, *args):
+        cfg["v"], seq = cfg_value, iter(tasks)
+        writes.clear(); seen.clear()
+
+        def running():
+            seen.append(cfg["v"])
+            v = next(seq)
+            if callable(v):
+                v = v()
+            if isinstance(v, Exception):
+                raise v
+            return v
+        g["kanban_running"] = running
+        sys.argv = ["hermes-restart-idle", *args]
+        return main()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            pids = iter(range(100, 10 ** 6))
+            g.update(DRAIN=os.path.join(d, "drain.json"), log=lambda msg: None, read_dispatch=lambda: cfg["v"],
+                     set_dispatch=setv, live_leases=lambda now: 0, cron_busy=lambda now: 0, last_inbound=lambda: 0,
+                     report=lambda text: None, restore_extras=lambda: None, main_pid=lambda: str(next(pids)),
+                     systemctl=lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+            time.sleep = lambda s: None
+            ab = ["a", "b"]
+            assert run(ab, [1, 0]) is None                                     # success: drained, then restored
+            assert seen == [ab, []] and writes == [[], ab] and not os.path.exists(DRAIN), (seen, writes)
+            assert run(ab, [1], "--max-wait-kanban", "0") == 3                  # give-up
+            assert writes == [[], ab] and not os.path.exists(DRAIN), writes
+            try:                                                               # crash mid-wait
+                run(ab, [1, RuntimeError("boom")])
+                raise AssertionError("no crash")
+            except RuntimeError:
+                pass
+            assert writes == [[], ab] and not os.path.exists(DRAIN), writes
+            assert run([], [1, 0]) is None and writes == []                    # quota guard paused everything: untouched
+            assert run(None, [1, 0]) is None and writes == []                  # key absent: nothing to drain or restore
+
+            def quota_guard_narrows():                                         # quota guard pauses a profile mid-drain
+                m = read_marker()
+                m["saved"] = ["a"]
+                write_marker(m)
+                return 0
+            assert run(ab, [1, quota_guard_narrows]) is None and writes == [[], ["a"]], writes
+            write_marker({"saved": ab, "pid": 2 ** 22 + 7, "until": time.time() + 999})   # killed run: restored next run
+            assert run([], [0]) is None and writes == [ab] and not os.path.exists(DRAIN), writes
+            write_marker({"saved": ab, "pid": os.getpid(), "until": time.time() + 999})    # another live run: hands off
+            assert drain_live(read_marker()) and not drain_live(read_marker(), time.time() + 1000)
+            assert run(["x"], [1, 0]) is None and writes == [] and read_marker()["saved"] == ab, writes
+    finally:
+        g.update(keep)
+        time.sleep, sys.argv = sleep, argv
 
 
 def main():
@@ -224,46 +384,61 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="restart anyway after the wait (outage recovery only)")
     a = ap.parse_args()
+    if not a.dry_run:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # systemctl stop: still restore dispatch below
+        recover_stale()
     start = time.time()
-    while True:
-        now = time.time()
-        leases, quiet_for, tasks, cron = live_leases(now), now - last_inbound(), kanban_running(), cron_busy(now)
-        if a.dry_run:
-            print(f"turns running: {leases}; Kanban tasks running: {tasks}; agent cron runs in flight or due: {cron}; "
-                  f"last inbound message {quiet_for:.0f} s ago; "
-                  f"idle: {is_idle(leases, tasks, quiet_for, cron)}  (None = state unreadable, counted as busy)")
-            return
-        if is_idle(leases, tasks, quiet_for, cron):
-            log(f"idle (no turns running, {quiet_for:.0f} s since the last message): restarting")
-            break
-        if now - start >= (a.max_wait_kanban if tasks != 0 else a.max_wait):
-            busy = f"{leases} turn(s), {tasks} Kanban task(s), {cron} agent cron run(s) running or due (None = unreadable)"
-            if a.force:
-                log(f"still busy after {now - start:.0f} s ({busy}): --force, restarting anyway; running turns finish first")
+    draining = None  # one drain attempt per run
+    try:
+        while True:
+            now = time.time()
+            leases, quiet_for, tasks, cron = live_leases(now), now - last_inbound(), kanban_running(), cron_busy(now)
+            if a.dry_run:
+                print(f"turns running: {leases}; Kanban tasks running: {tasks}; agent cron runs in flight or due: {cron}; "
+                      f"last inbound message {quiet_for:.0f} s ago; "
+                      f"idle: {is_idle(leases, tasks, quiet_for, cron)}  (None = state unreadable, counted as busy)")
+                m = read_marker()
+                if m is not None:
+                    print(f"Kanban drain marker: saved {m['saved']}, live: {drain_live(m)}")
+                return
+            if is_idle(leases, tasks, quiet_for, cron):
+                log(f"idle (no turns running, {quiet_for:.0f} s since the last message): restarting")
                 break
-            log(f"still busy after {now - start:.0f} s ({busy}): NOT restarting; the restart is still pending")
-            report(f"hermes-restart-idle: the gateway restart is still pending after {now - start:.0f} s because the VM "
-                   f"stayed busy ({busy}). Queue it again when idle, or rerun with --force only for outage recovery.")
-            return 3
-        time.sleep(15)
-    old = main_pid()
-    systemctl("kill", "-s", "SIGUSR1", "--kill-whom=main", UNIT)
-    for _ in range(150):
-        time.sleep(4)
-        new = main_pid()
-        if new not in (old, "", "0"):
-            break
-    else:
-        # The graceful exit can hang after the drain (2026-11-27: a gateway started mid-update ran old code and never
-        # exited). Nothing is running by now, so a plain restart loses nothing.
-        log(f"gateway pid {old} still running 600 s after SIGUSR1: hard restart")
-        systemctl("restart", UNIT)
-    if a.webui and systemctl("is-enabled", "agent-worker@webui").stdout.strip() == "enabled":  # never revive a removed WebUI
-        systemctl("restart", "agent-worker@webui")
-    # the dashboard is a Hermes process too: without this it keeps serving pre-update code
-    if systemctl("is-active", "agent-worker@dashboard").stdout.strip() == "active":
-        systemctl("restart", "agent-worker@dashboard")
-    log(f"gateway pid {old} -> {main_pid()}, {systemctl('is-active', UNIT).stdout.strip()}" + (", webui restarted" if a.webui else ""))
+            if draining is None:
+                draining = drain_start(start + max(a.max_wait, a.max_wait_kanban) + 1800)
+                if draining:
+                    log(f"busy ({tasks} Kanban task(s) running): new Kanban claims paused until the restart")
+            if now - start >= (a.max_wait_kanban if tasks != 0 else a.max_wait):
+                busy = f"{leases} turn(s), {tasks} Kanban task(s), {cron} agent cron run(s) running or due (None = unreadable)"
+                if a.force:
+                    log(f"still busy after {now - start:.0f} s ({busy}): --force, restarting anyway; running turns finish first")
+                    break
+                log(f"still busy after {now - start:.0f} s ({busy}): NOT restarting; the restart is still pending")
+                report(f"hermes-restart-idle: the gateway restart is still pending after {now - start:.0f} s because the VM "
+                       f"stayed busy ({busy}). Queue it again when idle, or rerun with --force only for outage recovery.")
+                return 3
+            time.sleep(15)
+        old = main_pid()
+        systemctl("kill", "-s", "SIGUSR1", "--kill-whom=main", UNIT)
+        for _ in range(150):
+            time.sleep(4)
+            new = main_pid()
+            if new not in (old, "", "0"):
+                break
+        else:
+            # The graceful exit can hang after the drain (2026-11-27: a gateway started mid-update ran old code and never
+            # exited). Nothing is running by now, so a plain restart loses nothing.
+            log(f"gateway pid {old} still running 600 s after SIGUSR1: hard restart")
+            systemctl("restart", UNIT)
+        if a.webui and systemctl("is-enabled", "agent-worker@webui").stdout.strip() == "enabled":  # never revive a removed WebUI
+            systemctl("restart", "agent-worker@webui")
+        # the dashboard is a Hermes process too: without this it keeps serving pre-update code
+        if systemctl("is-active", "agent-worker@dashboard").stdout.strip() == "active":
+            systemctl("restart", "agent-worker@dashboard")
+        log(f"gateway pid {old} -> {main_pid()}, {systemctl('is-active', UNIT).stdout.strip()}" + (", webui restarted" if a.webui else ""))
+    finally:
+        if draining:
+            drain_end()
     restore_extras()
 
 
