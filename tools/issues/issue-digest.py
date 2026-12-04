@@ -433,6 +433,9 @@ def cli(args):
     """issues [list] | issues resolve <id> [note] | issues reopen <id> | issues pending | issues show <id>
 issues handled <id> fixed|transient|asked|blocked <note>
 issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
+    if args[:1] in (["--help"], ["-h"], ["help"]):
+        print(cli.__doc__)   # a usage request is not an error (the issue handler asked 38 times in 4 days)
+        return
     state = load_state()
     issues = state.get("issues", {})
     if args[:1] == ["pending"]:
