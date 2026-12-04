@@ -64,7 +64,7 @@ def main():
             continue
         auto = q.auto_mode(home)
         capped = q.caps(home)  # auto mode, or caps the owner made permanent (quota-caps.json)
-        pu = q.profile_usage(home, getu)
+        pu = q.profile_usage(home, getu, prober=q.probe)  # a billing refusal resumes only once a live probe answers
         cp = q.cap_providers(home) if capped else ()
         ok, why = q.run_allowed(providers, capped, pu, cp, q.paid_ok(home))
         wrap = q.wrap_up(providers, capped, pu, cp, q.paid_ok(home)) if ok else ""

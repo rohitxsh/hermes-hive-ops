@@ -415,7 +415,32 @@ _FAIL = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*?(?:Fallback to (\S
 _REJECT = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*Model entitlement rejection: this account is not entitled to (\S+) via (\S+?);")
 # The whole account refuses every request (subscription billing, an unfunded API key): no model change helps.
 _BLOCKED = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*\bprovider=(\S+) .*(?:OAuth authentication is currently not "
-                      r"allowed|payment is past due|credit balance is too low)")
+                      r"allowed|payment is past due|credit balance is too low|requires available credits|"
+                      r"Usage credits are required)")
+PROBE_EVERY = 1800       # seconds between live probes of a provider that refused for billing
+BILLING_PROBES = os.path.join(HERMES_DIR, "quota-billing.json")  # {provider: {"at": time, "ok": answered}}
+
+
+def _billing_probes():
+    try:
+        with open(BILLING_PROBES) as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def probe(provider, home):
+    """True when `provider` answers one minimal request in this profile, False when it refuses, None when unknown.
+    shortcut: probes fallback entries only (`hermes fallback check --live`); a refused primary keeps the 4 h time rule
+    unless another profile has it as a fallback; add a primary probe if a billing-refused primary keeps failing runs."""
+    name = "default" if os.path.realpath(home) == os.path.realpath(HERMES_DIR) else os.path.basename(home)
+    try:
+        r = subprocess.run([HERMES, "--profile", name, "fallback", "check", "--live", "--json"],
+                           capture_output=True, text=True, timeout=180)
+        res = [x for x in json.loads(r.stdout[r.stdout.index("{"):])["results"] if x.get("provider") == provider]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    return None if not res or res[0].get("inference_ready") is None else bool(res[0]["inference_ready"])
 
 
 def _log_tail(path, budget=12_000_000):
@@ -436,21 +461,23 @@ def _log_tail(path, budget=12_000_000):
     return b"".join(reversed(chunks)).decode("utf-8", "replace").splitlines()
 
 
-def recent_failures(home, now=None):
+def recent_failures(home, now=None, prober=None):
     """{provider: time} of providers Hermes gave up on in this profile within FAIL_WINDOW (from its agent.log).
     A provider that refused the profile's configured model counts for REJECT_WINDOW instead, as if it failed just now:
-    its usage reads 0%, so nothing else would show that it can't answer. Changing the model clears it."""
+    its usage reads 0%, so nothing else would show that it can't answer. Changing the model clears it.
+    A billing refusal (_BLOCKED) counts until a live probe made after it answers; while probes are still refused it
+    counts with no end, and with no probe result it falls back to REJECT_WINDOW. ``prober(provider, home)`` (the
+    governor passes `probe`) is called at most every PROBE_EVERY per provider; others only read recorded results."""
     now = now or time.time()
     lines = _log_tail(os.path.join(home, "logs", "agent.log"))
-    out, models = {}, None
+    out, models, billing = {}, None, {}
     for line in lines:
         if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line:
             continue
         m = _BLOCKED.match(line)
-        if m:  # an account-level refusal (billing): failing for REJECT_WINDOW, whatever model is configured
+        if m:  # an account-level refusal (billing), whatever model is configured: decided after the scan
             t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
-            if now - t < REJECT_WINDOW:
-                out[m.group(2)] = now if now - t >= FAIL_WINDOW else max(out.get(m.group(2), 0.0), t)
+            billing[m.group(2)] = max(billing.get(m.group(2), 0.0), t)
             continue
         m = _REJECT.match(line)
         if m:
@@ -471,6 +498,22 @@ def recent_failures(home, now=None):
             if now - t < FAIL_WINDOW:
                 p = m.group(2) or m.group(3)
                 out[p] = max(out.get(p, 0.0), t)
+    probes = _billing_probes() if billing else {}
+    for p, t in billing.items():
+        last = probes.get(p)
+        if prober and time.time() - t >= PROBE_EVERY and (not last or time.time() - last["at"] >= PROBE_EVERY):
+            ok = prober(p, home)
+            if ok is not None:
+                last = probes[p] = {"at": time.time(), "ok": ok}
+                tmp = BILLING_PROBES + ".tmp"
+                with open(tmp, "w") as fh:
+                    json.dump(probes, fh)
+                os.replace(tmp, BILLING_PROBES)
+        if last and last["at"] > t:
+            if not last["ok"]:
+                out[p] = now  # still refused at the last probe: paused until a probe answers
+        elif now - t < REJECT_WINDOW:
+            out[p] = now if now - t >= FAIL_WINDOW else max(out.get(p, 0.0), t)
     return out
 
 
@@ -494,9 +537,9 @@ def scope_claude(windows, models):
             (models and all(covered(w["model"], m) for m in models))]
 
 
-def profile_usage(home, getu, now=None, models=None):
+def profile_usage(home, getu, now=None, models=None, prober=None):
     """getu for one profile: a provider that failed there recently counts as used up until FAIL_WINDOW passes."""
-    failed = recent_failures(home, now)
+    failed = recent_failures(home, now, prober)
     models = claude_models(home) if models is None else models
 
     def get(provider):
@@ -562,7 +605,7 @@ def selftest_model_scoped():
 
 
 def selftest():
-    global NO_CAPS, AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES
+    global NO_CAPS, AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES, BILLING_PROBES
     NO_CAPS, AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES = False, 70.0, 80.0, 10.0, False  # check the default cap logic
     selftest_model_scoped()
     full = lambda p: [_window("5-hour", 100.0, "z")]
@@ -640,6 +683,29 @@ def selftest():
     with open(os.path.join(blocked, "logs", "agent.log"), "w") as fh:     # rotated away: still counts
         fh.write("x\n" * 1000)
     assert set(recent_failures(blocked, two_h)) == {"claude-sub"}
+    # billing refusal + live probe: paused while probes are refused, resumed once one answers (30 Nov: runs
+    # resumed blindly every 4 h and failed again)
+    BILLING_PROBES = os.path.join(blocked, "probes.json")   # never the machine's own probe record
+    os.remove(os.path.join(blocked, "logs", "agent.log.2"))
+    old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2 * PROBE_EVERY))
+    with open(os.path.join(blocked, "logs", "agent.log"), "w") as fh:
+        fh.write(f"{old},5 WARNING [x] agent.conversation_loop: API call failed (attempt 1/3, not retryable) provider=claude-sub "
+                 "model=m summary=HTTP 403: Claude Code can't use your Claude subscription, usually because a payment is past due\n")
+    assert _BLOCKED.match(f"{old},6 WARNING [x] agent.conversation_loop: API call failed (attempt 1/3, not retryable) "
+                          "provider=nous model=m summary=HTTP 404: Model 'x' requires available credits. Your account balance")
+    far, calls = time.time() + 2 * REJECT_WINDOW, []
+    refuse = lambda p, h: calls.append(p) or False
+    assert set(recent_failures(blocked, prober=refuse)) == {"claude-sub"} and calls == ["claude-sub"]
+    assert set(recent_failures(blocked, far)) == {"claude-sub"}                  # still refused: no 4 h expiry
+    assert set(recent_failures(blocked, prober=refuse)) == {"claude-sub"} and len(calls) == 1  # next probe waits PROBE_EVERY
+    with open(BILLING_PROBES, "w") as fh:
+        json.dump({"claude-sub": {"at": time.time() - PROBE_EVERY, "ok": False}}, fh)
+    assert not recent_failures(blocked, prober=lambda p, h: True) and not recent_failures(blocked, far)  # answered: resume
+    os.remove(BILLING_PROBES)
+    unknown = lambda p, h: None                                                  # can't probe: the old 4 h rule
+    assert set(recent_failures(blocked, prober=unknown)) == {"claude-sub"} and not recent_failures(blocked, far, unknown)
+    assert not os.path.exists(BILLING_PROBES)
+    BILLING_PROBES = os.path.join(HERMES_DIR, "quota-billing.json")
     __import__("shutil").rmtree(blocked)
     pu = profile_usage(home, fake({"claude": ok}))
     assert used_up(pu("openai-codex")) and not used_up(pu("claude-y"))
