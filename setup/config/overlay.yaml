@@ -5,6 +5,9 @@ agent:
   reasoning_effort: high
   restart_drain_timeout: 60
   disabled_toolsets: [browser]      # browser_exec off: the camofox plugin's browser_* tools drive Camofox
+logging:
+  max_size_mb: 20                   # default 5 MB x 3 kept about 9 hours of agent.log on a busy team VM
+  backup_count: 10                  # about a week of history at ~200 MB per profile
 context_file_max_chars: 120000       # Hermes keeps only the head and tail of a SOUL over this; unset it is 6% of the
                                      # model window (65,280 chars on a 272K model), and team SOULs outgrow that
 approvals:
