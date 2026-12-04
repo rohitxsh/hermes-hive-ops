@@ -620,11 +620,22 @@ def selftest():
     print("issue-digest selftest ok")
 
 
+def locked(fn, *args):
+    """Run fn holding the state lock: the digest and `issues` both rewrite state.json from a copy they loaded, so
+    without it a resolve made while the digest scans logs is overwritten (lost on 5 Dec)."""
+    import fcntl
+    os.makedirs(DIR, exist_ok=True)
+    with open(os.path.join(DIR, ".state.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        return fn(*args)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--selftest"]:
         selftest()
+        assert locked(lambda x: x + 1, 1) == 2 and os.path.exists(os.path.join(DIR, ".state.lock"))
     elif os.path.basename(sys.argv[0]) == "issues" or sys.argv[1:2] in (["list"], ["resolve"], ["reopen"], ["pending"],
                                                                           ["show"], ["handled"], ["known-add"]):
-        cli(sys.argv[1:])
+        locked(cli, sys.argv[1:])
     else:
-        main()
+        locked(main)
