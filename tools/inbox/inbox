@@ -213,7 +213,53 @@ def gather(conf):
             allp = json.loads(r.stdout or "[]")
             ph.annotate(repo, allp)
             prs = [dict(p, _wait=ph.pr_wait(p), _ci=ph.ci_state(p)) for p in allp if ph.needs_human(p)]
-    return items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
+    out = items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
+    out[conf["default"]].extend(admin_requests())
+    return out
+
+
+def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5):
+    """Open issues the assistant marked blocked or asked about (it can't finish them alone): they need the admin."""
+    if not os.path.exists(path):
+        return []
+    now = now or time.time()
+    out, section = [], ""
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("## "):
+            section = line
+        if "Resolved" in section or not line.startswith("| "):
+            continue
+        cols = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cols) < 8 or not re.fullmatch(r"[0-9a-f]{6}", cols[0]) or cols[5] != "REPORTED":
+            continue  # only requests agents filed with report-issue; log warnings have their own digest
+        msg = cols[-1]
+        if not re.match(r"\[assistant: (blocked|asked)\]", msg):
+            continue
+        try:
+            first = time.mktime(time.strptime(f"{time.localtime(now).tm_year}-{cols[2]}", "%Y-%m-%d %H:%M"))
+        except ValueError:
+            first = now
+        hours = (now - first) / 3600
+        if hours < min_hours:
+            continue
+        text = re.sub(r"^\[assistant: \w+\]\s*", "", msg)
+        out.append({"id": f"iss{cols[0]}", "title": f"Admin request {cols[0]}: {text[:80]}",
+                    "summary": "The assistant can't finish this alone; it needs you (issues list).",
+                    "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0})
+    return out
+
+
+def stalled_summary(items, people, default, min_hours=72):
+    """One line per other person with items waiting at least min_hours, for the default person's daily digest."""
+    lines = []
+    for p in people:
+        if p["key"] == default:
+            continue
+        old = [i for i in items[p["key"]] if (i.get("hours") or 0) >= min_hours]
+        if old:
+            oldest = max(i["hours"] for i in old)
+            lines.append(f"• {p['name']}: {len(old)} item(s) waiting 3+ days, oldest {fmt_age(oldest)} (see their inbox post)")
+    return ("\n**Stalled on others**\n" + "\n".join(lines)) if lines else ""
 
 
 def setup(conf):
@@ -271,7 +317,8 @@ def main(args):
     if cmd == "show":
         for p in conf["people"]:
             if not args[1:] or p["key"] in args[1:]:
-                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True)}\n")
+                extra = stalled_summary(items, conf["people"], conf["default"]) if p["key"] == conf["default"] else ""
+                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True)}{extra}\n")
         return
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     tok = None
@@ -280,6 +327,8 @@ def main(args):
         seen = set(state.get(p["key"], []))
         fresh = [i for i in mine if i["id"] not in seen]
         text = render(p, mine, conf["guild"], True) if cmd == "digest" else render(p, fresh, conf["guild"], False)
+        if cmd == "digest" and p["key"] == conf["default"]:
+            text += stalled_summary(items, conf["people"], conf["default"])
         if text and p.get("post") and (cmd == "digest" or (fresh and seen is not None and p["key"] in state)):
             tok = tok or token()
             post(tok, p, text)
@@ -288,6 +337,24 @@ def main(args):
 
 
 def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        md = f"{d}/open.md"
+        now = time.mktime(time.strptime("2026-12-04 18:00", "%Y-%m-%d %H:%M"))
+        open(md, "w").write("## Reported (2)\n| Id | Last | First | Count | Profiles | Level | Source | Msg |\n|---|---|---|---|---|---|---|---|\n"
+                            "| abc123 | 12-04 17:00 | 12-04 17:00 | 1 | team-dev | REPORTED | report-issue | [assistant: blocked] edit the guarded file |\n"
+                            "| def456 | 12-04 17:50 | 12-04 17:50 | 1 | team-dev | REPORTED | report-issue | [assistant: fixed] done |\n"
+                            "## Resolved (1)\n| old999 | 12-01 10:00 | 12-01 10:00 | 1 | x | REPORTED | r | [assistant: blocked] old |\n")
+        got = admin_requests(md, now)
+        assert [g["id"] for g in got] == ["issabc123"] and got[0]["priority"] == 0, got
+    people = [{"key": "a", "name": "A", "discord": "1"}, {"key": "b", "name": "B", "discord": "2"}]
+    summ = stalled_summary({"a": [], "b": [{"hours": 100}, {"hours": 10}]}, people, "a")
+    assert "B: 1 item(s) waiting 3+ days, oldest 4 days" in summ, summ
+    assert stalled_summary({"a": [], "b": [{"hours": 5}]}, people, "a") == ""
+    return _selftest_orig()
+
+
+def _selftest_orig():
     people = [{"key": "r", "name": "R", "discord": "1", "aliases": ["owner1", "Owner"], "github": ["owner-gh"]},
               {"key": "a", "name": "A", "discord": "2", "aliases": ["devops1"], "github": ["ops-gh"]}]
     cards = [{"id": "t_1", "title": "Email sender", "reason": "Waiting on devops1 (provider) and owner1 (DNS) for the answers. "

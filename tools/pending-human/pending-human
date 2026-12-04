@@ -141,6 +141,9 @@ def pr_wait(p):
         return "needs a person's sign-off"
     if p.get("reviewDecision") == "REVIEW_REQUIRED":
         return "review requested"
+    if "qa-passed" in labels:
+        # no branch protection: an unreviewed PR has an empty reviewDecision, so QA-passed PRs need this explicit check
+        return "QA passed: ready for a person's approval"
     return None
 
 
