@@ -39,7 +39,26 @@ def is_paused(job):
 
 
 def set_kanban(allowed_profiles):
+    """False while hermes-restart-idle drains the board: the allowlist goes into its marker, which it writes back after
+    the restart, and the caller retries next run in case that write-back raced this one."""
+    m, live = q.restart_drain()
+    if live:
+        m["saved"] = sorted(allowed_profiles)
+        q.save_drain(m)
+        return False
     hermes("config", "set", "kanban.dispatch_profiles", json.dumps(sorted(allowed_profiles)))
+    return True
+
+
+def recover_drain():
+    """A restart-idle run killed mid-wait leaves dispatch at []: write its saved allowlist back. True when it did."""
+    m, live = q.restart_drain()
+    if m is None or live:
+        return False
+    if hermes("config", "set", "kanban.dispatch_profiles", json.dumps(m["saved"])).returncode != 0:
+        return False
+    os.unlink(q.DRAIN)
+    return True
 
 
 def main():
@@ -53,6 +72,8 @@ def main():
 
     state = q.load_gov_state()
     paused, lines = state["paused"], []
+    if recover_drain():
+        lines.append("▶ Kanban: dispatching again (a stopped gateway restart had paused it).")
     wrapping, now_wrapping = state.get("wrapping", []), []
     blocked = []
     all_names = []
@@ -107,8 +128,7 @@ def main():
     # The allowlist is only written once something has been blocked; after that it tracks new profiles too.
     allowed = sorted(n for n in all_names if n not in blocked)
     kanban_allowed = state["kanban_allowed"]
-    if (blocked or kanban_allowed is not None) and allowed != kanban_allowed:
-        set_kanban(allowed)
+    if (blocked or kanban_allowed is not None) and allowed != kanban_allowed and set_kanban(allowed):
         kanban_allowed = allowed
     if sorted(blocked) != sorted(state["kanban_blocked"]):
         lines.append(f"⏸ Kanban: no new workers for {', '.join(blocked)} until quota allows." if blocked

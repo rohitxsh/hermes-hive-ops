@@ -139,6 +139,35 @@ def save_gov_state(state):
     os.replace(tmp, GOV_STATE)
 
 
+DRAIN = os.path.join(HERMES_DIR, "restart-idle-drain.json")  # hermes-restart-idle's marker (same path and format there)
+
+
+def restart_drain(now=None):
+    """(marker, live) for hermes-restart-idle's Kanban drain, or (None, False). While a restart waits it sets
+    kanban.dispatch_profiles to [] and keeps the previous allowlist in the marker's "saved", which it writes back
+    afterwards; live = the run that wrote it is still going and before its deadline."""
+    try:
+        with open(DRAIN) as fh:
+            m = json.load(fh)
+        if not isinstance(m.get("saved"), list):
+            return None, False
+    except (OSError, ValueError, AttributeError):
+        return None, False
+    try:
+        with open(f"/proc/{int(m['pid'])}/cmdline", "rb") as fh:
+            live = b"restart-idle" in fh.read() and (now or time.time()) < float(m.get("until", 0))
+    except (OSError, ValueError, TypeError, KeyError):
+        live = False
+    return m, live
+
+
+def save_drain(m):
+    tmp = DRAIN + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(m, fh)
+    os.replace(tmp, DRAIN)
+
+
 def auto_mode(home):
     try:
         with open(os.path.join(home, AUTO_FILE)) as fh:
