@@ -17,7 +17,9 @@
                              pass carries and the card goes to its implementer to merge instead of waking QA again.
                              A "QA round N — changes requested" comment on the PR wakes a waiting non-QA card that names
                              it and whose assignee posted the PR URL on the card, once per comment (QA posts as the agents'
-                             account, which counts as no person)
+                             account, which counts as no person). Whatever its park reason says, a parked card naming
+                             exactly one open PR that is approved by a person, all green and mergeable (CLEAN) wakes once
+                             per PR head; one review wakes a card at most once, whatever heads it moves to
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
@@ -384,6 +386,15 @@ def pr_refs(text, reason, repo):
 
 APPROVAL_WAIT = re.compile(r"\b(?:human|GitHub|owner|merge|required)\s+(?:GitHub\s+)?(?:merge\s+)?approval\b"
                            r"|\bawaiting\s+(?:a\s+)?(?:human\s+)?(?:GitHub\s+)?approval\b", re.I)
+# "QA and human approval carry" says the approval is already there: such a park waits on checks, not on a person
+APPROVAL_HELD = re.compile(r"\bapprovals?\s+carr(?:y|ies)\b|\bexisting\s+(?:\w+\s+)?approvals?\b|\balready\s+approved\b"
+                           r"|\bapproved\s+at\b", re.I)
+
+
+def approval_wait(reason):
+    return bool(APPROVAL_WAIT.search(APPROVAL_HELD.sub(" ", reason or "")))
+
+
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
                      r"|\bCI\b.{0,20}\b(?:finish|complete)"
                      r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
@@ -475,6 +486,31 @@ def ci_finished(prs):
                        + (f"FAILED {', '.join(failed)}" if failed else f"{passed} passed"))
             done.append((display, evidence, max(times) if None not in times else None))
     return done
+
+
+def merge_ready(slug, num, agents=()):
+    """(open, head) for one PR; head only when it is ready to merge: not a draft, mergeStateStatus CLEAN, a person's
+    non-dismissed approval stands, and every check finished green (at least one SUCCESS, the rest SKIPPED/NEUTRAL).
+    Wording-independent: parks that name the PR but match no wait pattern sat forever on mergeable PRs."""
+    rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
+                  "state,isDraft,headRefOid,reviewDecision,mergeStateStatus,latestReviews,statusCheckRollup"], timeout=60)
+    try:
+        d = json.loads(js) if rc == 0 else None
+    except ValueError:
+        d = None
+    if not isinstance(d, dict) or d.get("state") != "OPEN":
+        return False, None
+    head, checks, bots = d.get("headRefOid"), d.get("statusCheckRollup"), {a.lower() for a in agents}
+    human = any(r.get("state") == "APPROVED" and (login := ((r.get("author") or {}).get("login") or "").lower())
+                and login not in bots and not login.endswith("[bot]") and not login.startswith("app/")
+                for r in d.get("latestReviews") or [] if isinstance(r, dict))
+    if (d.get("isDraft") is not False or d.get("mergeStateStatus") != "CLEAN" or d.get("reviewDecision") != "APPROVED"
+            or not human or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)):
+        return True, None
+    states = {((c.get("state") if c.get("__typename") == "StatusContext" else c.get("conclusion")) or "").upper()
+              if (c.get("status") or "COMPLETED").upper() == "COMPLETED" else "PENDING" for c in checks}
+    return True, head if "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} else None
 
 
 QA_PASS = re.compile(r"\bQA passed at ([0-9a-f]{40})\b")
@@ -576,6 +612,14 @@ def pr_approved(slug, num, since, owner):
                      and r.get("state") == "APPROVED" and (r.get("commit") or {}).get("oid") == d.get("headRefOid"))
         why += " review-event:" + (",".join(ids) or "exact-head-verified")
     return ok, f"{why} at {d['headRefOid'][:7]}{qa}" if ok is True and d.get("headRefOid") else why
+
+
+REVIEW_EVENT = re.compile(r"review-event:(\d[\d,]*)")
+
+
+def review_keys(task_id, why):
+    """{"<card>:<review id>"} for the reviews an approval reason names (pr_approved's review-event:<ids>)."""
+    return {f"{task_id}:{i}" for m in REVIEW_EVENT.findall(why or "") for i in m.split(",") if i}
 
 
 def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_label_releases=False):
@@ -860,13 +904,17 @@ def pr_resume():
         # one new approval wakes the card: reasons also name the PRs that come after it, and those
         # can't be approved until the card acts (waiting for all of them left approved cards parked)
         ok_r = [r for r in results if r[2] is True]
+        # One review wakes a card once: GitHub moves a non-dismissed review's commit to each new head, so the exact-head
+        # check passes again after every push and the head in `why` made each look new (seeded from the last approval wake)
+        reviews_woken = set(state.setdefault("review_woken", [])) | review_keys(t["id"], used.get(t["id"]))
+        ok_r = [r for r in ok_r if not review_keys(t["id"], r[3]) or not review_keys(t["id"], r[3]) <= reviews_woken]
         approved = not fb and bool(ok_r)
         why = "; ".join(f"{slug}#{num} {w}" for slug, num, *_, w in (fb or ok_r))
         pending = ", ".join(f"#{num}" for slug, num, ok, _ in results if ok is not True)
         if not (fb or approved) or (approved and used.get(t["id"]) == why):
             # A previously consumed approval must not mask a new hosted result.
             records = ci_finished(prs) if CI_WAIT.search(reason) else []
-            if APPROVAL_WAIT.search(reason):
+            if approval_wait(reason):
                 # Green checks alone can't move a card that also waits for a person's approval: its approval wake
                 # brings it back. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
                 records = [r for r in records if ": FAILED " in r[0]]
@@ -900,6 +948,21 @@ def pr_resume():
             if already != before:
                 ci_seen[t["id"]] = sorted(already)
                 ci_changed = True
+            if t["status"] == "scheduled" and not fresh:
+                named = set(pr_refs(reason, reason, load("config.json", {}).get("default_repo", "")))
+                agents = load("config.json", {}).get("agent_github_logins", [])
+                views = [(slug, num, *merge_ready(slug, num, agents)) for slug, num, *_ in results if (slug, num) in named]
+                opened = [v for v in views if v[2]]
+                key = len(opened) == 1 and opened[0][3] and f"{t['id']}:{opened[0][0]}#{opened[0][1]}:{opened[0][3]}"
+                if key and key not in state.setdefault("merge_ready_woken", []):
+                    slug, num, _, head = opened[0]
+                    rc, out = resume_card(t, f"Resumed automatically: {slug}#{num} is approved, every check passed and "
+                                             f"GitHub reports it mergeable (CLEAN) at {head[:7]}. Carry on with the step "
+                                             f"this card waited for.")
+                    if rc == 0:
+                        done[t["id"]] = t["since"]
+                        state["merge_ready_woken"] = (state["merge_ready_woken"] + [key])[-500:]
+                        print(f"🔓 {t['id']} ({t['who']}) resumed: {slug}#{num} approved, green and mergeable at {head[:7]}")
             continue
         who = implementer(c, t["id"], t["who"])
         if who:   # supported handoff first, so the card resumes with the role that can act on the PR
@@ -920,6 +983,7 @@ def pr_resume():
         if rc == 0:
             done[t["id"]] = t["since"]
             used[t["id"]] = why
+            state["review_woken"] = (state["review_woken"] + sorted(review_keys(t["id"], why) - reviews_woken))[-1000:]
             print(f"🔓 {t['id']} ({t['who']}) resumed: {why}")
     if ci_changed:
         save("pr-ci-resumed.json", ci_seen)
@@ -1027,6 +1091,16 @@ def selftest():
     assert APPROVAL_WAIT.search("Ready to merge once the normal GitHub approval lands")
     assert not APPROVAL_WAIT.search("Waiting for hosted checks, then hand to QA; the existing approval carries")
     assert not APPROVAL_WAIT.search("hosted checks then independent QA")
+    # an approval that already exists or carries over is not a wait for one (PR #741 park, 5 Dec)
+    assert not approval_wait("Waiting on PR #741 hosted Flutter PR tests (run 47398139185) to finish; independent QA "
+                             "and human approval carry from the unchanged Appearance patch. Merge once checks are green.")
+    for held in ("QA and human approvals carry", "the human approval carries", "the existing human approval stands",
+                 "already approved by a person", "approved at abc1234"):
+        assert not approval_wait(f"Waiting for hosted checks on PR #5; {held}"), held
+    assert approval_wait("Waiting for hosted checks and human merge approval on PR #5; QA carries")
+    assert approval_wait("Waiting for hosted checks on PR #5, then human approval")
+    assert review_keys("t", "o/r#1 approved in review review-event:5,6 at abc1234 qa-passed; o/r#2 merged") == {"t:5", "t:6"}
+    assert review_keys("t", "o/r#1 approved in review review-event:exact-head-verified at abc1234") == set()
     past = dt.datetime(2026, 11, 14, 12, tzinfo=dt.timezone.utc)
     assert until_due("waiting; SCHEDULED_UNTIL=2026-11-13T23:11:00+05:30 then resume", past) == "2026-11-13T23:11:00+05:30"
     assert until_due("SCHEDULED_UNTIL=2026-12-07T09:30:00+05:30", past) is None
@@ -1126,8 +1200,10 @@ def selftest():
     kc.commit()
     assert implementer(kc, "t_1", "team-dev") is None and implementer(kc, "t_2", "team-qa") is None
     calls, g = [], globals()
-    saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished", "qa_change_rounds")}
+    saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished", "qa_change_rounds",
+                               "merge_ready")}
     g["qa_change_rounds"] = lambda *a: []
+    g["merge_ready"] = lambda *a: (True, None)   # test_ci_wakes.py covers the approved+green+CLEAN fallback
     g["kanban_waiting"] = lambda: [
         {"id": "t_1", "who": "team-qa", "title": "x", "since": 5, "reason": "waiting on https://github.com/o/r/pull/7", "status": "scheduled"},
         {"id": "t_2", "who": "team-dev", "title": "y", "since": 5, "reason": "FOCUS HOLD (x) https://github.com/o/r/pull/8", "status": "scheduled"},
