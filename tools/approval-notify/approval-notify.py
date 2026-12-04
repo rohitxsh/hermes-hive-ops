@@ -63,7 +63,10 @@ def pending(records, notified, now):
             what = KIND.get(r.get("kind"), f"respond ({r.get('kind')})")
             prompt = _clip(r.get("prompt"), 300)
             if rid not in notified:
-                lines.append(f"• **{who}** is waiting for you to {what} in {chan}" + (f": `{prompt}`" if prompt else ""))
+                # A Discord reconnect drops the card's button handlers (clicks then "didn't respond in time");
+                # the typed command reaches the same resolver.
+                hint = " (if its buttons don't respond, type `/approve` or `/deny` there)" if r.get("kind") == "approval" else ""
+                lines.append(f"• **{who}** is waiting for you to {what} in {chan}" + (f": `{prompt}`" if prompt else "") + hint)
                 ids.append(rid)
         elif r.get("event") == "kanban_blocked" and rid not in notified:
             reason = _clip(r.get("reason"), 700)
@@ -112,6 +115,7 @@ def selftest():
     lines, ids = pending(recs, set(), now)
     assert ids == ["a", "kanban:t1:1"], ids                       # b is too fresh, c was answered
     assert "<#200000000000000001>" in lines[0] and "approve a command" in lines[0]
+    assert "type `/approve` or `/deny` there" in lines[0]                   # typed fallback for dead buttons
     assert pending(recs, {"a", "kanban:t1:1"}, now)[1] == []      # announced once
     assert where("agent:main:discord:thread:9:9", "default")[0] == "assistant"
     assert pending(recs, {"a", "kanban:t1:1"}, now + 3600)[1] == ["b"]                          # no second ping for a
