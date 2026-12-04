@@ -81,7 +81,19 @@ def agent_profiles():
         os.path.expanduser("~/.hermes/profiles")) else set()
 
 
-def candidates(db, now, diags=(), agents=None):
+def max_in_progress():
+    """kanban.max_in_progress from the main config, or None when unset (Hermes then derives its own cap)."""
+    sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
+    try:
+        import quota_lib as q
+        v = (q.load_config(q.profile_home("default")).get("kanban") or {}).get("max_in_progress")
+        return int(v) if v else None
+    except Exception:
+        return None
+
+
+def candidates(db, now, diags=(), agents=None, cap=None):
+    """``cap``: the dispatcher's max_in_progress; while that many cards run, ready/review cards are waiting, not stuck."""
     agents = agent_profiles() if agents is None else agents
     author = pm_author()
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
@@ -114,6 +126,8 @@ def candidates(db, now, diags=(), agents=None):
                     and 'the existing doctor must now qualify the retained reviewer continuation.' in (body or '')):
                 refresh_followups.add(tid)
     c.close()
+    # every in-progress slot taken: the dispatcher is correctly waiting (a team VM warned at 6/6 running, 5 Dec)
+    at_cap = cap is not None and sum(r[1] == "running" for r in rows) >= cap
     out = []
     for tid, status, kind, who, title, creator, last_ev, last_hb, payload, loop_held, open_parents in rows:
         age = 0 if last_ev is None else (now - last_ev) / 60
@@ -138,7 +152,7 @@ def candidates(db, now, diags=(), agents=None):
         elif status in ("blocked", "triage") and kind == "needs_input" and age > 24 * 60:
             # the day count changes the output once a day, so the job re-checks whether the question still stands
             why = f"waiting-on-person {int(age // (24 * 60))}d"
-        elif status in ("ready", "review") and age > 45:
+        elif status in ("ready", "review") and age > 45 and not at_cap:
             why = "not-picked-up"
         elif status == "running" and age > 30:  # last_ev includes heartbeats; an older run's heartbeat must not count
             why = "no-heartbeat"
@@ -151,8 +165,11 @@ def candidates(db, now, diags=(), agents=None):
             why = "parked-24h"
         elif status == "todo" and open_parents == 0 and age > 12 * 60:
             why = "todo-parents-done"
-        if tid in diags:
-            why = (why + "+" if why else "") + "diagnostic:" + diags[tid]
+        diag = (diags or {}).get(tid, "")
+        if at_cap and status == "ready":
+            diag = ",".join(k for k in diag.split(",") if k != "stranded_in_ready")
+        if diag:
+            why = (why + "+" if why else "") + "diagnostic:" + diag
         if not why:
             continue
         who = who if who and who != "unassigned" else f"unassigned(created by {creator or '?'})"
@@ -761,6 +778,11 @@ def selftest():
         assert ids == ["a", "b", "c", "d", "e", "f", "r", "u"], got
         assert "[waiting-on-person 1d]" in got[1] and "@unassigned(created by research) [not-picked-up]" in got[7], got
         assert "[blocked]" in got[0] and "no unlink tool" in got[0] and "[diagnostic:repeated_crashes]" in got[4]
+        # 2 running ('e', 'q') at a cap of 2: ready/review cards wait for a slot, so they are not stuck
+        full = candidates(db, 100000, {"e": "repeated_crashes", "d": "stranded_in_ready"}, cap=2)
+        assert [x.split()[0] for x in full] == ["a", "b", "c", "e", "f"], full
+        below = candidates(db, 100000, {"e": "repeated_crashes", "d": "stranded_in_ready"}, cap=3)
+        assert [x.split()[0] for x in below] == ids and "diagnostic:stranded_in_ready" in below[3], below
         # parked waiting on another agent profile: flagged after 30 min; FOCUS HOLD parks are never flagged
         c = sqlite3.connect(db)
         c.executescript("""insert into tasks (id, status, assignee, title, block_kind) values
@@ -949,7 +971,7 @@ if __name__ == "__main__":
     elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
         sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
     elif not a:
-        rows = candidates(DB, time.time(), diagnostics()) if os.path.exists(DB) else []
+        rows = candidates(DB, time.time(), diagnostics(), cap=max_in_progress()) if os.path.exists(DB) else []
         print("\n".join(rows) if rows else "no stuck-looking cards")
     else:
         sys.exit(__doc__)
