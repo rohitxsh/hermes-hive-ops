@@ -572,8 +572,11 @@ def orphan_waits(db, now, agents=None, min_age=30 * 60):
             from tasks t join task_events e on e.id = (select id from task_events where task_id = t.id
                 and kind in ('blocked', 'scheduled') order by created_at desc, id desc limit 1)
             where t.status in ('blocked', 'scheduled')""").fetchall()
-        open_cards = c.execute("select id, coalesce(assignee, ''), coalesce(title, '') || ' ' || coalesce(body, '') "
-                               "from tasks where status not in ('done', 'archived')").fetchall()
+        # a card also counts for the role it was created for: a QA card handed back to dev for fixes returns to QA
+        open_cards = c.execute("""select t.id, coalesce(t.assignee, '') || ' ' || coalesce((select json_extract(e.payload,
+            '$.assignee') from task_events e where e.task_id = t.id and e.kind = 'created' order by e.id limit 1), ''),
+            coalesce(t.title, '') || ' ' || coalesce(t.body, '')
+            from tasks t where t.status not in ('done', 'archived')""").fetchall()
         notes = {}
         for tid, body in c.execute("select task_id, body from task_comments where task_id in "
                                    "(select id from tasks where status not in ('done', 'archived'))"):
@@ -593,7 +596,7 @@ def orphan_waits(db, now, agents=None, min_age=30 * 60):
             continue   # nothing to match an open card by
         for role in sorted(waited_roles(reason, who, agents, impl)):
             # a card named by id counts whoever holds it now: a QA card handed back to dev for fixes returns to QA
-            if any(o != tid and (o in named or (r_who == role and refs & nums)) for o, (r_who, refs) in refs_of.items()):
+            if any(o != tid and (o in named or (role in r_who.split() and refs & nums)) for o, (r_who, refs) in refs_of.items()):
                 continue
             want = ", ".join(f"#{n}" for n in sorted(nums, key=int)) or ", ".join(sorted(named))
             out.append(f"{tid} ({who or 'unassigned'}, {status}) waits on {role} for {want}, but no open {role} card "
@@ -841,7 +844,8 @@ def selftest():
                   ('q6','scheduled','team-qa','QA #10',''), ('q7','scheduled','team-qa','QA #11',''), ('q8','scheduled','team-qa','QA #12',''),
                   ('d5','scheduled','team-dev','fix PR #5',''), ('d2','todo','team-dev','route',''), ('d9','done','team-dev','#9',''),
                   ('d12','todo','team-dev','x',''), ('t_0000a44a','running','team-dev','QA PR #44',''),
-                  ('w44','scheduled','team-dev','part 2','');
+                  ('w44','scheduled','team-dev','part 2',''), ('q48','ready','team-dev','QA PR #48',''),
+                  ('w48','scheduled','team-dev','fix #48','');
                 insert into task_comments values ('d12', 'took over https://github.com/o/r/pull/12');
                 insert into task_events (task_id, kind, created_at, payload) values
                   ('q1','scheduled',0,'{"reason": "Resume this same review when Dev can provide the candidate"}'),
@@ -852,11 +856,14 @@ def selftest():
                   ('q6','scheduled',0,'{"reason": "waiting on Alex (DevOps) for #10"}'),
                   ('q7','scheduled',9000,'{"reason": "waiting on Dev for #11"}'),
                   ('q8','scheduled',0,'{"reason": "waiting on Dev for the fix"}'),
-                  ('w44','scheduled',0,'{"reason": "waiting on team-qa for the PR #44 verdict from QA card t_0000a44a"}');
+                  ('w44','scheduled',0,'{"reason": "waiting on team-qa for the PR #44 verdict from QA card t_0000a44a"}'),
+                  ('q48','created',0,'{"assignee": "team-qa", "status": "ready"}'),
+                  ('w48','scheduled',0,'{"reason": "waiting on team-qa for the PR #48 verdict"}');
                 update tasks set id='t_0000d002' where id='d2';""")
             c.commit()
         got = orphan_waits(db, 10000, agents)
-        # q7 too fresh; q8 matched by a comment URL; w44 names its QA card, now with dev for fixes (handed back)
+        # q7 too fresh; q8 matched by a comment URL; w44 names its QA card, now with dev for fixes (handed back);
+        # w48's QA card q48 was created for team-qa and is with dev for fixes: it still counts
         assert waited_roles("waiting on team-qa for the PR #44 verdict from QA card t_0000a44a", "team-dev", agents) == {"team-qa"}
         assert [x.split()[0] for x in got] == ["q1", "q5"], got
         assert "waits on team-dev for #543, but no open team-dev card" in got[0], got
