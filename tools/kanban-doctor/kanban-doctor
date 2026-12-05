@@ -592,7 +592,8 @@ def orphan_waits(db, now, agents=None, min_age=30 * 60):
         if not nums and not named:
             continue   # nothing to match an open card by
         for role in sorted(waited_roles(reason, who, agents, impl)):
-            if any(r_who == role and o != tid and (o in named or refs & nums) for o, (r_who, refs) in refs_of.items()):
+            # a card named by id counts whoever holds it now: a QA card handed back to dev for fixes returns to QA
+            if any(o != tid and (o in named or (r_who == role and refs & nums)) for o, (r_who, refs) in refs_of.items()):
                 continue
             want = ", ".join(f"#{n}" for n in sorted(nums, key=int)) or ", ".join(sorted(named))
             out.append(f"{tid} ({who or 'unassigned'}, {status}) waits on {role} for {want}, but no open {role} card "
@@ -839,7 +840,8 @@ def selftest():
                   ('q3','scheduled','team-qa','QA',''), ('q4','scheduled','team-qa','QA #7',''), ('q5','blocked','team-qa','QA #9',''),
                   ('q6','scheduled','team-qa','QA #10',''), ('q7','scheduled','team-qa','QA #11',''), ('q8','scheduled','team-qa','QA #12',''),
                   ('d5','scheduled','team-dev','fix PR #5',''), ('d2','todo','team-dev','route',''), ('d9','done','team-dev','#9',''),
-                  ('d12','todo','team-dev','x','');
+                  ('d12','todo','team-dev','x',''), ('t_0000a44a','running','team-dev','QA PR #44',''),
+                  ('w44','scheduled','team-dev','part 2','');
                 insert into task_comments values ('d12', 'took over https://github.com/o/r/pull/12');
                 insert into task_events (task_id, kind, created_at, payload) values
                   ('q1','scheduled',0,'{"reason": "Resume this same review when Dev can provide the candidate"}'),
@@ -849,11 +851,14 @@ def selftest():
                   ('q5','blocked',0,'{"reason": "waiting on Dev for #9"}'),
                   ('q6','scheduled',0,'{"reason": "waiting on Alex (DevOps) for #10"}'),
                   ('q7','scheduled',9000,'{"reason": "waiting on Dev for #11"}'),
-                  ('q8','scheduled',0,'{"reason": "waiting on Dev for the fix"}');
+                  ('q8','scheduled',0,'{"reason": "waiting on Dev for the fix"}'),
+                  ('w44','scheduled',0,'{"reason": "waiting on team-qa for the PR #44 verdict from QA card t_0000a44a"}');
                 update tasks set id='t_0000d002' where id='d2';""")
             c.commit()
         got = orphan_waits(db, 10000, agents)
-        assert [x.split()[0] for x in got] == ["q1", "q5"], got   # q7 too fresh; q8 matched by a comment URL
+        # q7 too fresh; q8 matched by a comment URL; w44 names its QA card, now with dev for fixes (handed back)
+        assert waited_roles("waiting on team-qa for the PR #44 verdict from QA card t_0000a44a", "team-dev", agents) == {"team-qa"}
+        assert [x.split()[0] for x in got] == ["q1", "q5"], got
         assert "waits on team-dev for #543, but no open team-dev card" in got[0], got
     assert after_release("review", "qa", "dev") == [["reopen-review"], ["assign", "dev"]]
     assert after_release("ready", "qa", "dev") == [["assign", "dev"]]
