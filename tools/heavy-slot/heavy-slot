@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """heavy-slot: run a heavy test command under the VM's single heavy-test lock, in priority-then-arrival order.
 
-  heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]
+  heavy-slot [--priority] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]
   heavy-slot --status
   heavy-slot --selftest
 
@@ -9,7 +9,10 @@ Plain `flock` wakes waiters in no particular order, so a short release-relevant 
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. Tickets of
 dead processes are removed. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
+A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
+exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
 """
+import signal
 import fcntl
 import os
 import subprocess
@@ -87,27 +90,51 @@ def main(argv):
         for prio, arrived, pid, _ in tickets():
             print(f"{'priority' if prio == 0 else 'normal'} pid={pid} waiting {time.time() - arrived / 1e9:.0f}s")
         return 0
-    priority, wait = False, 1800
+    usage = "usage: heavy-slot [--priority] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
+    priority, wait, max_run = False, 1800, 5400
     while argv and argv[0] != "--":
         if argv[0] == "--priority":
             priority = True
             argv = argv[1:]
-        elif argv[0] == "--wait" and len(argv) > 1:
-            wait = int(argv[1])
+        elif argv[0] in ("--wait", "--max-run") and len(argv) > 1:
+            if argv[0] == "--wait":
+                wait = int(argv[1])
+            else:
+                max_run = int(argv[1])
             argv = argv[2:]
         else:
-            sys.exit("usage: heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]")
+            sys.exit(usage)
     cmd = argv[1:]
     if not cmd:
-        sys.exit("usage: heavy-slot [--priority] [--wait SECONDS] -- COMMAND [ARGS...]")
+        sys.exit(usage)
     fd = acquire(priority, wait)
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
         return 75
     try:
-        return subprocess.call(cmd)
+        return run_capped(cmd, max_run)
     finally:
         os.close(fd)
+
+
+def run_capped(cmd, max_run, grace=30):
+    """The command's exit code, or 124 after stopping it once it ran longer than max_run seconds."""
+    p = subprocess.Popen(cmd, start_new_session=True)   # own process group: the stop reaches its children too
+    try:
+        return p.wait(timeout=max_run)
+    except subprocess.TimeoutExpired:
+        print(f"heavy-slot: command still running after {max_run}s; stopping it so the slot frees", file=sys.stderr)
+        for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                p.wait(timeout=wait_s)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return 124
 
 
 def selftest():
@@ -139,6 +166,9 @@ def selftest():
         assert acquire(False, 0.2, poll=0.05) is not None   # free again
         open(os.path.join(QUEUE, "0-1-999999"), "w").close()  # dead pid ticket is dropped
         assert all(t[2] != 999999 for t in tickets())
+        t0 = time.monotonic()                                 # a hung command is stopped at max-run, children too
+        assert run_capped(["sh", "-c", "sleep 30 & sleep 30"], 1, grace=1) == 124 and time.monotonic() - t0 < 10
+        assert run_capped(["sh", "-c", "exit 3"], 5) == 3
     print("heavy-slot selftest ok")
     return 0
 
