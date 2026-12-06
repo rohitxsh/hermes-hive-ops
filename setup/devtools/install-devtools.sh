@@ -1,6 +1,6 @@
 #!/bin/bash
 # Developer tools for coding agents, each verified against its published checksum where one exists:
-#   setup/devtools/install-devtools.sh [base] [claude] [codex] [gh] [flutter] [supabase] [rtk] [context7] [presentations] [android-test] [k6]
+#   setup/devtools/install-devtools.sh [base] [claude] [codex] [gh] [flutter] [supabase] [deno] [rtk] [context7] [presentations] [android-test] [k6]
 # Installs into ~/.local/opt with links in ~/.local/bin; no sudo. Sign in to each tool yourself afterwards.
 set -uo pipefail
 OPT=$HOME/.local/opt; BIN=$HOME/.local/bin; mkdir -p "$OPT" "$BIN"
@@ -86,6 +86,16 @@ if want supabase; then echo "== Supabase CLI"
   curl -fsSL -o sb.sums "https://github.com/supabase/cli/releases/download/v$SV/supabase_${SV}_checksums.txt"
   grep " supabase_linux_amd64.tar.gz" sb.sums | sed "s#supabase_linux_amd64.tar.gz#sb.tgz#" | sha256sum -c - >/dev/null \
     && mkdir -p "$OPT/supabase" && tar -xzf sb.tgz -C "$OPT/supabase" && ln -sf "$OPT/supabase/supabase" "$BIN/supabase" && echo "  supabase $($BIN/supabase --version 2>/dev/null)"; fi
+if want deno; then echo "== Deno (Supabase Edge Function tests; a precheck that runs them refuses with missing-deno without it)"
+  DV=$(latest denoland/deno); f=deno-x86_64-unknown-linux-gnu.zip
+  curl -fsSL -o "$f" "https://github.com/denoland/deno/releases/download/v$DV/$f" \
+    && curl -fsSL -o deno.sums "https://github.com/denoland/deno/releases/download/v$DV/$f.sha256sum" \
+    && echo "$(awk '{print $1; exit}' deno.sums)  $f" | sha256sum -c - >/dev/null && unzip -oq "$f" \
+    && mkdir -p "$OPT/deno" && install -m 755 deno "$OPT/deno/deno" && ln -sf "$OPT/deno/deno" "$BIN/deno" \
+    || echo "  deno download or checksum failed; not installed"
+  # the precheck runs deno test --cached-only: prime the shared cache once per lockfile change with
+  #   deno test --no-run --no-config --frozen --lock=supabase/functions/deno.lock supabase/functions
+  echo "  $($BIN/deno --version 2>/dev/null | head -1)"; fi
 if want rtk; then echo "== RTK 1.1.0 (condensed Bash output for Claude Code)"
   # rtk init -g: ~/.claude/RTK.md, an @RTK.md line in ~/.claude/CLAUDE.md, a PreToolUse Bash hook. Telemetry is off by default.
   # The hook rewrites e.g. git status to rtk git status: --dangerously-skip-permissions runs are unaffected, an interactive
