@@ -83,6 +83,7 @@ Continue with the next `ready` ticket until none is left, then post a short summ
 A scheduled run ends after its turn, and its background processes end with it, so no completion notice would ever come. In a scheduled run:
 
 - Start Claude Code **detached** so it outlives the run: `setsid -f bash -c 'cd <worktree> && claude -p "$(cat <prompt-file>)" --dangerously-skip-permissions --model <model> --effort <level> --max-turns 200 --output-format json > ~/.local/state/claude-runs/<repo>-issue-N.json 2>&1'`. Codex runs the same way with its step-4 command. Don't wait for it.
+- Then park the card with `kanban_schedule`, putting the run's status path (`~/.local/state/claude-runs/<name>.status`) in the reason plus `SCHEDULED_UNTIL` at least 4 h later as a fallback; the attention job wakes the card when the run finishes. Don't hold the worker slot while the run is queued.
 - At the start of each scheduled run, review what earlier runs started. A non-empty result JSON (or Codex's summary file) plus a PR means it's ready for step 3. An empty JSON with `pgrep -f "claude -p|codex exec"` still showing it means it's still working: leave it and don't start another.
 
 ## When things go wrong
