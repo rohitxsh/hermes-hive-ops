@@ -489,6 +489,121 @@ class CheckWakes(unittest.TestCase):
         self.tick()
         self.assertEqual((len(self.attempts), len(self.wakes)), (2, 1))
 
+    def cards(self, *specs):
+        """Waiting cards (id, assignee, reason) that all name PR #49."""
+        return patch.dict(G, kanban_waiting=lambda: [{'id': i, 'who': who, 'title': '', 'since': self.since,
+                                                      'reason': reason, 'status': 'scheduled'} for i, who, reason in specs])
+
+    def test_approval_wakes_only_the_card_that_carries_the_pr(self):
+        # 5 Dec: one approval woke the PR's own card, a card waiting for that PR to merge and QA's card
+        specs = (('owner', 'dev', 'Waiting for human approval on PR #49, then merge'),
+                 ('later', 'ops', 'Waiting for PR #49 to merge, then release'),
+                 ('other', 'ops', 'Release notes wait for human approval of PR #49'),
+                 ('qa-card', 'qa', 'QA passed; waiting for a human approval of PR #49'))
+        self.approval = (True, 'approved in review review-event:1 at aaaaaaa qa-passed')
+        owners = {'owner'}
+        with self.cards(*specs), patch.dict(G, owns_pr=lambda conn, tid, *a: tid in owners):
+            self.tick()
+            self.assertEqual(self.woken, ['dev'], self.wakes)
+            # no card carries the PR: the naming cards wake as before, minus the merge wait and QA's own card
+            self.state.clear()
+            self.woken.clear()
+            owners.clear()
+            self.tick()
+            self.assertEqual(sorted(self.woken), ['dev', 'ops'], self.wakes)
+            self.state.clear()
+            self.woken.clear()
+            self.approval = (True, 'merged at aaaaaaa')   # a merge still wakes every card that names the PR
+            self.tick()
+            self.assertEqual(sorted(self.woken), ['dev', 'ops', 'ops', 'qa'], self.wakes)
+
+    def test_qa_card_still_wakes_when_it_is_the_only_one_waiting(self):
+        self.reason, self.holder = 'QA passed; waiting for a human approval of PR #49', 'qa'
+        self.approval = (True, 'approved in review review-event:1 at aaaaaaa qa-passed')
+        self.tick()
+        self.assertEqual(self.woken, ['qa'], self.wakes)
+
+    def test_handoff_events_mark_the_card_that_carries_the_pr(self):
+        import sqlite3
+        db = sqlite3.connect(self.home / '.hermes/kanban.db')
+        db.executescript("create table tasks(id, status); create table task_events(task_id, kind, payload);"
+                         "create table task_comments(task_id, author, body);"
+                         "insert into tasks values ('impl', 'scheduled'), ('dep', 'scheduled'), ('qa', 'done');")
+        db.execute("insert into task_events values ('impl', 'review_requested', ?)",
+                   (json.dumps({'summary': 'PR #49 ready at aaaaaaaa', 'implementer': 'dev'}),))
+        db.execute("insert into task_events values ('dep', 'blocked', ?)", (json.dumps({'reason': 'needs PR #49 first'}),))
+        db.execute("insert into task_events values ('dep', 'changes_requested', ?)", (json.dumps({'reason': 'see PR #490'}),))
+        db.execute("insert into task_events values ('qa', 'changes_requested', ?)", (json.dumps({'reason': 'QA round 1 on PR #49'}),))
+        db.commit()
+        db.close()
+        conn = sqlite3.connect(self.home / '.hermes/kanban.db')
+        self.addCleanup(conn.close)
+        G['HANDOFFS'].clear()
+        self.assertEqual(G['handoff_cards'](conn, REPO, '49', REPO), {'impl': 'scheduled'})   # done cards don't count
+        self.assertTrue(G['owns_pr'](conn, 'impl', 'dev', REPO, '49', REPO))
+        self.assertFalse(G['owns_pr'](conn, 'dep', 'dev', REPO, '49', REPO))
+        G['HANDOFFS'].clear()
+        self.assertEqual(G['handoff_cards'](conn, 'other/repo', '49', REPO), {})   # "PR #N" means the default repo
+
+    def test_approval_during_pending_checks_waits_for_them_then_wakes_once(self):
+        # 5 Dec: approval wakes while checks ran re-parked on "Waiting for the automatic GitHub Actions checks"
+        self.reason = 'Waiting for the automatic GitHub Actions checks for PR #49 and human approval.'
+        self.approval = (True, 'approved in review review-event:1 at aaaaaaa qa-passed')
+        self.check('49', 499, 1, 491, conclusion='', status='IN_PROGRESS')
+        view = lambda slug, num, *a: (G['PR_VIEWS'].__setitem__(f'{slug}#{num}', dict(self.views[num])), self.approval)[1]
+        with patch.dict(G, pr_approved=view):
+            self.tick()
+            self.assertEqual(self.attempts, [])
+            self.check('49', 499, 1, 491, conclusion='SUCCESS')   # the approval is still there once they finish
+            self.tick()
+            self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('approved in review', self.wakes[0])
+
+    def run_file(self, name, text=None, result=None, age=0):
+        folder = self.home / '.local/state/claude-runs'
+        folder.mkdir(parents=True, exist_ok=True)
+        for suffix, body in (('.status', text), ('.json', result)):
+            if body is not None:
+                (folder / (name + suffix)).write_text(body)
+                os.utime(folder / (name + suffix), (time.time() + age, time.time() + age))
+
+    def test_finished_detached_run_wakes_its_card_once(self):
+        self.since = time.time() - 60
+        self.reason = ('Waiting for the Claude Code run (~/.local/state/claude-runs/repo-issue-7-r1.status). '
+                       'SCHEDULED_UNTIL=2099-01-01T00:00:00+05:30')
+        self.run_file('repo-issue-7-r1', 'RUNNING')
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.run_file('repo-issue-7-r1', 'BUILD_DONE\n')
+        self.tick()
+        self.tick()   # re-parked on the same finished run: no second wake
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('repo-issue-7-r1 (BUILD_DONE)', self.wakes[0])
+        self.run_file('repo-issue-7-r1', 'BUILD_DONE', age=5)   # a new run under the same name wakes again
+        self.tick()
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+
+    def test_run_wake_needs_every_named_run_done_and_a_fresh_complete_result(self):
+        self.since = time.time() - 60
+        self.reason = 'Waiting on runs repo-issue-8 and repo-issue-9-r2 to finish. SCHEDULED_UNTIL=2099-01-01T00:00:00Z'
+        self.run_file('repo-issue-8', 'DONE')
+        self.run_file('repo-issue-9-r2', 'QUEUED')
+        self.run_file('repo-issue-9', 'DONE')   # a different run whose name is a prefix of a named one
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        (self.home / '.local/state/claude-runs/repo-issue-9-r2.status').unlink()
+        self.run_file('repo-issue-9-r2', result='{"type": "result"', age=-3600)   # older than the park
+        self.tick()
+        self.run_file('repo-issue-9-r2', result='partial output {"type": "res', age=600)   # still being written
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.run_file('repo-issue-9-r2', result='{"type": "result", "is_error": false}', age=600)   # tick() moves the park on
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('repo-issue-9-r2 (result written)', self.wakes[0])
+        self.assertNotIn('repo-issue-9 ', self.wakes[0])
+
 
 if __name__ == '__main__':
     unittest.main()
