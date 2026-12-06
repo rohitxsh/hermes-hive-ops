@@ -22,7 +22,8 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
   keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
 A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
-in its comments) maps to it; so does exactly one OPEN issue no card maps to, with the same title code (text before
+in its comments) maps to it, except a closed issue named only in the body or comments while the card isn't done; one
+"Coding issue: #N" comment by the card's assignee maps it to that open issue, even when it was linked elsewhere before; so does exactly one OPEN issue no card maps to, with the same title code (text before
 " · ") and title words, or the same code and named in the card body (several such issues: nothing is created and the sync fails with a
 line naming the card); otherwise one issue is created. The
 mapping lives in ~/agents/kanban-github/map.json; GitHub never sees card ids or VM paths. Status follows the card
@@ -175,9 +176,20 @@ def comment_issue(comments):
     return top[0][0] if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]) else None
 
 
+CODING_ISSUE = re.compile(r"(?im)(?:^|[.!?]\s+)\W*coding issue(?: for this card)?(?: is)?[*_]*:?[*_]*\s*#(\d{1,5})(?!\d)")
+
+
+def coding_issue(comments):
+    """The issue the latest of the assignee's own comments names as "Coding issue: #N" (also "Coding issue #N",
+    "Coding issue for this card is #N"), else None. One such comment is enough to steer a card to its issue."""
+    return next((int(m[-1]) for body in reversed(comments) for m in [CODING_ISSUE.findall(body or "")] if m), None)
+
+
 def referenced_issue(card):
-    """An existing issue the card names in its title, or as "issue #N" / "issues/N" early in its body, or keeps citing
-    in its comments (never a PR)."""
+    """An existing issue the card's assignee names as its coding issue, or the card names in its title, or as
+    "issue #N" / "issues/N" early in its body, or keeps citing in its comments (never a PR)."""
+    if card.get("coding_issue"):
+        return card["coding_issue"]
     # search the whole body and keep a reference only if it STARTS early: slicing first cut "issue #114" to "issue #11"
     early = ISSUE_REF.search(card.get("body", ""))
     m = re.search(r"(?<!PR )(?<!PR)#(\d{1,4})\b", card["title"]) or (early if early and early.start() < 300 else None)
@@ -192,6 +204,35 @@ def referenced_issue(card):
             if m is None and card.get("comment_issue") == int(number):
                 return None
     return int(next(g for g in m.groups() if g)) if m else card.get("comment_issue")
+
+
+def issue_state(repo, n):
+    """OPEN or CLOSED for an issue number; None when it can't be read (a PR number, a deleted issue, a GitHub error)."""
+    try:
+        return json.loads(gh("issue", "view", str(n), "-R", repo, "--json", "state")).get("state")
+    except (RuntimeError, ValueError, AttributeError):
+        return None
+
+
+def linked_issue(card, mp, state):
+    """The issue a card links to this run; None: adopt a matching open issue or create one. state(n): issue_state.
+    The assignee's "Coding issue: #N" comment wins, also over an existing link, when #N is open (agents asked the admin
+    to retitle cards to steer them). A closed issue only mentioned in the body or comments, not the title, is never
+    adopted while the card isn't done (cards were linked to closed issues they merely cited)."""
+    n = mp.get(card["id"])
+    if card["status"] == "done":
+        return n or referenced_issue(card)
+    want = card.get("coding_issue")
+    if want and want != n:
+        if state(want) == "OPEN":
+            return want
+        card = dict(card, coding_issue=None)  # closed or unreadable: as if never named
+    if n:
+        return n
+    ref = referenced_issue(card)
+    if ref and not re.search(rf"#{ref}(?!\d)", card["title"]) and state(ref) == "CLOSED":
+        return None
+    return ref
 
 
 def title_key(title):
@@ -271,8 +312,10 @@ def cards(conf):
         except ValueError:
             reason = ""
         notes = [b for (b,) in c.execute("select body from task_comments where task_id=? and author != 'github'", (tid,))]
+        mine = [b for (b,) in c.execute("select body from task_comments where task_id=? and author=? order by created_at, id",
+                                        (tid, who or ""))]
         out.append({"id": tid, "status": status, "assignee": who or "", "title": title or "", "body": body or "",
-                    "kind": kind, "reason": reason, "comment_issue": comment_issue(notes)})
+                    "kind": kind, "reason": reason, "comment_issue": comment_issue(notes), "coding_issue": coding_issue(mine)})
     return out
 
 
@@ -579,7 +622,14 @@ def main(args):
         if c["id"] in holds:
             unresolved.append(c["id"])
             continue  # an earlier issue create may have committed; no automatic retry or binding
-        n = mp.get(c["id"]) or referenced_issue(c)
+        old = mp.get(c["id"])
+        n = linked_issue(c, mp, lambda x: issue_state(repo, x))
+        if old and n != old:  # steered by the assignee: link the new issue afresh; the old one is left as it is
+            for k in ("created", "init", "title", "state", "noted", "closed", "code", "refreshed"):
+                mp.pop(f"{k}:{c['id']}", None)
+            mp[c["id"]] = n
+            save_sync_map(mp)
+            print(f"relinked {c['id']} from #{old} to #{n} (its assignee's 'Coding issue' comment); #{old} left unchanged")
         # Block both explicit close and project Done (which can auto-close).
         if c["status"] == "done" and (n in keep_open or unfinished_issue_work(c, every, mp)):
             continue
@@ -771,6 +821,30 @@ def selftest():
     assert comment_issue(["done on issue #118", "https://github.com/o/r/issues/118 updated", "see issue #57 too"]) == 118
     assert comment_issue(["issue #118", "issue #119"]) is None and comment_issue(["issue #5"]) is None
     assert referenced_issue({"title": "E25-A x", "body": "", "comment_issue": 118}) == 118
+    # one "Coding issue: #N" comment by the assignee is enough; the latest one wins over the title, body and comments
+    assert coding_issue(["Coding issue: #872", "Started. Coding issue #955 (Week 5), draft PR #956"]) == 955
+    assert coding_issue(["Coding issue for this card is #872 (the sync had linked closed #768)"]) == 872
+    assert coding_issue(["**Coding issue:** #12", "Opened issue #13 and PR #14"]) == 12
+    assert coding_issue(["see issue #5", "the coding issue #6 belongs to another card"]) is None
+    assert referenced_issue({"title": "C1 #40 x", "body": "issue #41", "comment_issue": 42, "coding_issue": 43}) == 43
+    global H
+    h0, H = H, tempfile.mkdtemp()
+    try:
+        os.makedirs(f"{H}/.hermes")
+        kc = sqlite3.connect(f"{H}/.hermes/kanban.db")
+        kc.executescript("create table tasks(id, status, assignee, title, body, block_kind);"
+                         "create table task_events(task_id, kind, payload, created_at);"
+                         "create table task_comments(id integer primary key, task_id, author, body, created_at);"
+                         "insert into tasks values ('t_a', 'ready', 'dev', 'C1 x', '', null);"
+                         "insert into task_comments(task_id, author, body, created_at) values ('t_a', 'dev', 'Coding issue: #7', 1),"
+                         "('t_a', 'admin', 'Coding issue: #8', 2), ('t_a', 'qa', 'Coding issue: #9', 3);")
+        kc.commit()
+        kc.close()
+        assert [c["coding_issue"] for c in cards({})] == [7]   # only the card's own assignee steers it
+    finally:
+        import shutil
+        shutil.rmtree(H, True)
+        H = h0
     phase = {"id": "a", "status": "done", "title": "C18 x", "body": ""}
     later = {"id": "b", "status": "scheduled", "title": "Report on issue #93", "body": ""}
     assert unfinished_issue_work(phase, [phase, later], {"a": 93}) == ["b"]           # live linked work vetoes closing #93
@@ -807,7 +881,8 @@ def sync_selftest():
                 "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}}}}}})
         if a[0] == "api":
             return json.dumps(ev.get(page, []) if "/issues/events" in a[1] else cm.get(page, []) if "/issues/comments" in a[1] else [])
-        return {("project", "view"): '{"id": "P"}', ("project", "item-add"): '{"id": "I"}',
+        return {("project", "view"): '{"id": "P"}', ("project", "item-add"): '{"id": "I"}', ("issue", "list"): "[]",
+                ("issue", "create"): "https://github.com/o/r/issues/77\n",
                 ("label", "list"): '[{"name": "go-live"}, {"name": "post-launch"}]'}.get(a[:2], "")
 
     def run():
@@ -865,6 +940,28 @@ def sync_selftest():
                 notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4, "t_6": 6},
                                   {}, [], "x", dry=True)
             assert notes == [("t_4", "[GitHub #4] p commented: hi", True)], notes  # #6 is only on the unread page 3
+            # issue links (only #3 is open): a closed issue named only in the body is not adopted, one in the title is;
+            # the assignee's "Coding issue" comment relinks an already linked card to an open issue, never a closed one
+            ev.clear()
+            cm.clear()
+            board[:] = [dict(board[0], id="t_7", status="ready", title="C7 · follow-up", body="Follows up issue #5 from last week."),
+                        dict(board[0], id="t_8", status="ready", title="C8 · fix #5", body=""),
+                        dict(board[0], id="t_9", status="ready", title="C9 · x", coding_issue=3),
+                        dict(board[0], id="t_10", status="ready", title="C10 · y", coding_issue=5)]
+            json.dump({"back_since": "2026-12-01T00:00:00Z", "t_9": 9, "created:t_9": True, "init:t_9": True, "noted:t_9": True,
+                       "t_10": 10, "init:t_10": True, "noted:t_10": True}, open(f"{D}/map.json", "w"))
+            notes, real_run, real_sleep = [], subprocess.run, time.sleep
+            subprocess.run = lambda cmd, **k: (notes.append(cmd[3:5]), subprocess.CompletedProcess(cmd, 0))[1]
+            time.sleep = lambda s: None
+            try:
+                m = run()[0]
+            finally:
+                subprocess.run, time.sleep = real_run, real_sleep
+            assert sorted(t for t, _ in notes) == ["t_7", "t_8", "t_9"], notes   # each new or changed link is noted once
+            assert "GitHub issue for this card: #3 " in dict(notes)["t_9"], notes
+            assert (m["t_7"], m["t_8"], m["t_9"], m["t_10"]) == (77, 5, 3, 10), m
+            assert "created:t_9" not in m and m["created:t_7"] and "created:t_10" not in m, m
+            assert not [a for a in calls if a[:2] == ("issue", "edit") and a[2] == "9"], calls   # the old issue is left as it is
         finally:
             D, cards, gh, REFRESH_BATCH = saved
 
