@@ -9,12 +9,19 @@
                                    credits in the profile's chain never count; CLI runs don't use them)
   quota-status --gate --claude-code --model claude-mythos-5-2
                                    check that exact model, including its Fable weekly limit
+The two CLI gates also say paused while "max_coding_runs" detached runs (default 3; ~/agents/quota-caps.json) are
+RUNNING in ~/.local/state/claude-runs, with a retry time 30 minutes out: at a quota reset every parked coding card
+wakes at once, and a dozen parallel runs used a whole 5-hour window before the usage reading caught up.
 Options: --profile NAME (default: the calling agent's profile), --fresh (re-read usage instead of the
 few-minute cache). Usage nobody can read counts as available.
 """
 import argparse
+import datetime as dt
+import glob
+import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
 import quota_lib as q  # noqa: E402
@@ -30,7 +37,44 @@ def codex_cli_allowed(windows):
     return True, ""
 
 
+RUNS_DIR = os.path.expanduser("~/.local/state/claude-runs")
+STALE = 6 * 3600   # a RUNNING status older than this is a leftover of a killed run
+
+
+def max_coding_runs():
+    try:
+        with open(os.path.expanduser("~/agents/quota-caps.json")) as fh:
+            return int(json.load(fh).get("max_coding_runs", 3))
+    except (OSError, ValueError, TypeError):
+        return 3
+
+
+def coding_runs_free(limit, runs_dir=RUNS_DIR, now=None):
+    """(ok, why): fewer than `limit` detached coding runs are RUNNING (status files written in the last 6 h)."""
+    now = now or time.time()
+    n = 0
+    for f in glob.glob(os.path.join(runs_dir, "*.status")):
+        try:
+            if now - os.path.getmtime(f) < STALE and open(f).read(16).startswith("RUNNING"):
+                n += 1
+        except OSError:
+            pass
+    if n < limit:
+        return True, ""
+    retry = (dt.datetime.fromtimestamp(now).astimezone() + dt.timedelta(minutes=30)).isoformat(timespec="seconds")
+    return False, f"{n} coding runs are already running (limit {limit}); retry after {retry}"
+
+
 def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, body, age in (("a", "RUNNING", 0), ("b", "RUNNING", 0), ("c", "DONE:0", 0), ("d", "RUNNING", STALE + 9)):
+            p = os.path.join(d, name + ".status")
+            open(p, "w").write(body)
+            os.utime(p, (time.time() - age,) * 2)
+        assert coding_runs_free(3, d) == (True, "")            # two live runs, a finished one and a stale leftover
+        ok, why = coding_runs_free(2, d)
+        assert not ok and why.startswith("2 coding runs are already running (limit 2); retry after "), why
     w = lambda used: [{"label": "weekly", "used": used, "resets_at": "2026-12-10T08:56:36+00:00"}]
     assert not codex_cli_allowed(w(100.0))[0] and "used up" in codex_cli_allowed(w(100.0))[1]
     assert not codex_cli_allowed(w(99.0))[0]          # too close to start a run
@@ -68,10 +112,14 @@ def main():
 
     if a.gate and a.codex_cli:
         ok, why = codex_cli_allowed(getu("openai-codex"))
+        if ok:
+            ok, why = coding_runs_free(max_coding_runs())
         print("ok" if ok else f"paused: {why}")
         sys.exit(0 if ok else 1)
     if a.gate:
         ok, why = q.claude_code_allowed(capped, getu) if a.claude_code else q.run_allowed(providers, capped, getu, cp, q.paid_ok(home))
+        if ok and a.claude_code:
+            ok, why = coding_runs_free(max_coding_runs())
         wrap = "" if a.claude_code or not ok else q.wrap_up(providers, capped, getu, cp, q.paid_ok(home))
         if wrap:
             print(f"wrap up: {wrap}. Finish or cleanly stop the current step, save progress and a short handoff "
