@@ -172,6 +172,9 @@ files = [H + "/agents/ADMIN-CHANGES.md", H + "/agents/HANDOFF.md", H + "/.hermes
 for g in ("/.hermes/profiles/*/SOUL.md", "/agents/rules/*.md", "/agents/issues/*.md", "/.hermes/memories/*.md",
           "/.hermes/profiles/*/memories/*.md", "/.hermes/skills/**/*.md", "/.hermes/plugins/ops-core/rules/*.md"):
     files += glob.glob(H + g, recursive=True)
+# tool sources and commands too (7 Dec: a patch comment named another machine); small text files only
+files += [f for g in ("/agents/src/**/*.py", "/agents/src/**/*.sh", "/agents/src/**/*.patch", "/.local/bin/*")
+          for f in glob.glob(H + g, recursive=True) if os.path.isfile(f) and os.path.getsize(f) < 512000]
 def words(t):
     for w in set(re.findall(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", t)):
         s = w.split("-"); yield from ("-".join(s[i:j]) for i in range(len(s)) for j in range(i + 1, len(s) + 1))
