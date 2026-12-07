@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `quota-status`: the Claude Code and Codex CLI gates also say paused while `max_coding_runs` detached runs
+  (default 3, `~/agents/quota-caps.json`) are running, with a retry time 30 minutes out, so the coding cards parked
+  on a quota reset start a few at a time instead of all at once.
 - ops-core rule 60: a blocker verdict on a separate QA card goes on the PR as "QA round N — changes requested" (which
   wakes the implementer's card) and the QA card parks on the PR's checks; `kanban_request_changes` is only for cards
   that came through review. It was refused about 40 times a week, and the fallback block sent cards to triage.
