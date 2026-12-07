@@ -141,8 +141,11 @@ def blacksmith_line(now, max_new=400):
 
     def jobs(item):
         key, repo, run = item
-        data = gh_json("--paginate", "--slurp", f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
-        return key, run.get("status") == "completed", sum(blacksmith_minutes(j) for p in data or [] for j in p["jobs"])
+        try:
+            data = gh_json("--paginate", "--slurp", f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
+            return key, run.get("status") == "completed", sum(blacksmith_minutes(j) for p in data or [] for j in p["jobs"])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return key, False, 0.0   # one unreadable run must not sink the whole report; it is retried next time
 
     live, partial = 0.0, len(todo) > max_new
     with ThreadPoolExecutor(max_workers=8) as pool:
