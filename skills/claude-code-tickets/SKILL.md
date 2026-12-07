@@ -24,7 +24,7 @@ If your SOUL names a GitHub Project board, add each ticket to it (`gh project it
 
 ## 2. Hand off one ticket at a time
 
-Before starting a Claude Code run, check `quota-status --gate --claude-code`. If it says paused (Claude is used up, or too close to the limit to start a run, or Claude is at the quota cap that applies to this profile), check `quota-status --gate` (the Codex side); if that says ok, run the ticket with Codex CLI instead. If both are paused, don't start; say when it will be possible.
+Before starting a Claude Code run, check `quota-status --gate --claude-code`. If it says paused (Claude is used up, or too close to the limit to start a run, or Claude is at the quota cap that applies to this profile), check `quota-status --gate --codex-cli` (the ChatGPT subscription; paid API credits in your model chain never cover CLI runs); if that says ok, run the ticket with Codex CLI instead. If both are paused, don't start and don't write the code another way meanwhile: park the card with `kanban_schedule`, reason "waiting for a coding CLI quota reset" plus `SCHEDULED_UNTIL=<the earlier reset time from the two gate messages>`, and carry on with other cards.
 
 Take the lowest-numbered `ready` issue whose `Depends on` issues are all closed. Never run two Claude Code tickets at once.
 
