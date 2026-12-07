@@ -1,0 +1,42 @@
+# Changelog
+
+Notable changes. The full history is in the git log. Versions follow [semantic versioning](https://semver.org/):
+a minor version adds tools, patches or rules; a patch version only fixes them.
+
+## Unreleased
+
+## 1.0.0 — 2026-12-07
+
+First tagged release, after five weeks of daily use on two VMs (335 commits since 1 Nov 2026). Tested on Hermes Agent
+v0.23.5 and Ubuntu 26.04.
+
+### Included
+- **Installer** (`setup/install.sh`): idempotent steps with backups, covering:
+  - bin, tools, plugins and patches;
+  - skills and third-party pieces;
+  - config overlay, SOUL sections, health check, jobs and brain.
+- **Supporting setup:** a systemd service template; `setup/test-vanilla.sh` for a throwaway-home install test.
+- **`ops-core` plugin:** shared agent rules kept in one place and written into every SOUL, a guest guard, and the
+  `hermes ops <tool>` commands.
+- **About 30 patches to Hermes Agent:**
+  - Kanban reliability (guardrail blocks, loop holds, reschedule, schedule reasons, model caps, stale auth);
+  - Discord (leading mentions, clarify cards, quiet status lines, typing);
+  - smart approvals for unattended runs;
+  - backups and delegation fallbacks.
+  - Each patch names its upstream issue or pull request.
+- **Kanban tools:**
+  - `kanban-doctor` repairs stuck cards;
+  - `attention` resumes cards on PR approvals, merges, finished checks and finished coding runs;
+  - `kanban-github` mirrors cards to GitHub Projects;
+  - `heavy-slot` queues heavy test runs;
+  - `kanban-stats`, `pending-human` and `inbox`.
+- **Quota tools:** `quota-status` with gates for scheduled work, Claude Code and Codex CLI. The quota guard pauses and
+  resumes jobs, `quota-switch` swaps a nearly used-up primary provider, and opt-in paid API fallbacks keep agents
+  running.
+- **Maintenance:**
+  - the daily self-check (`agent-health.sh`) with private-terms scanning;
+  - backup, update notice, `workspace-clean`, `model-follow` and `config-track`;
+  - `hermes-restart-idle`, which restarts the gateway, or reboots the VM with `--reboot`, only when idle.
+- **Skills:** `claude-code-tickets` and team skills adapted from `elephant-goldfish-model` and `mattpocock/skills`.
+- **Devtools installer:** checksum-verified Claude Code, Codex CLI, gh, Flutter, Supabase CLI and Deno, plus extras.
+- **Checks:** `setup/check.sh` and CI (syntax, shellcheck, standalone selftests).
