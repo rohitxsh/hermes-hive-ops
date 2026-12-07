@@ -576,7 +576,10 @@ def orphan_waits(db, now, agents=None, min_age=30 * 60):
         open_cards = c.execute("""select t.id, coalesce(t.assignee, '') || ' ' || coalesce((select json_extract(e.payload,
             '$.assignee') from task_events e where e.task_id = t.id and e.kind = 'created' order by e.id limit 1), ''),
             coalesce(t.title, '') || ' ' || coalesce(t.body, '')
-            from tasks t where t.status not in ('done', 'archived')""").fetchall()
+            from tasks t where t.status != 'archived' and (t.status != 'done' or exists (select 1 from task_events d
+                where d.task_id = t.id and d.kind = 'completed' and d.created_at > ?))""", (now - 7 * 86400,)).fetchall()
+        # a role card done in the last 7 days for the same PR answered the wait (QA passed, 7 Dec: the card then only
+        # waits on a person's approval, which the attention job wakes it for), so it is not an orphan
         notes = {}
         for tid, body in c.execute("select task_id, body from task_comments where task_id in "
                                    "(select id from tasks where status not in ('done', 'archived'))"):
@@ -845,7 +848,7 @@ def selftest():
                   ('d5','scheduled','team-dev','fix PR #5',''), ('d2','todo','team-dev','route',''), ('d9','done','team-dev','#9',''),
                   ('d12','todo','team-dev','x',''), ('t_0000a44a','running','team-dev','QA PR #44',''),
                   ('w44','scheduled','team-dev','part 2',''), ('q48','ready','team-dev','QA PR #48',''),
-                  ('w48','scheduled','team-dev','fix #48','');
+                  ('w48','scheduled','team-dev','fix #48',''), ('q13','scheduled','team-qa','QA #13',''), ('d13','done','team-dev','#13','');
                 insert into task_comments values ('d12', 'took over https://github.com/o/r/pull/12');
                 insert into task_events (task_id, kind, created_at, payload) values
                   ('q1','scheduled',0,'{"reason": "Resume this same review when Dev can provide the candidate"}'),
@@ -858,12 +861,14 @@ def selftest():
                   ('q8','scheduled',0,'{"reason": "waiting on Dev for the fix"}'),
                   ('w44','scheduled',0,'{"reason": "waiting on team-qa for the PR #44 verdict from QA card t_0000a44a"}'),
                   ('q48','created',0,'{"assignee": "team-qa", "status": "ready"}'),
-                  ('w48','scheduled',0,'{"reason": "waiting on team-qa for the PR #48 verdict"}');
+                  ('w48','scheduled',0,'{"reason": "waiting on team-qa for the PR #48 verdict"}'),
+                  ('q13','scheduled',0,'{"reason": "waiting on Dev for #13"}'), ('d13','completed',9000,'{}');
                 update tasks set id='t_0000d002' where id='d2';""")
             c.commit()
         got = orphan_waits(db, 10000, agents)
         # q7 too fresh; q8 matched by a comment URL; w44 names its QA card, now with dev for fixes (handed back);
         # w48's QA card q48 was created for team-qa and is with dev for fixes: it still counts
+        # q13's Dev card for #13 finished recently (d9 never recorded a completion, so q5 still counts)
         assert waited_roles("waiting on team-qa for the PR #44 verdict from QA card t_0000a44a", "team-dev", agents) == {"team-qa"}
         assert [x.split()[0] for x in got] == ["q1", "q5"], got
         assert "waits on team-dev for #543, but no open team-dev card" in got[0], got

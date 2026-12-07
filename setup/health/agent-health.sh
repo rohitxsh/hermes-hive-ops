@@ -112,6 +112,10 @@ try:
     ok = {l.split()[0] for l in open(f"{H}/agents/paused-ok.txt") if l.strip() and not l.startswith("#")}
 except OSError:
     pass
+try:  # the quota guard pauses jobs itself and resumes them when the limit resets
+    ok |= {v.get("id") for v in json.load(open(f"{H}/.hermes/quota-guard.json")).get("paused", {}).values()}
+except (OSError, ValueError, AttributeError):
+    pass
 out = []
 for f in [f"{H}/.hermes/cron/jobs.json"] + glob.glob(f"{H}/.hermes/profiles/*/cron/jobs.json"):
     try:
