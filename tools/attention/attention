@@ -403,6 +403,14 @@ def approval_wait(reason):
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
                      r"|\bCI\b.{0,20}\b(?:finish|complete)"
                      r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
+# "On wake: check results and hosted checks" plans the next step; it is not what the card waits for (7 Dec: a card
+# parked on a Claude Code run woke on every checks result because its plan mentioned them)
+ON_WAKE = re.compile(r"\bOn (?:wake|resume|waking)\b\s*:", re.I)
+
+
+def wait_part(reason):
+    m = ON_WAKE.search(reason or "")
+    return (reason or "")[:m.start()] if m else (reason or "")
 
 
 def ci_timestamp(value):
@@ -1054,7 +1062,7 @@ def pr_resume():
         pending = ", ".join(f"#{num}" for slug, num, ok, _ in results if ok is not True)
         if not (fb or approved) or (approved and used.get(t["id"]) == why):
             # A previously consumed approval must not mask a new hosted result.
-            records = ci_finished(prs) if CI_WAIT.search(reason) else []
+            records = ci_finished(prs) if CI_WAIT.search(wait_part(reason)) else []
             if approval_wait(reason):
                 # Green checks alone can't move a card that also waits for a person's approval: its approval wake
                 # brings it back. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
@@ -1388,6 +1396,8 @@ def selftest():
     assert len(calls) == 4 and calls[3][:3] == ("resume", "t_4", "team-qa") and "4 passed" in calls[3][3], calls
     assert CI_WAIT.search("waiting on current hosted run43279585589") and CI_WAIT.search("until CI runs complete")
     assert not CI_WAIT.search("waiting on Alex for approval")
+    assert not CI_WAIT.search(wait_part("Waiting on the Claude Code run for PR #8. On wake: check results and hosted checks"))
+    assert CI_WAIT.search(wait_part("Waiting for hosted checks on PR #8. On wake: merge"))
     # quota parks wake once the named provider is under its caps again (a manual limit reset included)
     lo = {"claude": [{"label": "5-hour", "used": 1.0}, {"label": "weekly", "used": 46.0},
                      {"label": "Fable weekly", "used": 0.0, "model": "fable"}]}
