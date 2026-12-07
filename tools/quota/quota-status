@@ -5,6 +5,8 @@
   quota-status --gate              "ok" (exit 0), "wrap up: <why>" (exit 2: close to a pause, finish the current
                                    step and save a handoff) or "paused: <why>" (exit 1) for scheduled/auto work
   quota-status --gate --claude-code    same for starting a Claude Code CLI run (shares the Claude limit)
+  quota-status --gate --codex-cli      same for starting a Codex CLI run: the ChatGPT subscription only (paid API
+                                   credits in the profile's chain never count; CLI runs don't use them)
   quota-status --gate --claude-code --model claude-mythos-5-2
                                    check that exact model, including its Fable weekly limit
 Options: --profile NAME (default: the calling agent's profile), --fresh (re-read usage instead of the
@@ -18,10 +20,31 @@ sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
 import quota_lib as q  # noqa: E402
 
 
+def codex_cli_allowed(windows):
+    """A Codex CLI run uses the ChatGPT subscription only: used up, or too close to start a run, is a pause."""
+    if q.used_up(windows):
+        return False, f"ChatGPT (Codex) is used up ({q.describe(windows)})"
+    near = [w for w in windows or [] if w["used"] >= q.EXHAUSTED - q.WRAP_MARGIN]
+    if near:
+        return False, f"ChatGPT (Codex) {near[0]['label']} limit is at {near[0]['used']:.0f}%, too close to start a run"
+    return True, ""
+
+
+def selftest():
+    w = lambda used: [{"label": "weekly", "used": used, "resets_at": "2026-12-10T08:56:36+00:00"}]
+    assert not codex_cli_allowed(w(100.0))[0] and "used up" in codex_cli_allowed(w(100.0))[1]
+    assert not codex_cli_allowed(w(99.0))[0]          # too close to start a run
+    assert codex_cli_allowed(w(10.0)) == (True, "") and codex_cli_allowed(None) == (True, "")   # unreadable = available
+    print("selftest ok")
+
+
 def main():
+    if "--selftest" in sys.argv:
+        return selftest()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gate", action="store_true")
     ap.add_argument("--claude-code", action="store_true")
+    ap.add_argument("--codex-cli", action="store_true")
     ap.add_argument("--profile")
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--model", help="Exact Claude Code model to check; requires --claude-code")
@@ -43,6 +66,10 @@ def main():
         return readings[key]
     getu = q.profile_usage(home, raw_usage, models=[a.model] if a.model else None)
 
+    if a.gate and a.codex_cli:
+        ok, why = codex_cli_allowed(getu("openai-codex"))
+        print("ok" if ok else f"paused: {why}")
+        sys.exit(0 if ok else 1)
     if a.gate:
         ok, why = q.claude_code_allowed(capped, getu) if a.claude_code else q.run_allowed(providers, capped, getu, cp, q.paid_ok(home))
         wrap = "" if a.claude_code or not ok else q.wrap_up(providers, capped, getu, cp, q.paid_ok(home))
