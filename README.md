@@ -14,8 +14,9 @@ cp setup/settings.env.example setup/settings.env      # fill it in (nothing secr
 setup/install.sh --dry-run                            # see what it would do
 setup/install.sh                                      # bin tools plugins patches skills third-party config soul health jobs brain
 sudo setup/services/install-services.sh "$USER" hermes   # optional: run the gateway as a systemd service; library-update restarts (needrestart) then wait for idle
-setup/devtools/install-devtools.sh claude codex gh rtk context7 presentations android-test k6   # optional: coding CLIs (+ RTK, Context7), Marp, Android test phone + Maestro, k6
+setup/devtools/install-devtools.sh claude codex gh rtk context7 presentations android-test k6 deno   # optional: coding CLIs (+ RTK, Context7), Marp, Android test phone + Maestro, k6, Deno (Supabase Edge Function tests)
 hermes-restart-idle                                   # restart the gateway when no turn is running
+sudo systemd-run --unit hermes-reboot-idle --collect ~/.local/bin/hermes-restart-idle --reboot   # after a kernel oops: reboot the VM once idle (also waits for detached coding runs)
 ```
 
 Every step is idempotent and keeps a backup of what it changes (`*.bak-kit`). Run a single step with
@@ -56,7 +57,7 @@ vanilla Hermes and checks patches, tools, jobs and the self-check, without touch
 | `soul/sections/` | Generic SOUL sections appended to every profile: character, usage limits, auto mode, failures, visuals, avoiding loops, status questions, reporting results, next steps, memory, long messages, second brain, attention. Plus the i-have-adhd reply format when that skill is installed. |
 | `jobs/` | Generic maintenance jobs: self-check, quota guard, approval notify, gateway heal, backup, issue digest and handler, memory learn and export, update notice (once per release, with the installed version, a patch-risk line and an offer to run the update), attention check, PR resume, skill review, Kanban feed, board sync, kanban doctor (repairs stuck Kanban cards that aren't waiting on a person, and once a day releases blocked or triage cards whose question was answered or no longer needs a person) |
 | `services/` | One systemd template (`agent-worker@<name>`) and run scripts for the gateway, dashboard (LAN :9119 once `tools/ui-password` sets its sign-in), Camofox (noVNC on LAN :6080) and Vaultwarden; secrets only via sealed credentials |
-| `health/agent-health.sh` | Daily self-check: silent when healthy, one line per problem. On a machine shared with other people, `~/agents/private-terms.sha256` (sha256 of lowercase terms, one per line) makes it flag notes, SOULs, rules, skills and memories that name what those people shouldn't see |
+| `health/agent-health.sh` | Daily self-check: silent when healthy, one line per problem. On a machine shared with other people, `~/agents/private-terms.sha256` (sha256 of lowercase terms, one per line) makes it flag notes, SOULs, rules, skills, memories, tool sources and small commands that name what those people shouldn't see. It also reports a kernel oops this boot, and skips jobs the quota guard paused itself |
 | `brain/setup-brain.py` | `~/brain`, plain-Markdown long-term notes in local git, filed nightly by memory-learn |
 | `third-party/install.sh` | Pinned third-party pieces (below) |
 | `devtools/` | Claude Code, Codex CLI, gh, Flutter, Supabase CLI with checksum checks; RTK 1.1.0 (condensed Bash output, hooked into Claude Code) and the Context7 MCP for Claude Code |
