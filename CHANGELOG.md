@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- ops-core rule 60: a blocker verdict on a separate QA card goes on the PR as "QA round N — changes requested" (which
+  wakes the implementer's card) and the QA card parks on the PR's checks; `kanban_request_changes` is only for cards
+  that came through review. It was refused about 40 times a week, and the fallback block sent cards to triage.
+- `claude-code-tickets` skill: send the detached `setsid` launch with `background=true`. Hermes refuses `setsid` in a
+  foreground command, which cost a resend about 40 times a week.
+
 ## 1.0.0 — 2026-12-07
 
 First tagged release, after five weeks of daily use on two VMs (335 commits since 1 Nov 2026). Tested on Hermes Agent
