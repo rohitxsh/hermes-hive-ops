@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path.home() / ".hermes/hermes-agent"
-F = ROOT / "tools/delegate_tool_routes.py"
+F = ROOT / "agent/subagents/routes.py"
 TAG = ".bak-2026-11-13-delegation-fallback"
 MARK = "local patch (2026-11-13): delegation primary unresolvable -> route fallback"
 
