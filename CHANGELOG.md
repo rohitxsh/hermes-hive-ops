@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Overlay: `prompt_caching.cache_ttl: auto` (Hermes 1.0 keeps a 1h cache for chats people type into, 5m for
+  cards, cron and subagents), `delegation.auto_resume: true` and `delegation.max_iterations: 250` (1.0 removed the
+  subagent step cap). Plugin manifests now declare the hooks and tools they register, so `hermes plugins validate`
+  passes for approval-notify and quota-alert (vault-guard still notes its deliberate, fail-safe wrap of the vault
+  revocation functions).
 - Hermes Agent v1.0.0: `smart-unattended`, `kanban-reschedule` and `kanban-schedule-reason` ported (rehearsed on a
   v1.0.0 checkout before touching the VMs). With the port, unattended `execute_code` in a `smart` mode goes to the
   guardian again instead of being auto-approved.

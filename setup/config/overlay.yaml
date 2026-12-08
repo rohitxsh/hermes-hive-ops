@@ -94,3 +94,9 @@ cron:
 stt:
   local:
     model: small                    # local Whisper for voice: small is clearly more accurate than base, ~0.5 GB RAM
+prompt_caching:
+  cache_ttl: auto                   # Hermes >= 1.0: 1h cache for chats people type into, 5m for cards, cron and subagents
+delegation:
+  auto_resume: true                 # Hermes >= 1.0: a subagent stopped by a restart or usage limit continues after it
+                                    # (same model, at most 2 tries, only while its parent still wants it)
+  max_iterations: 250               # v1.0 removed the 250-step subagent cap; keep it so a looping helper can't burn quota
