@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Agents answer from their own area (ops-core rule 31): their profile plus their project team, which share context.
+  Subscriptions, quotas, logins and VM upkeep are the admin's, so agents no longer ask the owner to renew or reset
+  anything. `waiting-on-me` shows only the caller's area (the admin or `--all` sees everything), and the quota
+  footer on replies no longer suggests checking for a limit reset.
 - Hermes Agent v0.23.6: `smart-unattended`, `guardian-filter-retry`, `kanban-approval-wait`, `kanban-pr-guard-author` and
   `delegation-fallback` ported to the new layout (`approval/`, `agent/subagents/routes.py`,
   `hermes_cli/kanban_db_respawn_guard.py`); `kanban-stale-auth` dropped (fixed upstream by #161725).
