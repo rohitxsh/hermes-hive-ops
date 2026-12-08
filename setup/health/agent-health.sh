@@ -47,6 +47,35 @@ for f in [sys.argv[1] + "/config.yaml"] + sorted(glob.glob(sys.argv[1] + "/profi
         print(f"{f} does not load in Hermes ({str(e).splitlines()[0][:120]}): that profile runs on default settings until it is fixed (hermes config check)")
 PY
 )
+# Catalog plugins behind the catalog's pin (plugin auto-update stays off, so nothing installs them by itself). Names in
+# ~/agents/plugin-holds (one per line, `#` comments) are left where they are on purpose and not reported.
+while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - "$H" "$HOME/agents/plugin-holds" 2>&1 <<'PY'
+import glob, json, os, sys
+home, holds_file = sys.argv[1], sys.argv[2]
+try:
+    cat = json.load(open(f"{home}/cache/plugin-catalog.json"))
+except (OSError, ValueError):
+    sys.exit()
+items = cat if isinstance(cat, list) else next((v for v in cat.values() if isinstance(v, list)), [])
+pins = {e["name"]: e.get("sha") for e in items if isinstance(e, dict) and e.get("name") and e.get("sha")}
+holds = set()
+if os.path.exists(holds_file):
+    holds = {l.split("#")[0].strip() for l in open(holds_file)} - {""}
+behind = {}
+for rec in glob.glob(f"{home}/plugins/*/.hermes-catalog.json") + glob.glob(f"{home}/profiles/*/plugins/*/.hermes-catalog.json"):
+    try:
+        d = json.load(open(rec))
+    except (OSError, ValueError):
+        continue
+    name, dirname = d.get("catalog_name"), os.path.basename(os.path.dirname(rec))
+    if name in pins and d.get("sha") != pins[name] and name not in holds and dirname not in holds:
+        prof = rec.split("/profiles/")[1].split("/")[0] if "/profiles/" in rec else "default"
+        behind.setdefault(dirname, []).append(prof)
+for n, profs in sorted(behind.items()):
+    print(f"plugin {n} is behind the catalog in {len(profs)} profile(s) ({', '.join(sorted(profs)[:4])}{' ...' if len(profs) > 4 else ''}): "
+          f"hermes -p <profile> plugins update {n}, or add it to ~/agents/plugin-holds to keep it")
+PY
+)
 # outbound-guard enabled in every profile
 for d in "$H" "$H"/profiles/*; do
   [ -f "$d/config.yaml" ] || continue
