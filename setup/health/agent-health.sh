@@ -25,6 +25,28 @@ for f in "$KIT_PATCHES"/*-apply.py; do
   [ -f "$f" ] && grep -q '"--check"' "$f" || continue   # only patches with a report-only mode; others would re-apply
   (cd /tmp && "$HPY" "$f" --check >/dev/null 2>&1) || p+=("Hermes patch $(basename "$f") is missing (hermes update?): re-run setup/install.sh --steps patches, then restart the gateway when idle")
 done
+# Every config.yaml must parse the way Hermes reads it (duplicate keys refused), or Hermes runs that profile on default
+# settings: no approvals policy, no fallbacks (8 Dec: an appended `prompt_caching:` beside an inline `prompt_caching: {}`).
+while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - "$H" 2>&1 <<'PY'
+import glob, sys, yaml
+class Strict(yaml.SafeLoader):
+    pass
+def mapping(loader, node, deep=False):
+    seen = set()
+    for k, _ in node.value:
+        key = loader.construct_object(k)
+        if key in seen:
+            raise ValueError(f"duplicate key {key!r} at line {k.start_mark.line + 1}")
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+for f in [sys.argv[1] + "/config.yaml"] + sorted(glob.glob(sys.argv[1] + "/profiles/*/config.yaml")):
+    try:
+        yaml.load(open(f), Strict)
+    except Exception as e:
+        print(f"{f} does not load in Hermes ({str(e).splitlines()[0][:120]}): that profile runs on default settings until it is fixed (hermes config check)")
+PY
+)
 # outbound-guard enabled in every profile
 for d in "$H" "$H"/profiles/*; do
   [ -f "$d/config.yaml" ] || continue

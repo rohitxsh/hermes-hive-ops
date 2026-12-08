@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Removed `holographic-split-keywords` and `directsdk-lenient-tool-json`: the catalog's Holographic 0.41.0 and
+  claude-subscription-directsdk 0.5.2 carry both fixes upstream.
+- Self-check: every `config.yaml` must load the way Hermes reads it (duplicate keys refused); a profile whose config
+  doesn't load runs on Hermes's defaults.
+- Retired the old dashboard service (:9119): Hermes 1.0 runs dashboard chats in the gateway and deprecates
+  `hermes dashboard`; the Webapp (:9120) is the web UI. `ui-password dashboard` and the dashboard restart in
+  `hermes-restart-idle` are gone; `setup/services/run/dashboard.run` is removed.
 - Overlay: `prompt_caching.cache_ttl: auto` (Hermes 1.0 keeps a 1h cache for chats people type into, 5m for
   cards, cron and subagents), `delegation.auto_resume: true` and `delegation.max_iterations: 250` (1.0 removed the
   subagent step cap). Plugin manifests now declare the hooks and tools they register, so `hermes plugins validate`

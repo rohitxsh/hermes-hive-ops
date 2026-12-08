@@ -94,6 +94,6 @@ T=$(mktemp -d) && GL=https://github.com/gitleaks/gitleaks/releases/download/v8.3
 # Coding-relevant skills for the coding CLIs (Claude Code, Codex): team skills, review/search tools, Flutter and Dart
 bash "$(dirname "$0")/cli-skills.sh"
 
-echo "== Web UIs: Hermes's own Webapp (9120) and dashboard (9119); set their sign-ins with tools/ui-password/ui-password"
+echo "== Web UIs: Hermes's own Webapp (9120, served by the gateway); set its sign-in with tools/ui-password/ui-password"
 echo "== Optional hub skills (per profile): hermes -p <profile> skills install skills-sh/supabase/agent-skills/skills/supabase"
 echo "   and the Flutter/Dart set: skills-sh/flutter/agent-plugins/skills/<skill>"
