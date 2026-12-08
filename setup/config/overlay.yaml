@@ -74,6 +74,8 @@ browser:
   cloud_provider: camofox           # see setup/services/run/camofox.run
   inactivity_timeout: 900
 skills:
+  index_desc_limit: 160              # Hermes >= 1.0: agents see 160 characters of each skill's description, not 60, so
+                                    # trigger words late in a description still route (+~1k cached tokens per request)
   external_dirs: [~/agents/shared-skills]
 terminal:
   timeout: 600
