@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: `waiting-on-me` also lists open GitHub issues assigned to `github_owner` in the configured
+  `waiting_issue_repos` (gate labels first); a `*-dev`/`*-devops` card parked only for a coding-CLI quota reset with a
+  timer is no longer woken early by PR approvals or checks. Both came from edits made on the VMs.
+- local-supabase: storage-api and imgproxy are trimmed only when the repo's `[storage]` settings don't use them.
 - Self-check: reports catalog plugins behind the catalog's pin, per profile, with the update command; names in
   `~/agents/plugin-holds` are held back on purpose and skipped.
 - Removed `holographic-split-keywords` and `directsdk-lenient-tool-json`: the catalog's Holographic 0.41.0 and
