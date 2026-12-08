@@ -7,7 +7,8 @@
                              waiting on a person for over 24 h (blocked Kanban cards, unanswered approvals), follow-ups
                              past due, and failed CI runs on the default branch of the GitHub checkouts under ~/work.
   waiting-on-me [--all]      what waits on a person in the caller's area: its own profile and its project team
-                             (acme with acme-dev, ...); the admin profile, or --all, sees every agent on this VM
+                             (acme with acme-dev, ...); the admin profile, or --all, sees every agent on this VM.
+                             Includes open issues assigned to github_owner in configured waiting_issue_repos.
   follow-up add --due DATE [--by PROFILE] TEXT | close ID [NOTE] | list
   renewals add --date DATE NAME [--note TEXT] | remove NAME | list
   attention pr-resume        scheduled every few minutes: unblocks a blocked Kanban card whose GitHub PR (full URL in the
@@ -817,6 +818,10 @@ SHARED_LOCAL_CI_SLOT = re.compile(
     r"^waiting for the shared (?:(?:heavy )?local ci slot\b|heavy[ -]test slot"
     r"(?:, not for human approval\.| now held by the existing PR #[1-9][0-9]* run, not human approval\.))", re.I
 )
+CODING_CLI_QUOTA_WAIT = re.compile(
+    r"^waiting for (?:a coding CLI quota reset\b|the Claude Code weekly (?:quota )?reset\b|"
+    r"the Claude weekly (?:quota )?reset\b(?=[^\n]*\b(?:coding runs?|coding CLIs?|with Claude Code)\b))", re.I
+)
 
 
 def scheduled_until(reason):
@@ -1022,6 +1027,11 @@ def pr_resume():
         if t["status"] == "scheduled":
             if SHARED_LOCAL_CI_SLOT.match(reason) and scheduled_until(reason):
                 continue
+            # Approval/checks for a draft do not restore coding capacity. The explicit
+            # timer and the quota-recovery paths above remain the wake conditions.
+            if (t["who"].endswith(("-dev", "-devops")) and CODING_CLI_QUOTA_WAIT.match(reason)
+                    and scheduled_until(reason)):
+                continue
             # This native park requests same-card implementation routing, not a PR/CI wake.
             # PR references and hosted checks can describe separate, later requirements.
             if reason.startswith("Implementation admission pending lifecycle repair, NOT human approval."):
@@ -1186,8 +1196,37 @@ def in_scope(owner, me):
     return owner == me or (bool(owner) and owner.split("-", 1)[0] == me.split("-", 1)[0])
 
 
+def assigned_issue_lines(me, cfg):
+    owner = cfg.get("github_owner", "")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
+        return
+    repos = {repo for profile, repo in cfg.get("waiting_issue_repos", {}).items() if in_scope(profile, me)}
+    gate_labels = set(cfg.get("owner_gate_labels", ["human-signoff", "needs-rohit-review"]))
+    for repo in sorted(repos):
+        rc, raw = run([f"{H}/.local/bin/gh", "api", "--paginate", "--slurp",
+                       f"repos/{repo}/issues?state=open&assignee={owner}&per_page=100"], timeout=15)
+        try:
+            pages = json.loads(raw) if not rc else None
+            if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+                raise ValueError("unexpected issue response")
+        except ValueError:
+            yield f"- Could not check assigned GitHub issues in {repo}."
+            continue
+        issues = {}
+        for page in pages:
+            for issue in page:
+                if "pull_request" not in issue:
+                    num = issue["number"]
+                    labels = sorted(gate_labels & {label["name"] for label in issue.get("labels", [])})
+                    issues[num] = (labels, clip(issue["title"], 160))
+        for num, (labels, title) in sorted(issues.items(), key=lambda item: (not item[1][0], item[0])):
+            tag = f"; {', '.join(labels)}" if labels else ""
+            yield f"- GitHub issue {repo}#{num} (assigned to @{owner}{tag}): {title}. https://github.com/{repo}/issues/{num}"
+
+
 def waiting(show_all=False):
     me = "default" if show_all else caller_profile()
+    cfg = load("config.json", {})
     lines = []
     for t in kanban_waiting():
         if not in_scope(t.get("who"), me):
@@ -1197,12 +1236,13 @@ def waiting(show_all=False):
     for e in approvals_waiting():
         if in_scope(e.get("profile"), me):
             lines.append(f"- Approval from {e.get('profile', '?')}: {clip(e.get('prompt') or e.get('kind') or '', 400)}")
+    lines.extend(assigned_issue_lines(me, cfg))
     for d in (open_decisions() if me == "default" else []):
         lines.append(f"- Decision: {d[:140]}")
     for f in load("followups.json", []):
         if not f.get("closed") and in_scope(f.get("by"), me):
             lines.append(f"- Follow-up {f['id']} due {f['due']}: {f['text'][:120]}")
-    for x in load("config.json", {}).get("review_lists", []):
+    for x in cfg.get("review_lists", []):
         if not in_scope(x.get("profile"), me):
             continue
         p = os.path.expanduser(x["path"])

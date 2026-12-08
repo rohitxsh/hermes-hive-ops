@@ -9,7 +9,8 @@
 #   local-supabase --selftest
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
-EXCLUDE=studio,realtime,storage-api,imgproxy,edge-runtime,logflare,vector,supavisor,postgres-meta
+# Always trimmed; storage-api and imgproxy follow the repo's [storage] settings (see excludes()).
+EXCLUDE_BASE=studio,realtime,edge-runtime,logflare,vector,supavisor,postgres-meta
 MIN_MB=${LOCAL_SUPABASE_MIN_MB:-3000}
 MAILPIT=${LOCAL_SUPABASE_MAILPIT:-http://127.0.0.1:54324}
 cmd=${1:-}; arg=${2:-}
@@ -26,6 +27,18 @@ print(p)
 PY
 )
   network="local-supabase-$(printf '%s\n%s' "$arg" "$project" | sha256sum | cut -c1-16)"
+}
+excludes() {
+  # storage-api runs when [storage] enabled (CLI default true); imgproxy only with image_transformation enabled.
+  python3 - "$arg/supabase/config.toml" "$EXCLUDE_BASE" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], 'rb') as f: s = tomllib.load(f).get('storage') or {}
+x = sys.argv[2].split(',')
+storage = s.get('enabled', True) is True
+if not storage: x.append('storage-api')
+if not storage or (s.get('image_transformation') or {}).get('enabled') is not True: x.append('imgproxy')
+print(','.join(x))
+PY
 }
 owned() {
   local labels
@@ -117,6 +130,7 @@ case "$cmd" in
         [ -z "$(docker volume ls --format '{{.Name}}' | grep -F "_$project" || true)" ] || { echo 'existing project volumes; refusing to reuse unknown data' >&2; exit 5; }
         # Refuse reuse: a failed prior run must be stopped with its original repo/config first.
         docker network create --driver bridge --label "local-supabase.repo=$arg" --label "local-supabase.project=$project" --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 "$network" >/dev/null
+        EXCLUDE=$(excludes)
         if supabase start --workdir "$arg" --network-id "$network" -x "$EXCLUDE" >/dev/null; then
           if check_ports; then
             echo "local-supabase: run db reset or check.sh via 'local-supabase run $arg -- <cmd>' so containers stay on the loopback network" >&2
@@ -134,6 +148,6 @@ case "$cmd" in
     esac ;;
   code) [ -n "$arg" ] || { usage; exit 2; }; code_for "$arg" ;;
   --selftest)
-    [ "$(printf 'Your code is 123456\n' | grep -oE '[0-9]{6}')" = 123456 ] && grep -q storage-api <<< "$EXCLUDE" && echo 'local-supabase selftest ok' ;;
+    [ "$(printf 'Your code is 123456\n' | grep -oE '[0-9]{6}')" = 123456 ] && grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" && echo 'local-supabase selftest ok' ;;
   *) usage; [ -z "$cmd" ] || [ "$cmd" = -h ] || [ "$cmd" = --help ] || exit 2 ;;
 esac
