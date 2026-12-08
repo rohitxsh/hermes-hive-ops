@@ -2,7 +2,7 @@
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Hermes Agent v0.23.6](https://img.shields.io/badge/Hermes%20Agent-v0.23.6-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
+[![Hermes Agent v1.0.0](https://img.shields.io/badge/Hermes%20Agent-v1.0.0-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
 
 **An opinionated operations kit for [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It turns a vanilla
 Hermes install into an always-on team of agents on a small Linux VM: several profiles behind one gateway (Discord),
@@ -10,11 +10,11 @@ Kanban that repairs its own stuck cards, shared agent rules kept in one place (t
 maintenance, safer approvals, memory that learns, and fixes for problems hit in daily use.
 It is one way of running Hermes, not the only one, and it is not affiliated with Nous Research.
 
-**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v0.23.6** and Ubuntu 26.04.
+**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v1.0.0** and Ubuntu 26.04.
 Patches target that release: after a Hermes update, each patch's `--check` and the daily self-check tell you which
 still apply. Take the parts you need; nothing here depends on running all of it.
 
-**Requirements.** Linux with systemd; Hermes Agent v0.23.x installed in `~/.hermes`; Python 3.12+ and git;
+**Requirements.** Linux with systemd; Hermes Agent v1.0 installed in `~/.hermes`; Python 3.12+ and git;
 `sudo` for the optional services and for sealing secrets with `systemd-creds`. Discord is the chat surface the gateway
 patches and rules assume; the Kanban, quota and maintenance tools work without it.
 
@@ -85,7 +85,7 @@ Each `*-apply.py` is idempotent, keeps a `.bak`, and (where marked) supports `--
 
 After `hermes update`, apply the `.patch` files (`git apply`, from `~/.hermes/hermes-agent`) **before** the `*-apply.py` scripts: `team-notification-here.patch` edits lines in the Discord adapter that `clarify-card-retire-apply.py` also changes, and only that order applies cleanly (the scripts are idempotent and anchor on text the patch leaves intact). `smart-unattended-approvals.patch` is reference only; its script applies it.
 
-Dropped with Hermes v0.23.6 (fixed upstream): `kanban-stale-auth-apply.py` (#161725: a stale rate-limit error from a superseded run no longer parks a card). v0.23.6 also moved the approval code to `approval/` and delegation routes to `agent/subagents/routes.py`; the patches here target the new paths. Dropped with Hermes v0.23.4 (fixed upstream): `provider-snapshot-home-apply.py` (provider snapshots are kept outside age-pruned temp). Dropped with Hermes v0.23.2 (fixed upstream): `queued-reaction-apply.py` (#153451), `oauth-callback-threads-apply.py` (#135627) and `drain-reply-apply.py` (v0.23.2 replies to messages refused during a restart drain itself).
+Hermes v1.0.0 changed the code behind `smart-unattended` (unattended runs now scan every context, and execute_code was auto-approved for a non-deny mode), `kanban-reschedule` (`schedule_task` moved to `hermes_cli/kanban_db_schedule.py`) and `kanban-schedule-reason` (the tool gained `until`); the scripts here target v1.0.0. v1.0.0 also treats merges, releases, GitHub API writes and pushes to `main` in unattended runs as flagged commands: with `smart` modes the guardian decides them. Dropped with Hermes v0.23.6 (fixed upstream): `kanban-stale-auth-apply.py` (#161725: a stale rate-limit error from a superseded run no longer parks a card). v0.23.6 also moved the approval code to `approval/` and delegation routes to `agent/subagents/routes.py`; the patches here target the new paths. Dropped with Hermes v0.23.4 (fixed upstream): `provider-snapshot-home-apply.py` (provider snapshots are kept outside age-pruned temp). Dropped with Hermes v0.23.2 (fixed upstream): `queued-reaction-apply.py` (#153451), `oauth-callback-threads-apply.py` (#135627) and `drain-reply-apply.py` (v0.23.2 replies to messages refused during a restart drain itself).
 
 | Patch | What it fixes | Upstream (NousResearch/hermes-agent) |
 |---|---|---|
