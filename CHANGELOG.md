@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Hermes Agent v1.0.0: `smart-unattended`, `kanban-reschedule` and `kanban-schedule-reason` ported (rehearsed on a
+  v1.0.0 checkout before touching the VMs). With the port, unattended `execute_code` in a `smart` mode goes to the
+  guardian again instead of being auto-approved.
 - Agents answer from their own area (ops-core rule 31): their profile plus their project team, which share context.
   Subscriptions, quotas, logins and VM upkeep are the admin's, so agents no longer ask the owner to renew or reset
   anything. `waiting-on-me` shows only the caller's area (the admin or `--all` sees everything), and the quota

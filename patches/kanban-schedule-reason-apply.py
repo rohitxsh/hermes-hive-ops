@@ -16,19 +16,21 @@ MARK = "local patch (2026-12-05): kanban_schedule needs a reason"
 EDITS = [
     (ROOT / "tools/kanban_tools.py",
      '    reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None\n'
-     '    with _board(args.get("board")) as (kb, conn):\n'
-     '        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so\n',
+     '    until = args.get("until")\n',
      '    reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None\n'
      f'    # {MARK}: a park without one has nothing that wakes it\n'
      '    _check(bool(reason), "reason is required: say what wakes this card, e.g. \\"waiting on <person> for <what>\\", '
      '\\"Waiting for PR #<n> to merge\\", \\"Waiting for the automatic GitHub Actions checks for PR #<n>\\" or '
      'SCHEDULED_UNTIL=<ISO time with offset>; call kanban_schedule again with it")\n'
-     '    with _board(args.get("board")) as (kb, conn):\n'
-     '        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so\n'),
+     '    until = args.get("until")\n'),
     (ROOT / "tools/kanban_tools_schemas.py",
      '        "reason": _prop("string", (\n'
      '            "Optional reason or machine-readable wake-up marker recorded on "\n'
      '            "the completed run and scheduled event."\n'
+     '        )),\n'
+     '        "until": _prop("string", (\n'
+     '            "Optional ISO8601 wake deadline, e.g. 2026-10-14T09:30:00+03:00; "\n'
+     '            "a stamp without an offset is in the configured Hermes timezone."\n'
      '        )),\n'
      '    },\n'
      '    [],\n'
@@ -37,6 +39,10 @@ EDITS = [
      f'            "Required ({MARK}): what wakes this card, e.g. \'waiting on <person> for <what>\', "\n'
      '            "\'Waiting for PR #<n> to merge\' or SCHEDULED_UNTIL=<ISO8601>. Recorded on "\n'
      '            "the completed run and scheduled event."\n'
+     '        )),\n'
+     '        "until": _prop("string", (\n'
+     '            "Optional ISO8601 wake deadline, e.g. 2026-10-14T09:30:00+03:00; "\n'
+     '            "a stamp without an offset is in the configured Hermes timezone."\n'
      '        )),\n'
      '    },\n'
      '    ["reason"],\n'

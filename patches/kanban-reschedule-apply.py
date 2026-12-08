@@ -13,23 +13,23 @@ from contextlib import closing
 from pathlib import Path
 
 ROOT = Path.home() / ".hermes/hermes-agent"
-F = ROOT / "hermes_cli/kanban_db.py"
+F = ROOT / "hermes_cli/kanban_db_schedule.py"   # v1.0.0 moved schedule_task here
 TAG = ".bak-2026-11-18-reschedule"
 MARK = "local patch (2026-11-18): re-park a scheduled task with a new reason"
 OLD = ('            params.append(int(expected_run_id))\n'
        '        if conn.execute(sql, params).rowcount != 1:\n'
        '            return False\n'
-       '        run_id = _end_or_synthesize_run(\n'
+       '        run_id = _kb._end_or_synthesize_run(\n'
        '            conn, task_id, outcome="scheduled"')
 NEW = ('            params.append(int(expected_run_id))\n'
        '        if conn.execute(sql, params).rowcount != 1:\n'
        f'            # {MARK} (admin CLI/dashboard only: workers pass their run id)\n'
        '            if expected_run_id is None and reason and conn.execute(\n'
        '                    "SELECT 1 FROM tasks WHERE id = ? AND status = \'scheduled\'", (task_id,)).fetchone():\n'
-       '                _append_event(conn, task_id, "scheduled", {"reason": reason})\n'
+       '                _kb._append_event(conn, task_id, "scheduled", {"reason": reason})\n'
        '                return True\n'
        '            return False\n'
-       '        run_id = _end_or_synthesize_run(\n'
+       '        run_id = _kb._end_or_synthesize_run(\n'
        '            conn, task_id, outcome="scheduled"')
 
 
