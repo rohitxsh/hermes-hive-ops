@@ -734,7 +734,7 @@ def qa_asks_changes(body):
     """True for a QA verdict comment ("QA round N — changes requested", "... update needed", "PROPOSE FIX") whose
     verdict (its first sentence) asks for a change. PASS rounds and other comments are False."""
     first = re.sub(r"[#*_`]", "", (body or "").strip().split("\n", 1)[0]).strip()
-    return bool(QA_ROUND.match(first)) and bool(QA_CHANGES.search(re.split(r"\.(?:\s|$)", first, 1)[0]))
+    return bool(QA_ROUND.match(first)) and bool(QA_CHANGES.search(re.split(r"\.(?:\s|$)", first, maxsplit=1)[0]))
 
 
 def handoff_cards(conn, slug, num, repo=""):
