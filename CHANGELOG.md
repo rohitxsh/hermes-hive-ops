@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: reports catalog plugins behind the catalog's pin, per profile, with the update command; names in
+  `~/agents/plugin-holds` are held back on purpose and skipped.
 - Removed `holographic-split-keywords` and `directsdk-lenient-tool-json`: the catalog's Holographic 0.41.0 and
   claude-subscription-directsdk 0.5.2 carry both fixes upstream.
 - Self-check: every `config.yaml` must load the way Hermes reads it (duplicate keys refused); a profile whose config
