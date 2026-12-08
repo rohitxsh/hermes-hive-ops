@@ -6,7 +6,8 @@
                              and any renewal_commands in config.json detected automatically, the rest from `renewals add`), items
                              waiting on a person for over 24 h (blocked Kanban cards, unanswered approvals), follow-ups
                              past due, and failed CI runs on the default branch of the GitHub checkouts under ~/work.
-  waiting-on-me              everything currently waiting on a person, across all agents on this VM
+  waiting-on-me [--all]      what waits on a person in the caller's area: its own profile and its project team
+                             (acme with acme-dev, ...); the admin profile, or --all, sees every agent on this VM
   follow-up add --due DATE [--by PROFILE] TEXT | close ID [NOTE] | list
   renewals add --date DATE NAME [--note TEXT] | remove NAME | list
   attention pr-resume        scheduled every few minutes: unblocks a blocked Kanban card whose GitHub PR (full URL in the
@@ -1170,19 +1171,40 @@ def check():
         print("\n".join(m for _, m in events[:5]) + (f"\n…and {len(events) - 5} more: run `waiting-on-me`." if len(events) > 5 else ""))
 
 
-def waiting():
+def caller_profile():
+    """The Hermes profile running this command ("default" is the machine's admin), from HERMES_HOME."""
+    home = os.path.realpath(os.environ.get("HERMES_HOME") or f"{H}/.hermes")
+    return "default" if home == os.path.realpath(f"{H}/.hermes") else os.path.basename(home)
+
+
+def in_scope(owner, me):
+    """An agent sees its own items and its project team's (acme with acme-dev, acme-qa, ...); the admin sees all.
+    An item with no owner is the admin's (7 Dec: one agent listed another project's approvals, another an admin follow-up)."""
+    if me == "default":
+        return True
+    owner = owner or ""
+    return owner == me or (bool(owner) and owner.split("-", 1)[0] == me.split("-", 1)[0])
+
+
+def waiting(show_all=False):
+    me = "default" if show_all else caller_profile()
     lines = []
     for t in kanban_waiting():
+        if not in_scope(t.get("who"), me):
+            continue
         age = f"{int((NOW.timestamp() - t['since']) // 3600)} h" if t["since"] else "?"
         lines.append(f"- Kanban `{t['id']}` ({t.get('who') or 'unassigned'}, {age}): {clip(t['title'], 160)}. Why: {clip(t['reason'], 700) or 'see the card'}")
     for e in approvals_waiting():
-        lines.append(f"- Approval from {e.get('profile', '?')}: {clip(e.get('prompt') or e.get('kind') or '', 400)}")
-    for d in open_decisions():
+        if in_scope(e.get("profile"), me):
+            lines.append(f"- Approval from {e.get('profile', '?')}: {clip(e.get('prompt') or e.get('kind') or '', 400)}")
+    for d in (open_decisions() if me == "default" else []):
         lines.append(f"- Decision: {d[:140]}")
     for f in load("followups.json", []):
-        if not f.get("closed"):
+        if not f.get("closed") and in_scope(f.get("by"), me):
             lines.append(f"- Follow-up {f['id']} due {f['due']}: {f['text'][:120]}")
     for x in load("config.json", {}).get("review_lists", []):
+        if not in_scope(x.get("profile"), me):
+            continue
         p = os.path.expanduser(x["path"])
         if os.path.exists(p):
             n = review_items(open(p, encoding="utf-8").read().splitlines(), x.get("pattern", r"^\s*[-*\d]"))
@@ -1396,6 +1418,9 @@ def selftest():
     assert len(calls) == 4 and calls[3][:3] == ("resume", "t_4", "team-qa") and "4 passed" in calls[3][3], calls
     assert CI_WAIT.search("waiting on current hosted run43279585589") and CI_WAIT.search("until CI runs complete")
     assert not CI_WAIT.search("waiting on Alex for approval")
+    assert in_scope("acme-dev", "acme-qa") and in_scope("acme", "acme-dev") and in_scope("notes", "notes")
+    assert not in_scope("acme-dev", "notes") and not in_scope("default", "jobs") and not in_scope("", "jobs")
+    assert in_scope("acme-dev", "default") and in_scope("", "default")
     assert not CI_WAIT.search(wait_part("Waiting on the Claude Code run for PR #8. On wake: check results and hosted checks"))
     assert CI_WAIT.search(wait_part("Waiting for hosted checks on PR #8. On wake: merge"))
     # quota parks wake once the named provider is under its caps again (a manual limit reset included)
@@ -1436,7 +1461,7 @@ if __name__ == "__main__":
     if "--selftest" in args:
         selftest()
     elif name == "waiting-on-me" or args[:1] == ["waiting"]:
-        waiting()
+        waiting(show_all="--all" in args)
     elif name == "follow-up" or args[:1] == ["follow-up"]:
         followup(args[1:] if args[:1] == ["follow-up"] else args)
     elif name == "renewals" or args[:1] == ["renewals"]:
