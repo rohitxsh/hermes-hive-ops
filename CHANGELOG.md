@@ -5,6 +5,20 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+## 2.0.0 — 2026-12-09
+
+Requires Hermes Agent v1.0.0. Tested on v1.0.0 and Ubuntu 26.04.
+
+### Breaking
+- The patches target Hermes Agent v1.0.0; they no longer apply to v0.23.x. Update Hermes first, then run
+  `setup/install.sh --steps patches`.
+- The old dashboard service (:9119) is gone: `setup/services/run/dashboard.run`, `ui-password dashboard` and the
+  dashboard restart in `hermes-restart-idle`. Use the Webapp (:9120); disable `agent-worker@dashboard` if it's
+  still enabled.
+- `holographic-split-keywords` and `directsdk-lenient-tool-json` are removed: update those plugins with
+  `hermes plugins update <name>` in every profile instead.
+
+### Changes
 - attention: `waiting-on-me` also lists open GitHub issues assigned to `github_owner` in the configured
   `waiting_issue_repos` (gate labels first); a `*-dev`/`*-devops` card parked only for a coding-CLI quota reset with a
   timer is no longer woken early by PR approvals or checks. Both came from edits made on the VMs.
