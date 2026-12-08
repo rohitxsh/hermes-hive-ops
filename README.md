@@ -2,7 +2,7 @@
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Hermes Agent v0.23.5](https://img.shields.io/badge/Hermes%20Agent-v0.23.5-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
+[![Hermes Agent v0.23.6](https://img.shields.io/badge/Hermes%20Agent-v0.23.6-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
 
 **An opinionated operations kit for [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It turns a vanilla
 Hermes install into an always-on team of agents on a small Linux VM: several profiles behind one gateway (Discord),
@@ -10,7 +10,7 @@ Kanban that repairs its own stuck cards, shared agent rules kept in one place (t
 maintenance, safer approvals, memory that learns, and fixes for problems hit in daily use.
 It is one way of running Hermes, not the only one, and it is not affiliated with Nous Research.
 
-**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v0.23.5** and Ubuntu 26.04.
+**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v0.23.6** and Ubuntu 26.04.
 Patches target that release: after a Hermes update, each patch's `--check` and the daily self-check tell you which
 still apply. Take the parts you need; nothing here depends on running all of it.
 
@@ -85,7 +85,7 @@ Each `*-apply.py` is idempotent, keeps a `.bak`, and (where marked) supports `--
 
 After `hermes update`, apply the `.patch` files (`git apply`, from `~/.hermes/hermes-agent`) **before** the `*-apply.py` scripts: `team-notification-here.patch` edits lines in the Discord adapter that `clarify-card-retire-apply.py` also changes, and only that order applies cleanly (the scripts are idempotent and anchor on text the patch leaves intact). `smart-unattended-approvals.patch` is reference only; its script applies it.
 
-Dropped with Hermes v0.23.4 (fixed upstream): `provider-snapshot-home-apply.py` (provider snapshots are kept outside age-pruned temp). Dropped with Hermes v0.23.2 (fixed upstream): `queued-reaction-apply.py` (#153451), `oauth-callback-threads-apply.py` (#135627) and `drain-reply-apply.py` (v0.23.2 replies to messages refused during a restart drain itself).
+Dropped with Hermes v0.23.6 (fixed upstream): `kanban-stale-auth-apply.py` (#161725: a stale rate-limit error from a superseded run no longer parks a card). v0.23.6 also moved the approval code to `approval/` and delegation routes to `agent/subagents/routes.py`; the patches here target the new paths. Dropped with Hermes v0.23.4 (fixed upstream): `provider-snapshot-home-apply.py` (provider snapshots are kept outside age-pruned temp). Dropped with Hermes v0.23.2 (fixed upstream): `queued-reaction-apply.py` (#153451), `oauth-callback-threads-apply.py` (#135627) and `drain-reply-apply.py` (v0.23.2 replies to messages refused during a restart drain itself).
 
 | Patch | What it fixes | Upstream (NousResearch/hermes-agent) |
 |---|---|---|
@@ -103,7 +103,6 @@ Dropped with Hermes v0.23.4 (fixed upstream): `provider-snapshot-home-apply.py` 
 | `backup-skip-workspaces-apply.py` | `hermes backup` and the pre-update backup skip `kanban/workspaces` and live `logs/process-output` and `logs/process-results`: a 59 GB walk of card workspaces made the nightly backup slow and fail on files deleted mid-walk. The board (kanban.db) is still backed up. `--check`, `--test`. |
 | `anthropic-billing-bench-apply.py` | Anthropic request-time token refresh honours credentials the pool marked dead or exhausted, so a billed-out credential isn't handed back after rotation (workers had looped on billing errors until the watchdog stopped them). `--check`. |
 | `holographic-split-keywords-apply.py` | Third-party holographic memory plugin: the keyword screen also checks the space-joined keywords, so an instruction split across keywords is refused like one in a single keyword. All profile copies. `--check`, `--test`. | fixed in the plugin after 0.31.7 (its issue #152): the script reports ok once an update brings the fix; retire it then |
-| `kanban-stale-auth-apply.py` | A quota error left by an older run no longer holds a card forever after a later run ended normally | issue #138618; fix PRs open, e.g. #141740 |
 | `upload-selector-apply.py` | Camofox: reliable file-upload selectors (patches the Camofox server, not Hermes) | Camofox server, not Hermes |
 | `directsdk-lenient-tool-json-apply.py` | Claude subscription (directsdk) plugin: a streamed tool call with raw control characters in its strings is kept instead of failing the request as `error_max_turns`. All profile copies. `--check`, `--test` | fixed in hermes-official-plugins e633964a34 (its issue #538, 29 Nov): the script reports ok once an update brings it; retire it then |
 | `camofox-password-mask-apply.py` (+ `camofox-password-mask-test.sh`) | Camofox: accessibility snapshots mask the value of every password input, so a vault-filled password doesn't reach the agent's transcript | Camofox server, not Hermes |

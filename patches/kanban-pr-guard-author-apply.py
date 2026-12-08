@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path.home() / ".hermes/hermes-agent"
-F = ROOT / "hermes_cli/kanban_db_dispatch.py"
+F = ROOT / "hermes_cli/kanban_db_respawn_guard.py"
 MARK = "local patch (2026-11-03): PR guard counts only the assignee's comments"
 OLD = '''    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed

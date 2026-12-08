@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-F = Path.home() / ".hermes/hermes-agent/tools/approval_smart.py"
+F = Path.home() / ".hermes/hermes-agent/approval/smart.py"
 MARK = "local patch (2026-11-06): guardian content-filter retry"
 OLD = '''            logger.warning("Smart approvals: guardian returned an empty answer "
                            "(finish_reason=%s), escalating", finish_reason)
