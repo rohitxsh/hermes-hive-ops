@@ -2,3 +2,7 @@ name: quota-alert
 version: 1.0.0
 description: "Adds a short quota note to replies when the profile's main model is nearly used up or a backup is answering (reads the profile's own model chain)."
 author: hermes-hive-ops
+requires_hermes: ">=0.23.0"
+provides_tools: []
+provides_hooks:
+  - transform_llm_output
