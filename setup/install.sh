@@ -74,7 +74,22 @@ step_plugins() {  # every kit plugin into every profile's plugins/ (enabling hap
 step_patches() {  # local fixes to Hermes; re-run this step after every `hermes update`
   # copy over, never wipe: the VM assistant keeps its own fixes and their receipts in this folder (self-check re-verifies from here)
   run mkdir -p "$SRC/hermes-local-patches"; run cp -r "$KIT/patches/." "$SRC/hermes-local-patches/"
-  for p in "$KIT"/patches/*-apply.py; do echo "  $(basename "$p")"; [ "$DRY" = 1 ] || (cd /tmp && "$HPY" "$p" | tail -1) || echo "  ! $(basename "$p") did not apply: check it against your Hermes version"; done
+  # A few patches refuse a bare run: they apply only with an exact copy of their target as --backup.
+  local bk="$SRC/hermes-local-patches/targets-$(date +%Y%m%d-%H%M%S)"
+  withbak() {  # <patch> <target relative to hermes-agent> [--part X]
+    local p=$1 t=$2; shift 2
+    run mkdir -p "$bk"; run cp -p "$HH/hermes-agent/$t" "$bk/${t//\//_}"
+    [ "$DRY" = 1 ] || (cd /tmp && "$HPY" "$p" --backup "$bk/${t//\//_}" "$@" | tail -1) || echo "  ! $(basename "$p") $* did not apply"
+  }
+  for p in "$KIT"/patches/*-apply.py; do
+    echo "  $(basename "$p")"
+    case "$(basename "$p")" in
+      kanban-approval-wait-apply.py)
+        withbak "$p" approval/gateway_wait.py --part wait; withbak "$p" agent/managed_worker.py --part worker; continue ;;
+      kanban-qa-handback-apply.py) withbak "$p" hermes_cli/kanban_db.py; continue ;;
+    esac
+    [ "$DRY" = 1 ] || (cd /tmp && "$HPY" "$p" | tail -1) || echo "  ! $(basename "$p") did not apply: check it against your Hermes version"
+  done
 }
 step_skills() {  # kit skills: shared ones for every non-locked profile through skills.external_dirs
   run mkdir -p "$HOME/agents/shared-skills"

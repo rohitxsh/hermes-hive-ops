@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Hermes Agent v0.23.6: `smart-unattended`, `guardian-filter-retry`, `kanban-approval-wait`, `kanban-pr-guard-author` and
+  `delegation-fallback` ported to the new layout (`approval/`, `agent/subagents/routes.py`,
+  `hermes_cli/kanban_db_respawn_guard.py`); `kanban-stale-auth` dropped (fixed upstream by #161725).
+  `setup/install.sh --steps patches` now passes the exact `--backup` that `kanban-approval-wait` and
+  `kanban-qa-handback` need, so they no longer fail silently after an update.
 - `quota-status`: the Claude Code and Codex CLI gates also say paused while `max_coding_runs` detached runs
   (default 3, `~/agents/quota-caps.json`) are running, with a retry time 30 minutes out, so the coding cards parked
   on a quota reset start a few at a time instead of all at once.

@@ -7,7 +7,7 @@ import os
 import shutil
 import tempfile
 
-TARGET = 'tools/approval_gateway_wait.py'
+TARGET = 'approval/gateway_wait.py'
 BEFORE = '    timeout_s = entry.data["timeout_s"] = _ctx._get_approval_timeout()\n'
 AFTER = '''    timeout_s = _ctx._get_approval_timeout()
     # local patch (2026-12-02): bounded local Kanban approval wait
@@ -25,13 +25,13 @@ AFTER = '''    timeout_s = _ctx._get_approval_timeout()
 
 WORKER_TARGET = 'agent/managed_worker.py'
 WORKER_BEFORE = '''    def approval(self, data):
-        from tools.approval import ack_gateway_approval
+        from approval.gate import ack_gateway_approval
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
         self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
         ack_gateway_approval(self.route, data['request_id'])
 '''
 WORKER_AFTER = '''    def approval(self, data):
-        from tools.approval import ack_gateway_approval, observe_gateway_settle
+        from approval.gate import ack_gateway_approval, observe_gateway_settle
         from gateway.session_policy import active_policy
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
         self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})

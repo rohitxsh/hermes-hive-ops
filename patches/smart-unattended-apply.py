@@ -29,25 +29,25 @@ _OLD_SMART = f'''    if mode == "smart":  # {MARK}
         is_dangerous, pattern_key, description = detect_dangerous_command(command)
         if not is_dangerous or _is_permanently_approved(pattern_key):
             return None
-        from tools.approval_smart import _smart_verdict
+        from approval.smart import _smart_verdict
         if _smart_verdict(command, description, pattern_key, [pattern_key], get_current_session_key()) == "approve":'''
 _NEW_SMART = f'''    if mode == "smart":  # {MARK}
         pending = _unapproved_findings(command, _is_permanently_approved)  # all findings, as deny mode checks
         if pending is None:
             return None
         keys, description = pending
-        from tools.approval_smart import _smart_verdict
+        from approval.smart import _smart_verdict
         if _smart_verdict(command, description, keys[0], keys, get_current_session_key()) == "approve":'''
-_p = pathlib.Path("tools/approval.py")
+_p = pathlib.Path("approval/gate.py")
 if _OLD_SMART in _p.read_text():
     _p.write_text(_p.read_text().replace(_OLD_SMART, _NEW_SMART))
     changed.append(True)
-changed.append(sub("tools/approval_context.py",
+changed.append(sub("approval/context.py",
     '        return "approve" if mode in {"approve", "off", "allow", "yes"} else "deny"',
     f'        if mode == "smart":  # {MARK}: guardian decides, escalations are refused' + NL +
     '            return "smart"' + NL +
     '        return "approve" if mode in {"approve", "off", "allow", "yes"} else "deny"'))
-changed.append(sub("tools/approval.py",
+changed.append(sub("approval/gate.py",
     '''    """Deny-mode handling for one unattended context (cron / -q / webhook); None = allow."""
     if ctx.mode() != "deny":
         return None''',
@@ -60,13 +60,14 @@ changed.append(sub("tools/approval.py",
             noun="dangerous commands", advice="Find an alternative approach that avoids this command, or report it.")}}
     if mode != "deny":
         return None'''))
-changed.append(sub("tools/approval.py",
-    '''    for ctx in _unattended_contexts():
+changed.append(sub("approval/gate.py",
+    '''            break
         if ctx.mode() == "deny":
-            return _denied(''',
-    f'''    for ctx in _unattended_contexts():
+            return _denied(
+                "BLOCKED: execute_code runs''',
+    f'''            break
         if ctx.mode() == "smart":  # {MARK}: the guardian judges the whole script
-            from tools.approval_smart import _smart_verdict
+            from approval.smart import _smart_verdict
             if _smart_verdict(f"execute_code <<'PY'{{chr(10)}}{{code}}{{chr(10)}}PY", description, pattern_key, [pattern_key],
                               get_current_session_key()) == "approve":
                 return _approved()
@@ -75,8 +76,9 @@ changed.append(sub("tools/approval.py",
                 + ctx.exec_tail, pattern_key=pattern_key, description=description, outcome="blocked", noun="code",
             )
         if ctx.mode() == "deny":
-            return _denied('''))
-changed.append(sub("tools/approval.py",
+            return _denied(
+                "BLOCKED: execute_code runs'''))
+changed.append(sub("approval/gate.py",
     '''        for ctx in _unattended_contexts():
             if ctx.mode() == "deny":
                 message = deny_messages[ctx.name]''',
@@ -85,7 +87,7 @@ changed.append(sub("tools/approval.py",
                 message = deny_messages[ctx.name]'''))
 # Claude as guardian sometimes explains before the verdict ("Read-only, routine.\n\nAPPROVE"); an exact-match parse
 # turned that into "escalate", which unattended runs refuse. Read the verdict from the last line instead.
-changed.append(sub("tools/approval_smart.py",
+changed.append(sub("approval/smart.py",
     '        return _VERDICTS.get(answer, "escalate")',
     f'        # {MARK}: the verdict is the last line (Claude sometimes explains first)' + NL +
     '        return _VERDICTS.get(answer.splitlines()[-1].strip(" .*`!"), "escalate")'))
