@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""skill-split: move a grown skill's case sections into references/ files, keeping the core procedure in SKILL.md.
+
+  skill-split SKILL.md --keep "Heading A" --keep "Heading B" [--keep-from ORIGINAL_SKILL.md] [--apply]
+
+Every `##`/`###` section whose heading is not kept moves verbatim to references/<slug>.md (nothing is dropped). A kept
+`##` keeps its own text; its `###` children follow the same rule. SKILL.md gains a "Case notes" index: one line per moved
+section with the heading and its first sentence, so the agent reads only the file that matches its situation.
+Without --apply it only prints the before/after sizes. A backup SKILL.md.bak-<date>-split is written on --apply.
+"""
+import datetime as dt, os, re, shutil, sys
+
+def slug(h):
+    return re.sub(r"[^a-z0-9]+", "-", h.lower()).strip("-")[:60] or "section"
+
+def first_sentence(body):
+    t = re.sub(r"\s+", " ", re.sub(r"(?m)^[-*>|#].*$", lambda m: m.group(0).lstrip("-*>|# "), body)).strip()
+    t = re.split(r"(?<=[.!?])\s", t, maxsplit=1)[0]
+    return (t[:150].rstrip() + "…") if len(t) > 150 else t
+
+def main():
+    a = sys.argv[1:]
+    path = a[0]; keep = set(); apply = "--apply" in a
+    for i, x in enumerate(a):
+        if x == "--keep": keep.add(a[i + 1].strip().lower())
+        if x == "--keep-from":
+            for h in re.findall(r"(?m)^#{1,3} (.*)$", open(a[i + 1]).read()): keep.add(h.strip().lower())
+    text = open(path).read()
+    fm = ""
+    m = re.match(r"(?s)^---\n.*?\n---\n", text)
+    if m: fm, text = m.group(0), text[m.end():]
+    parts = re.split(r"(?m)^(#{1,3} .*)$", text)
+    pre, kept, moved = parts[0], [], []
+    parent_kept = True
+    for i in range(1, len(parts), 2):
+        head, body = parts[i], parts[i + 1]
+        level = len(head) - len(head.lstrip("#")); name = head.lstrip("# ").strip()
+        if level == 1:
+            kept.append(head + body); parent_kept = True; continue
+        is_kept = name.lower() in keep
+        if level == 2: parent_kept = is_kept
+        if is_kept or (level == 3 and parent_kept and name.lower() in keep):
+            kept.append(head + body)
+        elif level == 3 and moved and moved[-1][2] == 2 and not parent_kept:
+            moved[-1][1] += head + body        # ### under a moved ## travels with it
+        else:
+            moved.append([name, head + body, level])
+    if not moved:
+        print(f"{path}: nothing to move"); return
+    ref_dir = os.path.join(os.path.dirname(path), "references"); os.makedirs(ref_dir, exist_ok=True) if apply else None
+    index = ["", "## Case notes (read the matching file only when the situation applies)",
+             "Each line is one past case moved out of this file to keep it short. Read it with skill_view and the file path when"
+             " your situation matches; add new case notes as a new references/<topic>.md file plus one line here, never as a"
+             " new section in this file.", ""]
+    used = set()
+    for name, body, level in moved:
+        s = slug(name); n = 2
+        while s in used or (not apply and False): s = f"{slug(name)}-{n}"; n += 1
+        used.add(s)
+        rel = f"references/{s}.md"
+        index.append(f"- **{name}** ({rel}): {first_sentence(body.split(chr(10), 1)[1] if chr(10) in body else body)}")
+        if apply:
+            dst = os.path.join(ref_dir, f"{s}.md")
+            if os.path.exists(dst): dst = os.path.join(ref_dir, f"{s}-moved.md"); index[-1] = index[-1].replace(rel, f"references/{s}-moved.md")
+            open(dst, "w").write("#" + body.lstrip("#") if level == 3 else body)
+    new = fm + pre + "".join(kept).rstrip("\n") + "\n" + "\n".join(index) + "\n"
+    print(f"{path.replace(os.path.expanduser('~') + '/', '')}: {len(fm + text)} -> {len(new)} chars; moved {len(moved)} sections")
+    if apply:
+        shutil.copy2(path, f"{path}.bak-{dt.date.today()}-split")
+        open(path, "w").write(new)
+
+main()
