@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: "Waiting on a person" posts skip cards parked on a model quota or on a PR, checks or another agent's step;
+  CI-failure posts cover only repos the account can push to (not SDK or upstream checkouts such as flutter/flutter).
+
 ## 2.0.0 — 2026-12-09
 
 Requires Hermes Agent v1.0.0. Tested on v1.0.0 and Ubuntu 26.04.
