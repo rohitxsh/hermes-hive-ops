@@ -29,8 +29,12 @@ from plugins.web._common import (BaseWebSearchProvider, http_get_json, keyless_s
 
 logger = logging.getLogger(__name__)
 
-ENGINES = "mojeek,yahoo,duckduckgo,startpage,brave,google,qwant"  # bing dropped: it answers, but with unrelated homepages
-CATEGORIES = "general"
+# 2026-12-09: google, qwant and startpage block this IP on every request. brave is out while SearXNG 2026.12.6 returns
+# its results as host-less /go/v1/ redirect links; put it back once an image update fixes the parser. bing stays out
+# (still about half unrelated results). mwmbl adds volume; github and stackoverflow rank developer answers and
+# return nothing for other queries. Send the engines alone: categories=general makes SearXNG run every general
+# engine as well, which is how bing kept leaking in.
+ENGINES = "yahoo,duckduckgo,mojeek,mwmbl,wikipedia,github,stackoverflow"
 TIMEOUT_S = 10
 MAX_RESULTS = 8
 MIN_RELEVANT = 2  # top results that must contain the query's key words, else the answer counts as junk
@@ -76,7 +80,7 @@ def _clean(raw_results: list[Any], limit: int) -> list[dict[str, Any]]:
         if not isinstance(r, dict):
             continue
         url = str(r.get("url") or "").strip()
-        if not url:
+        if not url or not urlsplit(url).hostname:  # e.g. an engine's relative redirect link: unusable
             continue
         key = _url_key(url)
         if key in seen:
@@ -159,7 +163,7 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
         except (TypeError, ValueError):
             limit = MAX_RESULTS
 
-        params = {"q": q, "format": "json", "engines": ENGINES, "categories": CATEGORIES, "pageno": 1, "safesearch": 1}
+        params = {"q": q, "format": "json", "engines": ENGINES, "pageno": 1, "safesearch": 1}
         with _slots:
             _wait_turn()
             data, failure = http_get_json(
@@ -227,6 +231,8 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
 
 
 def selftest() -> None:
+    assert "google" not in ENGINES and "categories" not in str(SearXNGWebSearchProvider._search.__code__.co_consts)
+    assert [r["url"] for r in _clean([{"url": "http:///go/v1/x"}, {"url": "https://a.example/p"}], 5)] == ["https://a.example/p"]
     assert keywords('site:jobs.ashbyhq.com "Senior" "Backend" engineer') == ["senior", "backend", "engineer"]
     rows = [{"title": "GitHub", "url": "https://github.com/", "content": "Where the world builds software"},
             {"title": "felix: tui file manager in rust", "url": "https://github.com/kyoheiu/felix", "content": ""}]
