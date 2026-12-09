@@ -1,3 +1,4 @@
+#!/bin/bash
 # Daily self-check (Hermes cron "self-check", no model). Silent when healthy; otherwise one line per problem, which
 # the job posts to ADMIN_DELIVER. Covers what this kit adds on top of vanilla Hermes.
 H="$HOME/.hermes"; p=()
@@ -25,7 +26,6 @@ if [ -x "$HOME/.local/bin/firebase" ] && [ -s "$HOME/.config/configstore/firebas
   timeout 90 "$HOME/.local/bin/firebase" projects:list >/dev/null 2>&1 \
     || p+=("Firebase CLI sign-in stopped working: the owner re-runs firebase login --reauth --no-localhost")
 fi
-#!/bin/bash
 # deno runs the Supabase Edge Function tests in prechecks (CI does not install it)
 [ -x "$HOME/.local/bin/supabase" ] && ! command -v deno >/dev/null && [ ! -x "$HOME/.local/bin/deno" ] && p+=("deno missing: Edge Function prechecks refuse with missing-deno; run setup/devtools/install-devtools.sh deno in the ops kit")
 [ -x "$HOME/.local/bin/codex" ] && { "$HOME/.local/bin/codex" login status 2>&1 | grep -q "Logged in" || p+=("Codex CLI is not logged in: run codex login --device-auth"); }
