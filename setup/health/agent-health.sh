@@ -1,13 +1,3 @@
-# Google Cloud and Firebase CLIs: once an agent account is signed in, a login that stops working is a problem.
-if command -v gcloud >/dev/null && [ -s "$HOME/.config/gcloud/credentials.db" ]; then
-  timeout 60 gcloud auth print-access-token >/dev/null 2>&1 \
-    || p+=("Google Cloud CLI sign-in stopped working: the owner re-runs gcloud auth login $(gcloud config get-value account 2>/dev/null) --no-launch-browser --update-adc")
-fi
-if [ -x "$HOME/.local/bin/firebase" ] && [ -s "$HOME/.config/configstore/firebase-tools.json" ] && grep -q '"refresh_token"' "$HOME/.config/configstore/firebase-tools.json"; then
-  timeout 90 "$HOME/.local/bin/firebase" projects:list >/dev/null 2>&1 \
-    || p+=("Firebase CLI sign-in stopped working: the owner re-runs firebase login --reauth --no-localhost")
-fi
-#!/bin/bash
 # Daily self-check (Hermes cron "self-check", no model). Silent when healthy; otherwise one line per problem, which
 # the job posts to ADMIN_DELIVER. Covers what this kit adds on top of vanilla Hermes.
 H="$HOME/.hermes"; p=()
@@ -26,6 +16,16 @@ fi
 for c in claude codex; do  # a link left dangling (an npm prune removed the package) used to skip the check silently
   [ -L "$HOME/.local/bin/$c" ] && [ ! -e "$HOME/.local/bin/$c" ] && p+=("$c CLI link is broken (package removed?): reinstall it, e.g. setup/devtools/install-devtools.sh $c")
 done
+# Google Cloud and Firebase CLIs: once an agent account is signed in, a login that stops working is a problem.
+if command -v gcloud >/dev/null && [ -s "$HOME/.config/gcloud/credentials.db" ]; then
+  timeout 60 gcloud auth print-access-token >/dev/null 2>&1 \
+    || p+=("Google Cloud CLI sign-in stopped working: the owner re-runs gcloud auth login $(gcloud config get-value account 2>/dev/null) --no-launch-browser --update-adc")
+fi
+if [ -x "$HOME/.local/bin/firebase" ] && [ -s "$HOME/.config/configstore/firebase-tools.json" ] && grep -q '"refresh_token"' "$HOME/.config/configstore/firebase-tools.json"; then
+  timeout 90 "$HOME/.local/bin/firebase" projects:list >/dev/null 2>&1 \
+    || p+=("Firebase CLI sign-in stopped working: the owner re-runs firebase login --reauth --no-localhost")
+fi
+#!/bin/bash
 # deno runs the Supabase Edge Function tests in prechecks (CI does not install it)
 [ -x "$HOME/.local/bin/supabase" ] && ! command -v deno >/dev/null && [ ! -x "$HOME/.local/bin/deno" ] && p+=("deno missing: Edge Function prechecks refuse with missing-deno; run setup/devtools/install-devtools.sh deno in the ops kit")
 [ -x "$HOME/.local/bin/codex" ] && { "$HOME/.local/bin/codex" login status 2>&1 | grep -q "Logged in" || p+=("Codex CLI is not logged in: run codex login --device-auth"); }
