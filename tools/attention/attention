@@ -291,9 +291,25 @@ def review_items(lines, pattern):
     return sum(1 for l in lines if re.match(pattern, l))
 
 
+# A wait on a PR, checks, CI or another agent's step, not on a person ("waiting on a person" posts skip these, 9 Dec)
+AGENT_WAIT = re.compile(r"^\W*(?:EXTERNAL_EVENT_WAIT:\s*)?(?:waiting (?:on|for) (?:the )?(?:PR #|pull request|automatic|hosted|"
+                        r"GitHub Actions|checks?\b|CI\b|card\b|t_[0-9a-f]{8}|[a-z]+-(?:dev|devops|qa|pm|architect|design|growth|ops)\b|"
+                        r"(?:dev|devops|qa|pm|architect|architecture|design|growth|ops)\b)|(?:dev|devops|qa|pm|architect|architecture|design|growth|ops)\s+to\b)", re.I)
+
+
+def person_wait(reason):
+    """True unless the park waits on a model quota or on a PR, checks or another agent: those aren't people."""
+    r = reason or ""
+    if QUOTA_WAIT.search(r) and not PERSON_WAIT.search(r.lower()):
+        return False
+    return not AGENT_WAIT.search(r)
+
+
 def waiting_events(sent):
     out = []
     for t in kanban_waiting():
+        if not person_wait(t["reason"]):
+            continue
         if t["since"] and NOW.timestamp() - t["since"] > 86400 and f"kanban:{t['id']}:{t['since']}" not in sent:
             hours = int((NOW.timestamp() - t["since"]) // 3600)
             out.append((f"kanban:{t['id']}:{t['since']}", f"⏳ Waiting on a person for {hours} h: {t.get('who') or 'unassigned'} blocked `{t['id']}` {clip(t['title'], 160)}. "
@@ -355,7 +371,17 @@ def ci_events(state):
     gh = f"{H}/.local/bin/gh"
     if not os.path.exists(gh):
         return out
+    pushable = state.setdefault("ci_pushable", {})
     for d, slug in repos():
+        # only the team's own repos: a checked-out SDK or upstream project (flutter/flutter, 9 Dec) isn't ours to fix
+        known = pushable.get(slug)
+        if not known or NOW.timestamp() - known[1] > 7 * 86400:
+            rc, perm = run([gh, "api", f"repos/{slug}", "--jq", ".permissions.push"], cwd=d)
+            if rc:
+                continue
+            known = pushable[slug] = [perm.strip() == "true", NOW.timestamp()]
+        if not known[0]:
+            continue
         rc, head = run(["git", "-C", d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         branch = head.strip().split("/", 1)[-1] or "main"
         rc, js = run([gh, "run", "list", "-R", slug, "-b", branch, "-L", "50", "--json",
@@ -1301,6 +1327,13 @@ def renewal_cmd(args):
 
 
 def selftest():
+    assert not person_wait("waiting for a coding CLI quota reset: required Claude Code path is at 100%")
+    assert not person_wait("Waiting for PR #1005 to merge with the current dev function versions")
+    assert not person_wait("EXTERNAL_EVENT_WAIT: DevOps to record the refreshed dev drift-pin candidate on issue #1008")
+    assert not person_wait("Waiting for the automatic GitHub Actions checks for PR #997")
+    assert person_wait("waiting on Priya for the exact-target processor and region")
+    assert person_wait("EXTERNAL_EVENT_WAIT: waiting on Arjun for the remaining beta Android results")
+    assert person_wait("waiting on Priya and Arjun for the existing review")
     assert APPROVAL_WAIT.search("Waiting on hosted checks for PR #5, then human merge approval")
     assert APPROVAL_WAIT.search("After hosted green and the human GitHub approval, resume the lane")
     assert APPROVAL_WAIT.search("Ready to merge once the normal GitHub approval lands")
