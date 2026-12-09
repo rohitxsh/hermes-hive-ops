@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: a card parked on a model quota that names both Claude and Codex wakes when either is back (the earlier
+  reset), instead of waiting for both; unknown usage still never wakes a card.
 - attention: "Waiting on a person" posts skip cards parked on a model quota or on a PR, checks or another agent's step;
   CI-failure posts cover only repos the account can push to (not SDK or upstream checkouts such as flutter/flutter).
 
