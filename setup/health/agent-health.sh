@@ -85,6 +85,36 @@ for n, profs in sorted(behind.items()):
           f"hermes -p <profile> plugins update {n}, or add it to ~/agents/plugin-holds to keep it")
 PY
 )
+# Grown skills (9 Dec 2026): agents append lessons to skills they use, and a skill is re-read in full on every load
+# and carried through the rest of that run. Four team skills had grown to 60-100k chars. Report agent-maintained
+# SKILL.md files over 30k chars (bundled copies identical to Hermes's own are skipped; ~/agents/skill-size-holds lists
+# vendor or unused skills to leave alone). Fix: skill-split / bullet-index (hermes-hive-ops tools/skill-split).
+while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - <<'PY' 2>/dev/null
+import filecmp, glob, os
+H = os.path.expanduser("~")
+holds = set()
+try:
+    holds = {l.split("#")[0].strip() for l in open(f"{H}/agents/skill-size-holds") if l.split("#")[0].strip()}
+except OSError:
+    pass
+seen = set()
+for f in glob.glob(f"{H}/.hermes/skills/**/SKILL.md", recursive=True) + glob.glob(f"{H}/.hermes/profiles/*/skills/**/SKILL.md", recursive=True) + glob.glob(f"{H}/agents/shared-skills*/**/SKILL.md", recursive=True):
+    if "/.archive/" in f or "/.hub/" in f or os.path.getsize(f) <= 30000:
+        continue
+    name = os.path.basename(os.path.dirname(f))
+    if name in holds:
+        continue
+    rel = f.split("/skills/", 1)[-1]
+    bundled = f"{H}/.hermes/hermes-agent/skills/{rel}"
+    if os.path.exists(bundled) and filecmp.cmp(f, bundled, shallow=False):
+        continue
+    key = (name, os.path.getsize(f))
+    if key in seen:
+        continue
+    seen.add(key)
+    print(f"skill {name} has grown to {os.path.getsize(f) // 1000}k chars ({f.replace(H, '~')}): every load re-reads it in full; move its case notes into references/ files with skill-split, or add the name to ~/agents/skill-size-holds")
+PY
+)
 # outbound-guard enabled in every profile
 for d in "$H" "$H"/profiles/*; do
   [ -f "$d/config.yaml" ] || continue
