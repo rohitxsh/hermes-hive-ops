@@ -908,17 +908,22 @@ def quota_back(reason, usage=None, caps=None):
             return None
         usage, caps = (lambda p: q.usage(p)), (q.AUTO_CAP, q.WEEKLY_CAP)
     five_cap, week_cap = caps or (70.0, 80.0)
-    for p in want:
+
+    def free(p):
         windows = usage(p)
         if not windows:
-            return None
+            return False   # unknown usage never counts as free
         for w in windows:
             m = w.get("model")
             if m and m not in low and not (m == "fable" and "mythos" in low):
                 continue  # a per-model window counts only when the reason names that model (Mythos counts as Fable)
             if w["used"] >= (five_cap if w["label"] == "5-hour" else week_cap):
-                return None
-    return f"the model quota it waited for is available again ({', '.join(want)})"
+                return False
+        return True
+    # A park naming both Claude and Codex waits for whichever comes back first (rule 53, "park on the earlier reset");
+    # requiring both kept coding cards asleep until the later reset (9 Dec).
+    back = [p for p in want if free(p)]
+    return f"the model quota it waited for is available again ({', '.join(back)})" if back else None
 
 
 RUN_PATH = re.compile(r"claude-runs/([\w.-]+)")
@@ -1509,6 +1514,11 @@ def selftest():
     assert not qb("waiting on the GitHub Actions quota (spending limit)", lo)                       # no model named
     assert not qb("waiting for the Claude quota reset", {})                                          # unknown usage
     assert not qb("waiting on hosted checks for https://github.com/o/r/pull/1", lo)
+    # a coding park naming both providers wakes when either is back, not only when both are
+    mix = {"claude": [{"label": "weekly", "used": 3.0}], "openai-codex": [{"label": "weekly", "used": 100.0}]}
+    assert qb("waiting for a coding CLI quota reset: Claude Code and Codex both used up", mix)
+    assert not qb("waiting for a coding CLI quota reset: Claude Code and Codex both used up",
+                  {"claude": [{"label": "weekly", "used": 99.0}], "openai-codex": [{"label": "weekly", "used": 100.0}]})
     # model_wake_limits: at most N cards pinned to a scarce model are ready or running at once
     lim = {"claude-mythos-5-2": 2}
     assert model_wake_ok({"model": "claude-mythos-5-2"}, lim, {"claude-mythos-5-2": 1})
