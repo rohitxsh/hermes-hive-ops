@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Token savings: new `tools/skill-split` (`skill-split`, `bullet-index`) moves a grown skill's case notes into
+  `references/` files behind a one-line index; the self-check reports agent-maintained skills over 30k characters;
+  ops-core rule 84 tells agents to add lessons as reference files instead of new SKILL.md sections.
 - searxng-tuned: sends its engine list without `categories` (that made SearXNG run every general engine, so the
   excluded Bing kept leaking in); engines are now yahoo, duckduckgo, mojeek, mwmbl, wikipedia, github and
   stackoverflow (Google, Qwant and Startpage block self-hosted instances; Brave's parser in SearXNG 2026.12.6 returns
