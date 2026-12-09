@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- searxng-tuned: sends its engine list without `categories` (that made SearXNG run every general engine, so the
+  excluded Bing kept leaking in); engines are now yahoo, duckduckgo, mojeek, mwmbl, wikipedia, github and
+  stackoverflow (Google, Qwant and Startpage block self-hosted instances; Brave's parser in SearXNG 2026.12.6 returns
+  host-less links); host-less result URLs are dropped. The sealed-env example maps `BRAVE_SEARCH_API_KEY`.
+- feeds skill 0.2.0: the admin assistant owns the feed list (add, filter, recategorize, remove); other agents add and
+  filter freely and ask before removing a feed they didn't add; categories group feeds by reader.
 - New `tools/release-announce`: a no-model job that posts each new GitHub release (web deploy, APK) to a team
   channel with a short changelog from the release notes.
 - New `tools/flutter-sdk`: `flutter`/`dart` wrappers that give each engineering profile its own writable SDK
