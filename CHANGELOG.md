@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New `tools/release-announce`: a no-model job that posts each new GitHub release (web deploy, APK) to a team
+  channel with a short changelog from the release notes.
 - New `tools/flutter-sdk`: `flutter`/`dart` wrappers that give each engineering profile its own writable SDK
   (`~/work/sdk/flutter-<profile>`), falling back to the shared one.
 - Self-check: once the Google Cloud or Firebase CLI is signed in, a sign-in that stops working is reported.
