@@ -1,3 +1,12 @@
+# Google Cloud and Firebase CLIs: once an agent account is signed in, a login that stops working is a problem.
+if command -v gcloud >/dev/null && [ -s "$HOME/.config/gcloud/credentials.db" ]; then
+  timeout 60 gcloud auth print-access-token >/dev/null 2>&1 \
+    || p+=("Google Cloud CLI sign-in stopped working: the owner re-runs gcloud auth login $(gcloud config get-value account 2>/dev/null) --no-launch-browser --update-adc")
+fi
+if [ -x "$HOME/.local/bin/firebase" ] && [ -s "$HOME/.config/configstore/firebase-tools.json" ] && grep -q '"refresh_token"' "$HOME/.config/configstore/firebase-tools.json"; then
+  timeout 90 "$HOME/.local/bin/firebase" projects:list >/dev/null 2>&1 \
+    || p+=("Firebase CLI sign-in stopped working: the owner re-runs firebase login --reauth --no-localhost")
+fi
 #!/bin/bash
 # Daily self-check (Hermes cron "self-check", no model). Silent when healthy; otherwise one line per problem, which
 # the job posts to ADMIN_DELIVER. Covers what this kit adds on top of vanilla Hermes.

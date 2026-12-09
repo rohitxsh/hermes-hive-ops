@@ -1,0 +1,7 @@
+#!/bin/bash
+# Per-profile Flutter SDK: each engineering agent gets its own writable SDK at ~/work/sdk/flutter-<profile>, so
+# parallel agents never queue on one SDK lock and nobody copies the SDK into scratch. Other profiles use the shared SDK.
+p=$(basename "${HERMES_HOME:-}")
+sdk=~/work/sdk/flutter-$p
+[ -x "$sdk/bin/flutter" ] || sdk=~/.local/opt/flutter
+exec "$sdk/bin/flutter" "$@"
