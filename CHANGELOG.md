@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New `tools/flutter-sdk`: `flutter`/`dart` wrappers that give each engineering profile its own writable SDK
+  (`~/work/sdk/flutter-<profile>`), falling back to the shared one.
+- Self-check: once the Google Cloud or Firebase CLI is signed in, a sign-in that stops working is reported.
 - New patch `kanban-timed-park-apply.py` (from a VM): operator-only replacement of a card's calendar wake-up with an
   event wait, in one transaction.
 - ops-core rule 15: never background inside a command (`&`, `nohup … &`, `setsid` in a foreground call); pass
