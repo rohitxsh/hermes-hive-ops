@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New patch `kanban-timed-park-apply.py` (from a VM): operator-only replacement of a card's calendar wake-up with an
+  event wait, in one transaction.
 - ops-core rule 15: never background inside a command (`&`, `nohup … &`, `setsid` in a foreground call); pass
   `background=true`. The terminal refused it 22 times in three days, each costing a re-send.
 - attention: a card parked on a model quota that names both Claude and Codex wakes when either is back (the earlier
