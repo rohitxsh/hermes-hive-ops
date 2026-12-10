@@ -1,0 +1,340 @@
+#!/usr/bin/python3
+"""private-docs-sync: mirror the agents' working documents into a private GitHub repo (no model calls).
+
+Agents keep writing where they always do; this copies the configured folders into a local clone, keeps secrets out,
+then commits and pushes only when something changed. Run it from a no-agent Hermes cron job: it prints nothing when all
+is well, and one line per problem (a file held back as a possible secret, a failed push), which the job posts.
+
+Config ~/agents/private-docs.json:
+  {"repo": "git@github.com:me/hermes-private.git",            # or an https URL
+   "ssh_key": "~/.ssh/hermes-private_ed25519",                  # optional; https uses `gh auth git-credential`
+   "clone": "~/agents/hermes-private",
+   "max_mb": 10,
+   "generic_key_ok": ["listings/", "/logs/"],  # optional: paths where gitleaks's broad generic-api-key rule only
+                                                # matches ordinary text; every specific rule still applies there
+   "sources": [{"from": "~/work/app/docs", "to": "app/docs"},
+               {"from": "~/notes", "to": "notes", "exclude": ["data", "logs"]},
+               {"from": "~/work/big/docs", "to": "big/docs", "docs_only": true}]}
+
+Always skipped: .git, node_modules, worktrees, __pycache__, caches, build outputs, folders named tmp* or wt-*, any
+folder that is itself a git checkout (code clones, not documents), *.bak*, *.gz, .env* files, and files over max_mb.
+docs_only keeps document files (md, pdf, html, csv, txt, docx, xlsx, pptx) plus images under design/ or plans/.
+A file gitleaks flags is left out of the repo and reported by path only (never its content) until it changes.
+
+  private-docs-sync [--dry-run]    --dry-run copies and scans but doesn't commit or push
+  private-docs-sync --link PATH    the file's GitHub link; syncs first when the repo doesn't have its current version
+  private-docs-sync --selftest
+"""
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+H = os.path.expanduser("~")
+SKIPDIR = {".git", "node_modules", "worktrees", "__pycache__", "cache", ".cache", "build", ".dart_tool", ".pub-cache",
+           ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+DOCS = {".md", ".pdf", ".html", ".csv", ".txt", ".docx", ".xlsx", ".pptx"}
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+STATE = os.path.join(H, ".local/state/private-docs-sync.json")
+
+
+def x(p):
+    return os.path.expanduser(p)
+
+
+def keep_dir(name, path):
+    return name not in SKIPDIR and not name.startswith(("tmp", "wt-")) and not os.path.exists(os.path.join(path, ".git"))
+
+
+def keep_file(name, rel_dir, size, max_bytes, docs_only):
+    if ".bak" in name or name.endswith(".gz") or name.startswith(".env") or size > max_bytes:
+        return False
+    if not docs_only:
+        return True
+    ext = os.path.splitext(name)[1].lower()
+    return ext in DOCS or (ext in IMAGES and any(p in ("design", "plans") for p in rel_dir.split(os.sep)))
+
+
+def wanted(src, excludes, max_bytes, docs_only):
+    """{relative path: absolute path} of the files to mirror from one source folder (or a single file)."""
+    out = {}
+    if os.path.isfile(src):
+        return {os.path.basename(src): src}
+    for dp, dns, fns in os.walk(src):
+        rel_dir = os.path.relpath(dp, src)
+        dns[:] = sorted(d for d in dns if keep_dir(d, os.path.join(dp, d))
+                        and os.path.normpath(os.path.join(rel_dir, d)) not in excludes and d not in excludes)
+        for f in fns:
+            p = os.path.join(dp, f)
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            if os.path.islink(p) or not keep_file(f, rel_dir, size, max_bytes, docs_only):
+                continue
+            out[os.path.normpath(os.path.join(rel_dir, f))] = p
+    return out
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def mirror(files, dest):
+    """Make dest hold exactly `files` (rel -> abs): copy new or changed files, delete the rest. Returns copied count."""
+    copied = 0
+    for rel, src in files.items():
+        dst = os.path.join(dest, rel)
+        try:
+            s = os.stat(src)
+            if os.path.exists(dst) and os.path.getsize(dst) == s.st_size and int(os.path.getmtime(dst)) == int(s.st_mtime):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+        except OSError:
+            continue
+    keep = {os.path.normpath(os.path.join(dest, r)) for r in files}
+    for dp, dns, fns in os.walk(dest, topdown=False):
+        for f in fns:
+            p = os.path.normpath(os.path.join(dp, f))
+            if p not in keep:
+                os.remove(p)
+        if dp != dest and not os.listdir(dp):
+            os.rmdir(dp)
+    return copied
+
+
+def gitleaks_config(generic_ok):
+    """A config extending gitleaks's defaults that ignores only the broad generic-api-key rule under these paths
+    (it matches ordinary text there: job listings, browser logs). Every specific rule still applies everywhere."""
+    paths = ", ".join(json.dumps(p) for p in generic_ok)
+    return ("[extend]\nuseDefault = true\n\n[[allowlists]]\n"
+            'description = "generic-api-key matches ordinary text here"\n'
+            f'targetRules = ["generic-api-key"]\npaths = [{paths}]\n')
+
+
+def gitleaks_findings(path, generic_ok=()):
+    """Relative paths gitleaks flags in `path` (no git history scan), or None when gitleaks can't run."""
+    exe = next((p for p in (f"{H}/.local/bin/gitleaks", "/usr/local/bin/gitleaks", "/usr/bin/gitleaks") if os.path.exists(p)), None)
+    if not exe:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as t:
+        report = t.name
+    conf = None
+    if generic_ok:
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as c:
+            c.write(gitleaks_config(generic_ok))
+            conf = c.name
+    try:
+        r = subprocess.run([exe, "dir", path, "--no-banner", "--redact", "--report-format", "json", "--report-path",
+                            report, "--exit-code", "0", *(["--config", conf] if conf else [])],
+                           capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0:
+            return None
+        data = json.load(open(report)) or []
+        return sorted({os.path.relpath(os.path.join(path, d["File"]) if not os.path.isabs(d["File"]) else d["File"], path)
+                       for d in data})
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+        return None
+    finally:
+        os.unlink(report)
+        if conf:
+            os.unlink(conf)
+
+
+def git(clone, *args, cfg=None, timeout=600):
+    env = dict(os.environ)
+    pre = []
+    if cfg and cfg.get("ssh_key"):
+        env["GIT_SSH_COMMAND"] = f"ssh -i {x(cfg['ssh_key'])} -o IdentitiesOnly=yes -o BatchMode=yes"
+    elif cfg and str(cfg.get("repo", "")).startswith("https://"):
+        pre = ["-c", "credential.helper=", "-c", f"credential.helper=!{H}/.local/bin/gh auth git-credential"]
+    return subprocess.run(["git", "-C", clone, *pre, *args], capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def web_url(repo):
+    """https://github.com/<owner>/<repo> from an ssh or https remote."""
+    r = repo[:-4] if repo.endswith(".git") else repo
+    if r.startswith("git@github.com:"):
+        r = "https://github.com/" + r.split(":", 1)[1]
+    return r
+
+
+def mapped(cfg, path):
+    """The repo path (content/<to>/<rel>) a local file mirrors to, or None when it isn't in a configured source."""
+    p = os.path.realpath(x(path))
+    max_bytes = int(cfg.get("max_mb", 10)) * 1024 * 1024
+    for s in cfg["sources"]:
+        src = os.path.realpath(x(s["from"]))
+        if p == src or p.startswith(src + os.sep):
+            rel = os.path.relpath(p, src) if p != src else os.path.basename(p)
+            ex = {os.path.normpath(e) for e in s.get("exclude", [])}
+            if any(part in ex for part in rel.split(os.sep)[:-1]) or os.path.normpath(os.path.dirname(rel)) in ex:
+                return None
+            parts, cur = rel.split(os.sep)[:-1], src
+            for part in parts:
+                cur = os.path.join(cur, part)
+                if not keep_dir(part, cur):
+                    return None
+            if not os.path.isfile(p) or not keep_file(os.path.basename(p), os.path.dirname(rel), os.path.getsize(p),
+                                                       max_bytes, bool(s.get("docs_only"))):
+                return None
+            return "content/" + os.path.normpath(os.path.join(s["to"], rel)).replace(os.sep, "/")
+    return None
+
+
+def link(path):
+    cfg = json.load(open(x("~/agents/private-docs.json")))
+    rel = mapped(cfg, path)
+    if not rel:
+        print(f"not mirrored: {path} is outside the synced folders or is a skipped kind of file")
+        return 1
+    clone = x(cfg.get("clone", "~/agents/hermes-private"))
+    pushed = git(clone, "show", f"origin/main:{rel}", timeout=60)
+    current = open(x(path), "rb").read().decode("utf-8", "replace")
+    if pushed.returncode != 0 or pushed.stdout != current:
+        main(quiet=True)
+        git(clone, "fetch", "-q", "origin", cfg=cfg, timeout=300)
+        if git(clone, "cat-file", "-e", f"origin/main:{rel}", timeout=60).returncode != 0:
+            print(f"not yet on GitHub: {rel} (held back or the push failed; see the admin channel)")
+            return 1
+    print(f"{web_url(cfg['repo'])}/blob/main/{rel}")
+    return 0
+
+
+def main(quiet=False):
+    dry = "--dry-run" in sys.argv
+    cfg = json.load(open(x("~/agents/private-docs.json")))
+    lock = open(os.path.join(H, ".local/state/private-docs-sync.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # the scheduled run and a --link sync never overlap
+    clone, max_bytes = x(cfg.get("clone", "~/agents/hermes-private")), int(cfg.get("max_mb", 10)) * 1024 * 1024
+    problems = []
+    if not os.path.isdir(os.path.join(clone, ".git")):
+        os.makedirs(clone, exist_ok=True)
+        for args in (("init", "-q", "-b", "main"), ("remote", "add", "origin", cfg["repo"]),
+                     ("config", "user.name", "Hermes agents"), ("config", "user.email", "agents@localhost")):
+            git(clone, *args)
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    held = state.get("held", {})  # rel path -> sha256 of the flagged version
+    files = {}
+    for s in cfg["sources"]:
+        src = x(s["from"])
+        if not os.path.exists(src):
+            continue
+        ex = {os.path.normpath(e) for e in s.get("exclude", [])}
+        for rel, abs_ in wanted(src, ex, max_bytes, bool(s.get("docs_only"))).items():
+            files[os.path.normpath(os.path.join(s["to"], rel))] = abs_
+    files.pop("README.md", None)
+    # a held file stays out until its content changes
+    for rel in list(files):
+        if rel in held:
+            try:
+                if digest(files[rel]) == held[rel]:
+                    files.pop(rel)
+                else:
+                    held.pop(rel)
+            except OSError:
+                files.pop(rel)
+    content = os.path.join(clone, "content")
+    copied = mirror(files, content)
+    findings = gitleaks_findings(content, cfg.get("generic_key_ok") or ())
+    if findings is None:
+        problems.append("private-docs-sync: gitleaks couldn't scan the copy, so nothing was pushed this run")
+    else:
+        for rel in findings:
+            src = files.get(rel)
+            held[rel] = digest(src) if src else ""
+            try:
+                os.remove(os.path.join(content, rel))
+            except OSError:
+                pass
+        if len(findings) > 3:  # one line, not a flood: the full list is in the state file
+            problems.append(f"private-docs-sync: held back {len(findings)} files that look like they hold secrets (first: "
+                            f"{findings[0]}); they stay out of the repo until they change. List: {STATE}")
+        else:
+            problems += [f"private-docs-sync: held back {rel} (it looks like it holds a secret); it stays out of the repo "
+                         "until the file changes" for rel in findings]
+    state["held"] = held
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    json.dump(state, open(STATE, "w"), indent=1)
+    readme = os.path.join(clone, "README.md")
+    if not os.path.exists(readme):
+        open(readme, "w").write("# hermes-private\n\nA private, read-only mirror of the agents' working documents, "
+                                "refreshed by a no-model job. Folders under `content/` match the agents' own folders. "
+                                "Edits here are not copied back: ask the agent instead.\n")
+    if dry or findings is None:
+        if dry:
+            print(f"dry run: {len(files)} files mirrored ({copied} copied this run); {len(findings or [])} held back")
+        for p in problems:
+            print(p)
+        return
+    git(clone, "add", "-A")
+    if git(clone, "diff", "--cached", "--quiet").returncode != 0:
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        r = git(clone, "commit", "-q", "-m", f"sync {stamp}")
+        if r.returncode != 0:
+            problems.append(f"private-docs-sync: commit failed: {(r.stderr or r.stdout).strip()[-200:]}")
+    ahead = git(clone, "rev-list", "--count", "@{u}..HEAD").stdout.strip()
+    if ahead != "0":
+        r = git(clone, "push", "-q", "-u", "origin", "main", cfg=cfg, timeout=1800)
+        if r.returncode != 0:
+            problems.append(f"private-docs-sync: push failed: {(r.stderr or r.stdout).strip()[-200:]}")
+    for p in problems:
+        print(p)
+    if quiet:
+        return problems
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as t:
+        src = os.path.join(t, "src")
+        for rel, body in {"a.md": "x", "design/s.png": "p", "img.png": "p", "x.bak-1": "b", "d.gz": "z", ".env": "k",
+                          "tmpdir/t.md": "t", "worktrees/w.md": "w", "clone/.git/HEAD": "h", "clone/c.md": "c",
+                          "data/big.csv": "1", "notes/n.json": "{}"}.items():
+            p = os.path.join(src, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").write(body)
+        all_ = wanted(src, {"data"}, 10 * 1024 * 1024, False)
+        n = lambda xs: sorted(os.path.normpath(p) for p in xs)
+        assert sorted(all_) == n(["a.md", "design/s.png", "img.png", "notes/n.json"]), sorted(all_)
+        docs = wanted(src, set(), 10 * 1024 * 1024, True)
+        assert sorted(docs) == n(["a.md", "data/big.csv", "design/s.png"]), sorted(docs)
+        dest = os.path.join(t, "dest")
+        assert mirror(all_, dest) == 4
+        assert mirror(all_, dest) == 0  # unchanged files are not copied again
+        os.remove(os.path.join(src, "img.png"))
+        mirror(wanted(src, {"data"}, 10 * 1024 * 1024, False), dest)
+        assert not os.path.exists(os.path.join(dest, "img.png"))  # deleted at the source, deleted in the mirror
+    assert web_url("git@github.com:me/hermes-private.git") == "https://github.com/me/hermes-private"
+    assert web_url("https://github.com/Org/hermes-private.git") == "https://github.com/Org/hermes-private"
+    with tempfile.TemporaryDirectory() as t2:
+        os.makedirs(os.path.join(t2, "docs", "tmpx")); os.makedirs(os.path.join(t2, "docs", "plans"))
+        for rel in ("docs/plans/p.md", "docs/tmpx/a.md", "docs/s.json"):
+            open(os.path.join(t2, rel), "w").write("x")
+        cfg = {"sources": [{"from": os.path.join(t2, "docs"), "to": "app/docs", "docs_only": True}]}
+        assert mapped(cfg, os.path.join(t2, "docs/plans/p.md")) == "content/app/docs/plans/p.md"
+        assert mapped(cfg, os.path.join(t2, "docs/tmpx/a.md")) is None and mapped(cfg, os.path.join(t2, "docs/s.json")) is None
+        assert mapped(cfg, os.path.join(t2, "elsewhere.md")) is None
+    print("private-docs-sync selftest ok")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    elif "--link" in sys.argv:
+        sys.exit(link(sys.argv[sys.argv.index("--link") + 1]))
+    else:
+        main()

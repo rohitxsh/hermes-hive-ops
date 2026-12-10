@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New `tools/private-docs-sync`: a no-model job mirrors the agents' working documents into a private GitHub repo
+  (secret-scanned, scratch and clones skipped); `--link <path>` gives a document's GitHub link, and ops-core rule 84
+  tells agents to include it when they share a document.
 - New `tools/quota/usage-report` (from a VM): a no-model cron script posting Codex and Claude usage with reset times;
   optional GitHub Actions and Blacksmith minute lines come from `~/agents/usage-report.json`.
 - New patch `kanban-notify-quota-hold-apply.py`: Kanban completion notices for a quota-paused profile wait until quota
