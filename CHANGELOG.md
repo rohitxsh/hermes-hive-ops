@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- private-docs-sync: commits someone else pushes to the mirror are overwritten at the next run and reported once,
+  instead of breaking the sync.
 - New `tools/private-docs-sync`: a no-model job mirrors the agents' working documents into a private GitHub repo
   (secret-scanned, scratch and clones skipped); `--link <path>` gives a document's GitHub link, and ops-core rule 84
   tells agents to include it when they share a document.
