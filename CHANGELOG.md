@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New `tools/quota/usage-report` (from a VM): a no-model cron script posting Codex and Claude usage with reset times;
+  optional GitHub Actions and Blacksmith minute lines come from `~/agents/usage-report.json`.
 - New patch `kanban-notify-quota-hold-apply.py`: Kanban completion notices for a quota-paused profile wait until quota
   returns instead of waking a session that fails and posts "Your request was not processed" in chat.
 - New patch `process-lost-notice-apply.py`: startup recovery tells the waiting session when a background process died
