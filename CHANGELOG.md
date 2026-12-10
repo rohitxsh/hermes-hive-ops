@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Removed `tools/maintenance/hourly-provider-usage.py`: `tools/quota/usage-report` replaces it (same output; the
+  GitHub org and Blacksmith repos come from `~/agents/usage-report.json` or the same env vars). Its leading `@silent`
+  needs `patches/team-notification-here.patch` on the machine; without it Discord shows the word.
 - private-docs-sync: commits someone else pushes to the mirror are overwritten at the next run and reported once,
   instead of breaking the sync.
 - New `tools/private-docs-sync`: a no-model job mirrors the agents' working documents into a private GitHub repo
