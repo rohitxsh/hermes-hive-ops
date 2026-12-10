@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- searxng-tuned: a query with no results anywhere is logged at INFO (it was a warning, so narrow agent searches
+  became issues); warnings stay for real errors and for most engines being down.
+- Patch kanban-schedule-reason: the tool description now opens with the required reason, because a deferred tool
+  shows agents only its first sentence; each edit checks its own text, so a file can take more than one edit.
+- quota-status (from a VM): the coding-run gate counts live `claude -p` / `codex exec` processes and serves waiters
+  first come, first served. attention (from a VM): an opt-in wake for one parked card when a named web-publish run
+  reaches a terminal state.
 - Token savings: new `tools/skill-split` (`skill-split`, `bullet-index`) moves a grown skill's case notes into
   `references/` files behind a one-line index; the self-check reports agent-maintained skills over 30k characters;
   ops-core rule 84 tells agents to add lessons as reference files instead of new SKILL.md sections.

@@ -4,7 +4,8 @@ ever wake it (no person, PR or SCHEDULED_UNTIL to watch), and Hermes then refuse
 to re-park it by hand (three times on one board on 5 Dec). This makes `reason` required: the tool schema lists it as
 required with guidance, and the handler refuses an empty reason with a message that says what to write, so the agent
 corrects it in the same turn. The admin CLI (`hermes kanban schedule`) is unchanged.
-Idempotent; `--check` only reports. Re-run after `hermes update`."""
+2026-12-10: the description now opens with the required reason, because a deferred tool shows agents only its
+first sentence and they kept calling it without one. Idempotent; `--check` only reports. Re-run after `hermes update`."""
 import shutil
 import sys
 from pathlib import Path
@@ -47,6 +48,9 @@ EDITS = [
      '    },\n'
      '    ["reason"],\n'
      ')\n'),
+    (ROOT / "tools/kanban_tools_schemas.py",
+     '"Park your task as \'scheduled\' while it waits for a time or external event. This ends the current run and makes the "' + "\n",
+     '"Park your task with a required reason saying what wakes it (a time or an event). This ends the current run and "' + "\n        " + '"makes the "' + "\n"),
 ]
 
 
@@ -54,7 +58,7 @@ def main(check):
     rc = 0
     for path, old, new in EDITS:
         s = path.read_text()
-        if MARK in s:
+        if new in s:  # each edit checks its own text (2026-12-10: a second edit to one file)
             print(f"ok (already patched): {path.name}")
             continue
         if s.count(old) != 1:
