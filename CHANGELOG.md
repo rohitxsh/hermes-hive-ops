@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: reports a profile whose model chain has a fallback but whose approval checks don't
+  (`auxiliary.approval.fallback_chain` empty), since its commands stall whenever the main provider is used up.
 - Removed `tools/maintenance/hourly-provider-usage.py`: `tools/quota/usage-report` replaces it (same output; the
   GitHub org and Blacksmith repos come from `~/agents/usage-report.json` or the same env vars). Its leading `@silent`
   needs `patches/team-notification-here.patch` on the machine; without it Discord shows the word.

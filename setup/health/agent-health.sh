@@ -115,6 +115,27 @@ for f in glob.glob(f"{H}/.hermes/skills/**/SKILL.md", recursive=True) + glob.glo
     print(f"skill {name} has grown to {os.path.getsize(f) // 1000}k chars ({f.replace(H, '~')}): every load re-reads it in full; move its case notes into references/ files with skill-split, or add the name to ~/agents/skill-size-holds")
 PY
 )
+# Approval checks need a fallback (11 Dec 2026): a profile whose model chain has a fallback but whose
+# auxiliary.approval.fallback_chain is empty can't check commands while its main provider is used up, so they stall.
+# One profile lost its list for 9 days after a CLI config write. The `random` profile is left alone.
+while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - <<'PY' 2>/dev/null
+import glob, os, yaml
+H = os.path.expanduser("~/.hermes")
+for f in [f"{H}/config.yaml"] + sorted(glob.glob(f"{H}/profiles/*/config.yaml")):
+    name = "default" if f == f"{H}/config.yaml" else f.split("/")[-2]
+    if name == "random":
+        continue
+    try:
+        c = yaml.safe_load(open(f)) or {}
+    except Exception:
+        continue  # the strict YAML check above reports unreadable configs
+    approval = ((c.get("auxiliary") or {}).get("approval") or {})
+    if c.get("fallback_providers") and not (approval.get("fallback_chain") or approval.get("fallback_providers")):
+        print(f"profile {name}: approval checks have no fallback (auxiliary.approval.fallback_chain is empty) while its "
+              "model chain has one, so commands needing a check stall when the main provider is used up; copy the list "
+              "from a sibling profile")
+PY
+)
 # outbound-guard enabled in every profile
 for d in "$H" "$H"/profiles/*; do
   [ -f "$d/config.yaml" ] || continue
