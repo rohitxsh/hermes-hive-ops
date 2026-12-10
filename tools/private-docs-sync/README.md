@@ -14,3 +14,8 @@ changed files, skips scratch, cloned checkouts, backups and big files, keeps any
 Agents give the GitHub link along with a document they share: `private-docs-sync --link <path>` prints it, syncing
 first when the repo doesn't have the current version (ops-core rule 84). Keep the repo private and never add
 collaborators: team-visible documents belong in the project repos.
+
+The mirror only ever holds the agents' copy: commits someone else pushes are overwritten at the next run
+(a force-push with a lease on the fetched head) and reported once. A global pre-push hook that refuses
+force-pushes to main needs an exception for the mirror's remote, e.g.
+`case "$2" in *hermes-private*) exit 0 ;; esac` before its checks.

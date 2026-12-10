@@ -287,15 +287,33 @@ def main(quiet=False):
         r = git(clone, "commit", "-q", "-m", f"sync {stamp}")
         if r.returncode != 0:
             problems.append(f"private-docs-sync: commit failed: {(r.stderr or r.stdout).strip()[-200:]}")
-    ahead = git(clone, "rev-list", "--count", "@{u}..HEAD").stdout.strip()
-    if ahead != "0":
-        r = git(clone, "push", "-q", "-u", "origin", "main", cfg=cfg, timeout=1800)
-        if r.returncode != 0:
-            problems.append(f"private-docs-sync: push failed: {(r.stderr or r.stdout).strip()[-200:]}")
+    problems += publish(clone, cfg)
     for p in problems:
         print(p)
     if quiet:
         return problems
+
+
+def publish(clone, cfg):
+    """Push the agents' copy. The mirror only ever holds that copy: commits someone else pushed to it are overwritten
+    (a lease on the fetched remote head, so a push that lands mid-run is left for the next run) and reported once."""
+    out = []
+    git(clone, "fetch", "-q", "origin", cfg=cfg, timeout=600)
+    remote = git(clone, "rev-parse", "-q", "--verify", "origin/main").stdout.strip()
+    force = []
+    if remote and git(clone, "merge-base", "--is-ancestor", remote, "HEAD").returncode != 0:
+        foreign = git(clone, "log", "--format=%an", "HEAD.." + remote).stdout.split("\n")
+        who = sorted({a for a in foreign if a})
+        n = len([a for a in foreign if a])
+        force = [f"--force-with-lease=main:{remote}"]
+        out.append(f"private-docs-sync: overwrote {n} commit(s) pushed to the mirror by {', '.join(who) or 'someone'}; "
+                   "the mirror only holds the agents' copy (ask the agent to change a document instead)")
+    if remote and not force and git(clone, "rev-parse", "HEAD").stdout.strip() == remote:
+        return out  # nothing new to push
+    r = git(clone, "push", "-q", "-u", *force, "origin", "HEAD:main", cfg=cfg, timeout=1800)
+    if r.returncode != 0:
+        out = [f"private-docs-sync: push failed: {(r.stderr or r.stdout).strip()[-200:]}"]
+    return out
 
 
 def selftest():
@@ -318,6 +336,24 @@ def selftest():
         os.remove(os.path.join(src, "img.png"))
         mirror(wanted(src, {"data"}, 10 * 1024 * 1024, False), dest)
         assert not os.path.exists(os.path.join(dest, "img.png"))  # deleted at the source, deleted in the mirror
+    with tempfile.TemporaryDirectory() as t3:  # someone else pushes to the mirror: the agents' copy wins, reported once
+        bare, mine, other = (os.path.join(t3, d) for d in ("hermes-private.git", "mine", "other"))
+        run = lambda *a, cwd=t3: subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+        run("init", "-q", "--bare", "-b", "main", bare)
+        for d, who in ((mine, "Hermes agents"), (other, "Someone Else")):
+            run("init", "-q", "-b", "main", d); run("remote", "add", "origin", bare, cwd=d)
+            run("config", "user.name", who, cwd=d); run("config", "user.email", "x@localhost", cwd=d)
+        open(os.path.join(mine, "a.md"), "w").write("v1"); run("add", "-A", cwd=mine); run("commit", "-qm", "sync 1", cwd=mine)
+        assert publish(mine, {"repo": bare}) == []
+        run("pull", "-q", "origin", "main", cwd=other)
+        open(os.path.join(other, "a.md"), "w").write("edited on GitHub"); run("commit", "-qam", "edit", cwd=other)
+        run("push", "-q", "origin", "main", cwd=other)
+        open(os.path.join(mine, "b.md"), "w").write("v2"); run("add", "-A", cwd=mine); run("commit", "-qm", "sync 2", cwd=mine)
+        msgs = publish(mine, {"repo": bare})
+        assert len(msgs) == 1 and "overwrote 1 commit(s)" in msgs[0] and "Someone Else" in msgs[0], msgs
+        head = lambda d: run("rev-parse", "HEAD", cwd=d).stdout.strip()
+        assert run("rev-parse", "main", cwd=bare).stdout.strip() == head(mine)
+        assert publish(mine, {"repo": bare}) == []  # in step again: nothing to report
     assert web_url("git@github.com:me/hermes-private.git") == "https://github.com/me/hermes-private"
     assert web_url("https://github.com/Org/hermes-private.git") == "https://github.com/Org/hermes-private"
     with tempfile.TemporaryDirectory() as t2:
