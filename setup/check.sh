@@ -38,7 +38,7 @@ else
 fi
 
 # needs a hermes-agent checkout, Hermes's runtime packages, Chromium or an installed copy
-skip_re='^patches/(backup-vanished|clarify-card-retire|delegation-fallback|kanban-guardrail-block|kanban-model-cap|kanban-reschedule|leading-mention|loop-hold|md-as-pdf|pr-rules-plan|quiet-plugin-loggers|quiet-recall-status)-apply\.py$|^plugins/(local-extract/extractor|searxng-tuned/provider)\.py$|^tools/(artifacts/publish-artifact|md-pdf/md-pdf)$'
+skip_re='^patches/(process-lost-notice|backup-vanished|clarify-card-retire|delegation-fallback|kanban-guardrail-block|kanban-model-cap|kanban-reschedule|leading-mention|loop-hold|md-as-pdf|pr-rules-plan|quiet-plugin-loggers|quiet-recall-status)-apply\.py$|^plugins/(local-extract/extractor|searxng-tuned/provider)\.py$|^tools/(artifacts/publish-artifact|md-pdf/md-pdf)$'
 note "== selftests"
 ran=0
 for f in $files; do
