@@ -85,8 +85,10 @@ def kanban_running():
                  "select count(*) from tasks where status = 'running'")
 
 
-def coding_runs(now, d=None):
-    """Detached Claude Code / Codex runs still going: a reboot kills them, a gateway restart does not."""
+def coding_runs(now, d=None, procs=None):
+    """Detached Claude Code / Codex runs still going: a reboot kills them, a gateway restart does not. Counts RUNNING
+    status files and live `claude -p` / `codex exec` process trees and takes the larger: on 9 Dec a run started from a
+    chat thread wrote no status file, and a reboot killed it mid-run (2026-12-10)."""
     runs = glob.glob(os.path.join(d or os.path.join(os.path.dirname(HERMES_DIR), ".local", "state", "claude-runs"), "*.status"))
     n = 0
     for f in runs:
@@ -95,6 +97,39 @@ def coding_runs(now, d=None):
                 n += 1
         except OSError:
             pass
+    return max(n, live_coding_runs(procs))
+
+
+def is_coding_cli(argv):
+    names = [os.path.basename(a) for a in argv]
+    if "claude" in names and "-p" in names[names.index("claude"):]:
+        return True
+    return any(x.startswith("codex") for x in names) and "exec" in names
+
+
+def live_coding_runs(procs=None):
+    """Live coding CLI process trees (a wrapper and the CLI it starts count once); 0 when /proc can't be read."""
+    if procs is None:
+        procs = {}
+        try:
+            pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return 0
+        for p in pids:
+            try:
+                argv = [a.decode(errors="replace") for a in open(f"/proc/{p}/cmdline", "rb").read().split(b"\0") if a]
+                ppid = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            procs[int(p)] = (ppid, argv)
+    hits = {pid for pid, (_, argv) in procs.items() if is_coding_cli(argv)}
+    n = 0
+    for pid in hits:
+        seen, cur = {pid}, procs[pid][0]
+        while cur in procs and cur not in seen and cur not in hits:
+            seen.add(cur)
+            cur = procs[cur][0]
+        n += cur not in hits
     return n
 
 
@@ -324,6 +359,9 @@ def selftest():
         open(os.path.join(d, "cron", "jobs.json"), "w").write("{broken")
         assert cron_busy(now, [d]) is None
     selftest_drain()
+    fake = {1: (0, ["bash"]), 10: (1, ["flock", "x", "claude", "-p", "go"]), 11: (10, ["node", "/x/claude", "-p", "go"]),
+            20: (1, ["codex", "exec", "y"]), 30: (1, ["claude"])}
+    assert live_coding_runs(fake) == 2, live_coding_runs(fake)  # wrapper+CLI once, codex once, interactive claude not
     print("hermes-restart-idle selftest ok")
 
 
