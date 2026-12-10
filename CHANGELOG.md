@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New patch `kanban-notify-quota-hold-apply.py`: Kanban completion notices for a quota-paused profile wait until quota
+  returns instead of waking a session that fails and posts "Your request was not processed" in chat.
 - New patch `process-lost-notice-apply.py`: startup recovery tells the waiting session when a background process died
   while the gateway was down, instead of dropping it silently (a reboot had left a chat thread idle for 41 hours).
 - hermes-restart-idle `--reboot` also waits for live `claude -p` / `codex exec` processes, not only runs with a
