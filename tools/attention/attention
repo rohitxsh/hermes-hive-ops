@@ -986,6 +986,131 @@ def newer_focus_hold(conn, task, author):
     return False
 
 
+PAGES_FAILURE = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"}
+PAGES_DISPATCH = "Dispatch the automatic dev publisher with the exact web artifact"
+
+
+def pages_wait_matches(task, spec):
+    """Opt in for one specific Scheduled park; a later park is not the same request."""
+    return bool(spec and task["status"] == "scheduled" and task["id"] == spec.get("card")
+                and task["who"] == spec.get("profile") and task["since"] == spec.get("parked_at")
+                and task["reason"].startswith("Waiting for the first automatic private Pages publish outcome"))
+
+
+def pages_api(path):
+    rc, raw = run([f"{H}/.local/bin/gh", "api", "--method", "GET", path], timeout=12)
+    try:
+        return json.loads(raw) if rc == 0 else None
+    except ValueError:
+        return None
+
+
+def pages_complete_list(data, key):
+    rows = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    return rows if data.get("total_count") == len(rows) else None
+
+
+def pages_terminal_outcome(spec, get=pages_api):
+    """Read only: link a qualifying main source to a terminal automatic publish or build failure."""
+    repo, enabled = spec.get("repo", ""), spec.get("activated_at", "")
+    initial, source_run, tracker = spec.get("initial_sha", ""), spec.get("initial_run"), spec.get("tracker")
+    if not (re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and ci_timestamp(enabled)
+            and re.fullmatch(r"[0-9a-f]{40}", initial) and type(source_run) is int and source_run > 0
+            and type(tracker) is int and tracker > 0):
+        return None
+    actions = f"repos/{repo}/actions"
+    base = f"https://github.com/{repo}/actions/runs"
+
+    def workflow_runs(file, event):
+        qs = f"event={event}&branch=main&created=%3E%3D{enabled}&per_page=100"
+        rows = pages_complete_list(get(f"{actions}/workflows/{file}/runs?{qs}"), "workflow_runs")
+        if rows is None:
+            return None
+        return [r for r in rows if type(r.get("id")) is int and r.get("event") == event
+                and r.get("head_branch") == "main" and r.get("run_attempt") == 1
+                and ci_timestamp(r.get("created_at")) is not None and r["created_at"] >= enabled
+                and ci_timestamp(r.get("updated_at")) is not None
+                and isinstance(r.get("head_sha"), str) and re.fullmatch(r"[0-9a-f]{40}", r["head_sha"])]
+
+    def jobs(r):
+        return pages_complete_list(get(f"{actions}/runs/{r['id']}/attempts/1/jobs?per_page=100"), "jobs")
+
+    builders = workflow_runs("manual-connected-build.yml", "workflow_run")
+    if not builders:
+        return None
+    candidates, windows = [], []
+    for b in builders:
+        if b.get("status") != "completed" or b.get("conclusion") not in PAGES_FAILURE | {"success"}:
+            continue
+        records = jobs(b)
+        if records is None:
+            return None
+        admission = next((j for j in records if j.get("name") == "Automatic main admission (read-only)"), {})
+        dispatch = next((j for j in records if j.get("name") == "Start automatic Private Pages publish"), {})
+        step = next((s for s in dispatch.get("steps", []) if s.get("name") == PAGES_DISPATCH), {})
+        start, end = ci_timestamp(step.get("started_at")), ci_timestamp(step.get("completed_at"))
+        if (admission.get("conclusion") == "success" and step.get("conclusion") == "success"
+                and start is not None and end is not None and start <= end):
+            windows.append((b, start - 2, end + 15))  # scheduler/API timestamp skew and dispatch registration
+        elif (b["head_sha"] != initial and b.get("conclusion") in PAGES_FAILURE
+              and admission.get("conclusion") == "success"
+              and any(s.get("name") == "Count published team betas" and s.get("conclusion") == "success"
+                      for s in admission.get("steps", []))
+              and any(j.get("conclusion") in PAGES_FAILURE for j in records
+                      if j.get("name") in {"Automatic dev rollout", "Web (connected dev)",
+                                           "Start automatic Private Pages publish"})):
+            # A verified admission followed by an automatic build failure is terminal for
+            # an ordinary merge; the earlier activation source must actually reach Pages.
+            candidates.append((b["updated_at"], b, None))
+    if windows:
+        pages = workflow_runs("private-pages-deploy.yml", "workflow_dispatch")
+        if pages is None:
+            return None
+        for p in pages:
+            if (p.get("status") != "completed" or p.get("conclusion") not in PAGES_FAILURE | {"success"}
+                    or (p.get("actor") or {}).get("login") != "github-actions[bot]"):
+                continue
+            at = ci_timestamp(p["created_at"])
+            matched = [b for b, start, end in windows if start <= at <= end and b["head_sha"] == p["head_sha"]]
+            if len(matched) != 1:
+                continue
+            records = jobs(p)
+            if records is None:
+                return None
+            if any(j.get("name") == "Automatic private web publish"
+                   and j.get("conclusion") in PAGES_FAILURE | {"success"} for j in records):
+                candidates.append((p["updated_at"], matched[0], p))
+
+    for _, b, p in sorted(candidates, key=lambda x: (x[0], x[1]["id"], (x[2] or {}).get("id", 0))):
+        sha = b["head_sha"]
+        if sha == initial:
+            origin = get(f"{actions}/runs/{source_run}")
+            if not (p and isinstance(origin, dict) and origin.get("head_sha") == sha
+                    and origin.get("event") == "push" and origin.get("head_branch") == "main"
+                    and origin.get("path") == ".github/workflows/flutter-pr-quality.yml"
+                    and origin.get("status") == "completed" and origin.get("conclusion") == "success"):
+                continue
+            source = "activation merge (early result, not the first ordinary merge)"
+        else:
+            prs = get(f"repos/{repo}/commits/{sha}/pulls?per_page=100")
+            if not isinstance(prs, list):
+                return None
+            pr = next((r for r in prs if r.get("merge_commit_sha") == sha and r.get("merged_at")
+                       and enabled < r["merged_at"] <= b["created_at"] and (r.get("base") or {}).get("ref") == "main"
+                       and type(r.get("number")) is int), None)
+            if not pr:
+                continue
+            source = f"ordinary post-activation PR #{pr['number']}"
+        build = f"automatic build {base}/{b['id']}"
+        result = f"{build}; the Private Pages workflow ended {p['conclusion']}: {base}/{p['id']}" if p else (
+            f"{build} ended {b['conclusion']} before a confirmed Pages handoff")
+        return (f"{source}, {sha[:8]}: {result}. Verify the actual outcome on #{tracker}; "
+                "this is not deploy or sign-in proof.")
+    return None
+
+
 def pr_resume():
     db = f"{H}/.hermes/kanban.db"
     if not os.path.exists(db):
@@ -1010,9 +1135,23 @@ def pr_resume():
     for t in waiting:
         # only the PR the wait names (reason or title): a PR merely mentioned in the body or comments woke unrelated cards
         t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], repo)
+    pages_wait = load("config.json", {}).get("private_pages_event_wait")
     for t in waiting:
         if (done.get(t["id"]) == t["since"] or (t["reason"] or "").startswith("FOCUS HOLD")
                 or newer_focus_hold(c, t, load("config.json", {}).get("pm_author", "pm"))):
+            continue
+        if pages_wait_matches(t, pages_wait):
+            if model_wake_ok(t, limits, active):
+                outcome = pages_terminal_outcome(pages_wait)
+                if outcome:
+                    current = next((row for row in kanban_waiting() if row["id"] == t["id"]), None)
+                    if (current and current["reason"] == t["reason"] and pages_wait_matches(current, pages_wait)
+                            and not newer_focus_hold(c, current, load("config.json", {}).get("pm_author", "pm"))):
+                        rc, _ = resume_card(current, f"Resumed automatically: {outcome}")
+                        if rc == 0:
+                            done[t["id"]] = t["since"]
+                            active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                            print(f"🏁 {t['id']} ({t['who']}) resumed: {outcome}")
             continue
         due = until_due(t["reason"])
         if due and used.get(t["id"]) != f"until {due}":

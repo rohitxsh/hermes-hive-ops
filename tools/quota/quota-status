@@ -49,19 +49,158 @@ def max_coding_runs():
         return 3
 
 
-def coding_runs_free(limit, runs_dir=RUNS_DIR, now=None):
-    """(ok, why): fewer than `limit` detached coding runs are RUNNING (status files written in the last 6 h)."""
+def live_coding_cli_runs():
+    """Number of live non-interactive coding CLI processes (claude -p, codex exec), or None if /proc is unreadable."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return None
+    procs = {}
+    for p in pids:
+        try:
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+            stat = open(f"/proc/{p}/stat").read()
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        procs[int(p)] = (ppid, [a.decode(errors="replace") for a in argv if a])
+    return count_coding_runs(procs)
+
+
+def is_coding_cli(argv):
+    names = [os.path.basename(a) for a in argv]
+    if "claude" in names and "-p" in names[names.index("claude"):]:
+        return True
+    return any(x.startswith("codex") for x in names) and "exec" in names
+
+
+def count_coding_runs(procs):
+    """procs: {pid: (ppid, argv)}. One run per process tree: a wrapper ('flock ... claude -p', a node launcher)
+    and the CLI it starts both match, so a match whose ancestor also matches is the same run (2026-12-10)."""
+    hits = {pid for pid, (_, argv) in procs.items() if is_coding_cli(argv)}
+    n = 0
+    for pid in hits:
+        seen, cur, nested = {pid}, procs[pid][0], False
+        while cur in procs and cur not in seen:
+            if cur in hits:
+                nested = True
+                break
+            seen.add(cur)
+            cur = procs[cur][0]
+        if not nested:
+            n += 1
+    return n
+
+
+QUEUE_IDLE = 15 * 60   # a waiter that hasn't polled for this long has left the queue
+
+
+def _proc(pid):
+    """(ppid, starttime, argv, cwd) of a live process."""
+    argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        cwd = "/"
+    return int(f[1]), int(f[19]), [a.decode(errors="replace") for a in argv if a], cwd
+
+
+def caller_waiter(runs_dir=RUNS_DIR, pid=None, proc=_proc):
+    """Queue key '<pid>:<start>:<script>' of the nearest ancestor running a waiter script from runs_dir, else None.
+    Callers that aren't such a script (an agent's one-off check) join no queue and wait behind every waiter."""
+    cur, root = (os.getppid() if pid is None else pid), os.path.realpath(runs_dir)
+    for _ in range(16):
+        try:
+            ppid, start, argv, cwd = proc(cur)
+        except (OSError, ValueError, IndexError):
+            return None
+        for a in argv[1:3]:
+            if a.endswith(".sh") and os.path.dirname(os.path.realpath(os.path.join(cwd, a))) == root:
+                return f"{cur}:{start}:{os.path.basename(a)}"
+        if ppid <= 1 or ppid == cur:
+            return None
+        cur = ppid
+    return None
+
+
+def _waiter_alive(key, proc=_proc):
+    try:
+        pid, start, _ = key.split(":", 2)
+        return proc(int(pid))[1] == int(start)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def queue_ahead(me, now, runs_dir=RUNS_DIR, alive=_waiter_alive):
+    """Waiters ahead of `me` in the first-come gate queue (all live waiters when me is None). Registers `me`.
+    Added 2026-12-10: without an order, a QA review waited 4 h while newer runs took every freed slot."""
+    import fcntl
+    path = os.path.join(runs_dir, ".gate-queue.json")
+    with open(path, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.seek(0)
+        try:
+            qd = json.loads(fh.read() or "{}")
+        except ValueError:
+            qd = {}
+        qd = {k: v for k, v in qd.items() if now - v[1] < QUEUE_IDLE and k != me and alive(k)} | \
+             ({me: [qd.get(me, [now])[0], now]} if me else {})
+        mine = (qd[me][0], me) if me else (float("inf"), "")
+        ahead = sum(1 for k, v in qd.items() if k != me and (v[0], k) < mine)
+        fh.seek(0)
+        fh.truncate()
+        json.dump(qd, fh)
+    return ahead
+
+
+def queue_leave(me, runs_dir=RUNS_DIR):
+    import fcntl
+    path = os.path.join(runs_dir, ".gate-queue.json")
+    try:
+        with open(path, "r+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            qd = json.loads(fh.read() or "{}")
+            qd.pop(me, None)
+            fh.seek(0)
+            fh.truncate()
+            json.dump(qd, fh)
+    except (OSError, ValueError):
+        pass
+
+
+def coding_runs_free(limit, runs_dir=RUNS_DIR, now=None, live=None, me=None, queue=False, alive=_waiter_alive):
+    """(ok, why): fewer than `limit` detached coding runs are RUNNING (status files written in the last 6 h).
+    Waiters that mark themselves "RUNNING waiting for slot/gate" don't count (they deadlocked the gate on
+    2026-12-09), and the count never exceeds the live claude -p / codex exec processes, so a plain RUNNING
+    left by a waiter or a killed run can't hold a slot. With queue=True, waiter scripts get freed slots first
+    come, first served: a caller opens only if running runs + waiters ahead of it stay under the limit."""
     now = now or time.time()
+    try:
+        ahead = queue_ahead(me, now, runs_dir, alive) if queue else 0
+    except OSError:
+        ahead = 0   # an unreadable queue never blocks a run
     n = 0
     for f in glob.glob(os.path.join(runs_dir, "*.status")):
         try:
-            if now - os.path.getmtime(f) < STALE and open(f).read(16).startswith("RUNNING"):
+            head = open(f).read(32)
+            if now - os.path.getmtime(f) < STALE and head.startswith("RUNNING") \
+                    and not head.startswith("RUNNING waiting"):
                 n += 1
         except OSError:
             pass
-    if n < limit:
+    if n + ahead >= limit:
+        live = live_coding_cli_runs() if live is None else live
+        if live is not None:
+            n = min(n, live)
+    if n + ahead < limit:
+        if queue and me:
+            queue_leave(me, runs_dir)
         return True, ""
     retry = (dt.datetime.fromtimestamp(now).astimezone() + dt.timedelta(minutes=30)).isoformat(timespec="seconds")
+    if n < limit:
+        return False, (f"{n} coding runs are running and {ahead} queued run(s) are ahead of this one "
+                       f"(limit {limit}; first come, first served); retry after {retry}")
     return False, f"{n} coding runs are already running (limit {limit}); retry after {retry}"
 
 
@@ -73,8 +212,43 @@ def selftest():
             open(p, "w").write(body)
             os.utime(p, (time.time() - age,) * 2)
         assert coding_runs_free(3, d) == (True, "")            # two live runs, a finished one and a stale leftover
-        ok, why = coding_runs_free(2, d)
+        ok, why = coding_runs_free(2, d, live=2)
         assert not ok and why.startswith("2 coding runs are already running (limit 2); retry after "), why
+        assert coding_runs_free(2, d, live=0) == (True, "")    # RUNNING files but no live CLI process: no slot held
+        for i in range(5):                                     # waiters marking themselves never count
+            open(os.path.join(d, f"w{i}.status"), "w").write("RUNNING waiting for slot/gate 2026-12-09T23:29:26+05:30")
+        ok, why = coding_runs_free(3, d, live=2)
+        assert ok, why
+    with tempfile.TemporaryDirectory() as d:                   # first come, first served (2026-12-10)
+        for name in ("a", "b"):
+            open(os.path.join(d, name + ".status"), "w").write("RUNNING")
+        yes, t = (lambda k: True), time.time()
+        assert not coding_runs_free(2, d, live=2, me="1:1:old.sh", queue=True, alive=yes, now=t)[0]
+        assert not coding_runs_free(2, d, live=2, me="2:2:new.sh", queue=True, alive=yes, now=t + 60)[0]
+        # one slot frees: the newer waiter and an unqueued caller yield, the oldest waiter opens and leaves
+        ok, why = coding_runs_free(2, d, live=1, me="2:2:new.sh", queue=True, alive=yes, now=t + 120)
+        assert not ok and "1 queued run(s) are ahead" in why, why
+        assert not coding_runs_free(2, d, live=1, queue=True, alive=yes, now=t + 120)[0]
+        assert coding_runs_free(2, d, live=1, me="1:1:old.sh", queue=True, alive=yes, now=t + 130) == (True, "")
+        assert coding_runs_free(2, d, live=1, me="2:2:new.sh", queue=True, alive=yes, now=t + 140) == (True, "")
+        # dead or silent waiters drop out; the queue is never needed for a free slot with nobody waiting
+        coding_runs_free(2, d, live=2, me="3:3:gone.sh", queue=True, alive=yes, now=t + 200)
+        assert coding_runs_free(2, d, live=1, queue=True, alive=lambda k: False, now=t + 210) == (True, "")
+        coding_runs_free(2, d, live=2, me="4:4:quiet.sh", queue=True, alive=yes, now=t + 300)
+        assert coding_runs_free(2, d, live=1, queue=True, alive=yes, now=t + 300 + QUEUE_IDLE) == (True, "")
+    fake = {7: (1, 5, ["bash", "/runs/w-1.sh"], "/"), 8: (7, 6, ["python3", "quota-status"], "/"),
+            9: (1, 5, ["bash", "w-2.sh"], "/runs"), 10: (9, 6, ["x"], "/"), 11: (1, 5, ["bash", "/tmp/o.sh"], "/")}
+    fp = lambda pid: fake[pid]
+    assert caller_waiter("/runs", pid=8, proc=fp) == "7:5:w-1.sh"
+    assert caller_waiter("/runs", pid=10, proc=fp) == "9:5:w-2.sh"   # relative script path, resolved via cwd
+    assert caller_waiter("/runs", pid=11, proc=fp) is None              # a script elsewhere joins no queue
+    procs = {1: (0, ["systemd"]),
+             10: (1, ["flock", "-w", "7200", "/x/mythos.lock", "claude", "-p", "Run"]), 11: (10, ["claude", "-p", "Run"]),
+             20: (1, ["bash"]), 21: (20, ["claude", "-p", "Run"]),
+             30: (1, ["node", "/home/u/.local/bin/codex", "exec", "x"]), 31: (30, ["/opt/codex/codex", "exec", "x"]),
+             40: (1, ["claude"]), 41: (1, ["vim", "notes-p"])}
+    assert count_coding_runs(procs) == 3, count_coding_runs(procs)   # flock wrapper + child = 1 run (2026-12-10)
+    assert count_coding_runs({5: (5, ["claude", "-p"])}) == 1           # self-parent loop can't hang or drop a run
     w = lambda used: [{"label": "weekly", "used": used, "resets_at": "2026-12-10T08:56:36+00:00"}]
     assert not codex_cli_allowed(w(100.0))[0] and "used up" in codex_cli_allowed(w(100.0))[1]
     assert not codex_cli_allowed(w(99.0))[0]          # too close to start a run
@@ -113,13 +287,13 @@ def main():
     if a.gate and a.codex_cli:
         ok, why = codex_cli_allowed(getu("openai-codex"))
         if ok:
-            ok, why = coding_runs_free(max_coding_runs())
+            ok, why = coding_runs_free(max_coding_runs(), me=caller_waiter(), queue=True)
         print("ok" if ok else f"paused: {why}")
         sys.exit(0 if ok else 1)
     if a.gate:
         ok, why = q.claude_code_allowed(capped, getu) if a.claude_code else q.run_allowed(providers, capped, getu, cp, q.paid_ok(home))
         if ok and a.claude_code:
-            ok, why = coding_runs_free(max_coding_runs())
+            ok, why = coding_runs_free(max_coding_runs(), me=caller_waiter(), queue=True)
         wrap = "" if a.claude_code or not ok else q.wrap_up(providers, capped, getu, cp, q.paid_ok(home))
         if wrap:
             print(f"wrap up: {wrap}. Finish or cleanly stop the current step, save progress and a short handoff "
