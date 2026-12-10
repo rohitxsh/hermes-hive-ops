@@ -183,7 +183,9 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
         if not rows:
             down = data.get("unresponsive_engines") or []
             reasons = ", ".join(f"{e[0]}: {e[1]}" for e in down if isinstance(e, (list, tuple)) and len(e) >= 2)
-            logger.warning("SearXNG search '%s': no results (unresponsive: %s)", q, reasons or "none")
+            # no results is normal for a narrow query (and duckduckgo is often on a CAPTCHA); warn only when most engines are down
+            (logger.warning if len(down) * 2 >= len(ENGINES.split(",")) else logger.info)(
+                "SearXNG search '%s': no results (unresponsive: %s)", q, reasons or "none")
             fallback = self._fallback(q, limit, "returned no results")
             if fallback:
                 return fallback
@@ -212,7 +214,10 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
             if _has_hits(result):
                 logger.info("searxng-tuned: SearXNG %s for %r; served by Brave Search API", why, q)
                 return result
-            logger.warning("searxng-tuned: Brave Search API fallback failed for %r: %s", q, result.get("error"))
+            if result.get("error"):
+                logger.warning("searxng-tuned: Brave Search API fallback failed for %r: %s", q, result.get("error"))
+            else:
+                logger.info("searxng-tuned: Brave Search API had no results for %r", q)
         try:
             result = keyless_search("SearXNG fallback", "parallel", q, limit, logger)
         except Exception as exc:
@@ -220,7 +225,8 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
         if _has_hits(result):
             logger.info("searxng-tuned: SearXNG %s for %r; served by keyless cloud search", why, q)
             return result
-        logger.warning("searxng-tuned: SearXNG %s for %r and every fallback failed", why, q)
+        # 2026-12-10: a narrow query with no hits anywhere is not a fault; log it quietly so it doesn't become an issue
+        logger.info("searxng-tuned: SearXNG %s for %r and no fallback had results", why, q)
         return None
 
     def get_setup_schema(self) -> dict[str, Any]:
