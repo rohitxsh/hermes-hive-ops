@@ -82,9 +82,10 @@ if want flutter; then echo "== Flutter (web only)"
   echo "  $(flutter --version 2>/dev/null | head -1)"; fi
 if want supabase; then echo "== Supabase CLI"
   SV=$(latest supabase/cli)
-  curl -fsSL -o sb.tgz "https://github.com/supabase/cli/releases/download/v$SV/supabase_linux_amd64.tar.gz"
-  curl -fsSL -o sb.sums "https://github.com/supabase/cli/releases/download/v$SV/supabase_${SV}_checksums.txt"
-  grep " supabase_linux_amd64.tar.gz" sb.sums | sed "s#supabase_linux_amd64.tar.gz#sb.tgz#" | sha256sum -c - >/dev/null \
+  # v3 lists only the versioned tarball in checksums.txt; v2 used supabase_<v>_checksums.txt
+  U="https://github.com/supabase/cli/releases/download/v$SV"; A="supabase_${SV}_linux_amd64.tar.gz"
+  curl -fsSL -o sb.tgz "$U/$A" && { curl -fsSL -o sb.sums "$U/checksums.txt" || curl -fsSL -o sb.sums "$U/supabase_${SV}_checksums.txt"; }
+  grep -E "  $A\$" sb.sums | sed "s#$A#sb.tgz#" | sha256sum -c - >/dev/null \
     && mkdir -p "$OPT/supabase" && tar -xzf sb.tgz -C "$OPT/supabase" && ln -sf "$OPT/supabase/supabase" "$BIN/supabase" && echo "  supabase $($BIN/supabase --version 2>/dev/null)"; fi
 if want deno; then echo "== Deno (Supabase Edge Function tests; a precheck that runs them refuses with missing-deno without it)"
   DV=$(latest denoland/deno); f=deno-x86_64-unknown-linux-gnu.zip
