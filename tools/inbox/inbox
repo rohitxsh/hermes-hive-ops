@@ -68,10 +68,18 @@ def api(tok, method, path, body=None):
             raise
 
 
+WAIT = re.compile(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", re.I)
+
+
 def waiting_scope(reason):
     """The "<who>" in "waiting on <who> for <what>" (up to " for ", a sentence end or a bracket), or None."""
-    w = re.search(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", reason or "", re.I)
+    w = WAIT.search(reason or "")
     return w.group(1) if w else None
+
+
+def waiting_scopes(reason):
+    """Every "<who>": a card can wait on the assistant and, separately, on a person (F-03, 11 Dec)."""
+    return [m.group(1) for m in WAIT.finditer(reason or "")]
 
 
 def items_from(cards, prs, people, default, focus=None):
@@ -81,10 +89,10 @@ def items_from(cards, prs, people, default, focus=None):
         reason = c.get("reason") or ""
         named = lambda text: [p["key"] for p in people if f"<@{p['discord']}>" in text
                               or any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", text, re.I) for a in p["aliases"])]
-        w = waiting_scope(reason)
-        if w is not None:
+        ws = waiting_scopes(reason)
+        if ws:
             # "waiting on <person> for <what>" names the owner; "waiting on capacity/another card" is no person's item
-            hit = named(w)
+            hit = list(dict.fromkeys(k for w in ws for k in named(w)))
             if not hit:
                 continue
         elif c.get("status") == "scheduled":
@@ -97,7 +105,9 @@ def items_from(cards, prs, people, default, focus=None):
                 "link": link.group(0).rstrip(").,;") if link else None, "thread": thread.group(1) if thread else None,
                 "owner_missing": not hit}
         for k in hit or [default]:
-            out[k].append(item)
+            # each person sees the wait that names them, not an earlier wait on someone else
+            m = next((m for m in WAIT.finditer(reason) if k in named(m.group(1))), None)
+            out[k].append(dict(item, summary=the_ask(reason[m.start():])) if m else item)
     for pr in prs or []:
         logins = {a.get("login", "").lower() for a in pr.get("assignees") or []}
         logins |= {(r.get("login") or "").lower() for r in pr.get("reviewRequests") or []}
@@ -373,6 +383,11 @@ def _selftest_orig():
     assert [i["id"] for i in out["r"]] == ["t_2", "t_4"], out["r"]   # t_1: one primary owner (before the bracket); t_6/t_7: no person
     assert out["r"][0]["owner_missing"] and not out["r"][1]["owner_missing"]
     assert waiting_scope("waiting on capacity after v1.0 (x, Owner)") == "capacity after v1.0 "
+    two = items_from([{"id": "t_9", "title": "Prod", "status": "scheduled", "reason": "waiting on the assistant to resolve the "
+                      "timeout. Separately waiting on Owner for whether to shorten tokens (https://github.com/o/r/issues/7)."}],
+                     [], people, "a")
+    assert [i["id"] for i in two["r"]] == ["t_9"] and two["r"][0]["summary"].startswith("Waiting on Owner"), two
+    assert two["r"][0]["link"] == "https://github.com/o/r/issues/7"
     assert out["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000040"
     assert items_from([{"id": "t_8", "title": "q", "reason": "waiting on devops1 for x (https://discord.com/channels/9/1000000000000000060);"}], [], people, "r")["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000060"
     txt = render(people[0], out["r"], "9", True)
