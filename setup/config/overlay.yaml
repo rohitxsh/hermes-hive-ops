@@ -36,8 +36,13 @@ approvals:
          "*systemctl disable agent-worker@*", "*bw get*", "*bw list*", "*bw unlock*", "*bw export*", "*bw serve*",
          "*bw_master_password*", "*bw_clientsecret*", "*Bitwarden CLI/data.json*"]
 auxiliary:
-  compression:
-    reasoning_effort: low           # summaries don't need deep thinking
+  compression:                      # summaries don't need the top model: Terra is half Sol's price per token
+    provider: openai-codex
+    model: gpt-6.1-terra
+    reasoning_effort: medium
+    fallback_chain:                 # used when the Codex quota is out
+    - provider: claude-subscription-directsdk-experimental
+      model: claude-sonnet-5-5
 compression:
   threshold_tokens: 200000          # fewer compressions means fewer lost skills and less lost context
   protect_last_n: 8
