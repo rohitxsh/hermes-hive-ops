@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 28: tag a person with their Discord mention (`<@user id>`); a plain @name shows as text and notifies nobody.
 - Config overlay: conversation compaction runs on `gpt-6.1-terra` at medium effort (half Sol's per-token price) with a
   Claude Sonnet 5.5 fallback for when the Codex quota is out, instead of the main model at low effort.
 - `patches/rehearse.sh <tag>`: applies every local patch to a fresh clone of a Hermes tag (scratch HOME) and
