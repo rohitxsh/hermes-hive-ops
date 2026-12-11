@@ -6,8 +6,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 ## Unreleased
 
 - `usage-report`: optional line for a personal account's GitHub Actions minutes (`github_billing_user`), read with that
-  account's own sealed fine-grained token (Plan: read-only); `tools/quota/set-github-billing-token` seals it without
-  echoing it.
+  account's own sealed fine-grained token (Plan: read-only), left out when no token is sealed;
+  `tools/quota/set-github-billing-token` seals it without echoing it.
 - `install-devtools.sh`: Supabase CLI v3 releases list only the versioned tarball in `checksums.txt`; the install
   verifies that file (falling back to v2's `supabase_<v>_checksums.txt`).
 - Rule 79: no parent links under umbrella or epic cards that stay open (the child never starts).
