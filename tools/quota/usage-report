@@ -7,7 +7,8 @@ message). Optional extra lines come from ~/agents/usage-report.json:
 GitHub Actions minutes for that organization and for that personal account, and Blacksmith runner minutes for those
 repos; leave any out to skip it (the env vars GITHUB_BILLING_ORG, GITHUB_BILLING_USER and BLACKSMITH_REPOS work too).
 A personal account's billing needs that account's own token (fine-grained, "Plan" read-only), sealed as
-/etc/credstore.encrypted/github_billing_token (or "github_billing_user_credential"); `set-github-billing-token` seals it. `--selftest` checks the maths. Read-only."""
+/etc/credstore.encrypted/github_billing_token (or "github_billing_user_credential"); `set-github-billing-token` seals it.
+Without that token the line is simply left out. `--selftest` checks the maths. Read-only."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
@@ -110,7 +111,7 @@ def user_actions_line():
         return None
     token = sealed(config().get("github_billing_user_credential") or "github_billing_token")
     if not token:
-        return f"- **GitHub Actions ({user}):** no billing token yet (run `set-github-billing-token` on this machine)"
+        return None  # optional: no sealed token means no line, not an error
     return billing_line(user, f"users/{user}/settings/billing/usage/summary", "user", token)
 
 
