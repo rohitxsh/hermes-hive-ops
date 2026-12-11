@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `patches/rehearse.sh <tag>`: applies every local patch to a fresh clone of a Hermes tag (scratch HOME) and
+  reports the patch-check count, before any real update. `patches/update-hermes.sh`: the update run (wait for idle,
+  set patches aside, update, restore venv extras, re-apply, restart only at N/N). It retries an update that applied
+  nothing (GitHub lookups can time out), and on failure restores the saved patch diff exactly, because the
+  `--backup` patches can't be re-run bare.
 - Rule 87 (ops-core, team, dev, qa, devops and architect profiles): CI minutes cost money. Run checks locally first, keep PRs
   draft until they pass, batch fix-up pushes, no blind re-runs, and cost-aware workflows: path filters, cancel
   superseded runs, timeouts, the smallest runner, no duplicate run on `main` for a tree the PR already passed.
