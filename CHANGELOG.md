@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 79: no parent links under umbrella or epic cards that stay open (the child never starts).
+- Config overlay: chat-title generation falls back to Claude Haiku 5.5 when the main provider is out.
+- `inbox`: reads every "waiting on <who>" in a card's reason (it stopped at the first, so a wait on a person after a
+  wait on the assistant never reached their list) and shows each person the sentence that names them.
 - Rule 28: tag a person with their Discord mention (`<@user id>`); a plain @name shows as text and notifies nobody.
 - Config overlay: conversation compaction runs on `gpt-6.1-terra` at medium effort (half Sol's per-token price) with a
   Claude Sonnet 5.5 fallback for when the Codex quota is out, instead of the main model at low effort.

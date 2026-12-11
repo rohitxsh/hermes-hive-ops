@@ -43,6 +43,10 @@ auxiliary:
     fallback_chain:                 # used when the Codex quota is out
     - provider: claude-subscription-directsdk-experimental
       model: claude-sonnet-5-5
+  title_generation:
+    fallback_chain:                 # chat titles otherwise fail while the Codex quota is out
+    - provider: claude-subscription-directsdk-experimental
+      model: claude-haiku-5-5
 compression:
   threshold_tokens: 200000          # fewer compressions means fewer lost skills and less lost context
   protect_last_n: 8
