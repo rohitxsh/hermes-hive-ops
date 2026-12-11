@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Config overlay: conversation compaction runs on `gpt-6.1-terra` at medium effort (half Sol's per-token price) with a
+  Claude Sonnet 5.5 fallback for when the Codex quota is out, instead of the main model at low effort.
 - `patches/rehearse.sh <tag>`: applies every local patch to a fresh clone of a Hermes tag (scratch HOME) and
   reports the patch-check count, before any real update. `patches/update-hermes.sh`: the update run (wait for idle,
   set patches aside, update, restore venv extras, re-apply, restart only at N/N). It retries an update that applied
