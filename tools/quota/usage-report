@@ -2,10 +2,12 @@
 """usage-report: Codex and Claude account usage with reset times, posted by a no-model Hermes cron job (its stdout is the
 message). Optional extra lines come from ~/agents/usage-report.json:
 
-  {"github_billing_org": "my-org", "blacksmith_repos": ["my-org/app"]}
+  {"github_billing_org": "my-org", "github_billing_user": "my-login", "blacksmith_repos": ["my-org/app"]}
 
-GitHub Actions minutes for that organization, and Blacksmith runner minutes for those repos; leave either out to skip it
-(the env vars GITHUB_BILLING_ORG and BLACKSMITH_REPOS work too). `--selftest` checks the maths. Read-only."""
+GitHub Actions minutes for that organization and for that personal account, and Blacksmith runner minutes for those
+repos; leave any out to skip it (the env vars GITHUB_BILLING_ORG, GITHUB_BILLING_USER and BLACKSMITH_REPOS work too).
+A personal account's billing needs that account's own token (fine-grained, "Plan" read-only), sealed as
+/etc/credstore.encrypted/github_billing_token (or "github_billing_user_credential"); `set-github-billing-token` seals it. `--selftest` checks the maths. Read-only."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
@@ -72,13 +74,24 @@ def fetch(provider):
 ACTIONS_MULTIPLIER = {"actions_linux": 1, "actions_windows": 2, "actions_macos": 10}  # GitHub's included-minute rates
 
 
-PLAN_MINUTES = {"free": 2000, "team": 3000, "enterprise": 50000}  # GitHub's included private-repo minutes
+PLAN_MINUTES = {"free": 2000, "pro": 3000, "team": 3000, "enterprise": 50000}  # GitHub's included private-repo minutes
 
 
-def gh_json(*args, timeout=60):
+def gh_json(*args, timeout=60, token=None):
     gh = shutil.which("gh") or os.path.expanduser("~/.local/bin/gh")
-    r = subprocess.run([gh, "api", *args], capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ, GH_TOKEN=token) if token else None
+    r = subprocess.run([gh, "api", *args], capture_output=True, text=True, timeout=timeout, env=env)
     return json.loads(r.stdout or "null")
+
+
+def sealed(name):
+    """A systemd-creds sealed secret from /etc/credstore.encrypted, or None."""
+    try:
+        r = subprocess.run(["sudo", "-n", "systemd-creds", "decrypt", f"/etc/credstore.encrypted/{name}", "-"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
 
 
 def actions_line():
@@ -87,11 +100,27 @@ def actions_line():
     org = config().get("github_billing_org") or os.environ.get("GITHUB_BILLING_ORG")
     if not org:
         return None
+    return billing_line(org, f"organizations/{org}/settings/billing/usage/summary", f"orgs/{org}")
+
+
+def user_actions_line():
+    """The same for a personal account (GITHUB_BILLING_USER), read with that account's own sealed token."""
+    user = config().get("github_billing_user") or os.environ.get("GITHUB_BILLING_USER")
+    if not user:
+        return None
+    token = sealed(config().get("github_billing_user_credential") or "github_billing_token")
+    if not token:
+        return f"- **GitHub Actions ({user}):** no billing token yet (run `set-github-billing-token` on this machine)"
+    return billing_line(user, f"users/{user}/settings/billing/usage/summary", "user", token)
+
+
+def billing_line(who, summary_path, plan_path, token=None):
     try:
-        items = (gh_json(f"organizations/{org}/settings/billing/usage/summary") or {}).get("usageItems") or []
-        plan = ((gh_json(f"orgs/{org}") or {}).get("plan") or {}).get("name", "free")
+        items = (gh_json(summary_path, token=token) or {}).get("usageItems") or []
+        plan = ((gh_json(plan_path, token=token) or {}).get("plan") or {}).get("name", "free")
     except (OSError, ValueError, subprocess.SubprocessError):
-        return f"- **GitHub Actions ({org}):** unavailable"
+        return f"- **GitHub Actions ({who}):** unavailable"
+    org = who
     used = sum(float(i.get("grossQuantity") or 0) * ACTIONS_MULTIPLIER[i.get("sku")]
                for i in items if i.get("sku") in ACTIONS_MULTIPLIER)
     try:
@@ -212,7 +241,7 @@ def main():
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
         for title, label in model_windows(windows):  # e.g. Fable weekly: Mythos's separate weekly limit
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
-    for extra in (actions_line(), blacksmith_line(now)):
+    for extra in (actions_line(), user_actions_line(), blacksmith_line(now)):
         if extra:
             print(extra)
     full = [name for name, windows in readings
