@@ -1,0 +1,15 @@
+#!/bin/bash
+# set-github-billing-token: seal a personal GitHub account's billing token for usage-report, without echoing it.
+# Create a fine-grained token on that account (Settings > Developer settings > Fine-grained tokens) with only
+# Account permissions > Plan: Read-only, then run this and paste it. Re-run to replace it.
+set -euo pipefail
+NAME=${1:-github_billing_token}
+read -rs -p "Paste the GitHub billing token (input hidden): " T; echo
+[ -n "$T" ] || { echo "nothing pasted; nothing changed"; exit 1; }
+login=$(GH_TOKEN="$T" gh api user --jq .login 2>/dev/null) || { echo "GitHub refused that token; nothing changed"; exit 1; }
+GH_TOKEN="$T" gh api "users/$login/settings/billing/usage/summary" >/dev/null 2>&1 \
+  || { echo "token works for $login but can't read billing: give it Account permissions > Plan: Read-only; nothing changed"; exit 1; }
+printf '%s' "$T" | sudo systemd-creds encrypt --name="$NAME" - "/etc/credstore.encrypted/$NAME"
+unset T
+sudo chmod 600 "/etc/credstore.encrypted/$NAME"
+echo "sealed /etc/credstore.encrypted/$NAME for $login; the next usage report shows its Actions minutes"
