@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 87 (ops-core, team, dev, qa, devops and architect profiles): CI minutes cost money. Run checks locally first, keep PRs
+  draft until they pass, batch fix-up pushes, no blind re-runs, and cost-aware workflows: path filters, cancel
+  superseded runs, timeouts, the smallest runner, no duplicate run on `main` for a tree the PR already passed.
 - Self-check: reports a profile whose model chain has a fallback but whose approval checks don't
   (`auxiliary.approval.fallback_chain` empty), since its commands stall whenever the main provider is used up.
 - Removed `tools/maintenance/hourly-provider-usage.py`: `tools/quota/usage-report` replaces it (same output; the
