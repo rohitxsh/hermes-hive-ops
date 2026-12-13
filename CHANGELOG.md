@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: flags a sealed credential that a systemd unit loads (`LoadCredentialEncrypted=`) but that is
+  missing from `/etc/credstore.encrypted/`; the unit would fail at its next start (a deleted key took a gateway down).
 - `tools/langfuse-digest`: weekly summary of what the official `langfuse` plugin traced (no model call), including
   tools a profile used for the first time, as an early prompt-injection signal. Hermes's default capture mode stores
   prompt and reply text; set `HERMES_LANGFUSE_CAPTURE=metadata` to keep only sizes, models, tokens, cost and tool names.
