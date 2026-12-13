@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention`: a card also carries a PR when its own run summaries link it, so a QA "changes requested" round
+  wakes an implementer whose comments only said "PR #N" (it slept until its timer).
 - `usage-report`: optional line for a personal account's GitHub Actions minutes (`github_billing_user`), read with that
   account's own sealed fine-grained token (Plan: read-only), left out when no token is sealed;
   `tools/quota/set-github-billing-token` seals it without echoing it.

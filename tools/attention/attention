@@ -806,7 +806,15 @@ def owns_pr(conn, task_id, who, slug, num, repo=""):
     except sqlite3.Error:
         return False
     url = re.compile(rf"github\.com/{re.escape(slug)}/pull/{num}(?!\d)", re.I)
-    return any(url.search(body or "") for body, in rows)
+    if any(url.search(body or "") for body, in rows):
+        return True
+    # Its own run summaries link the PR it opened even when its comments only say "PR #N" (a QA round slept 35 min).
+    try:
+        rows = conn.execute("select payload from task_events where task_id = ? and kind = 'worker_result' and payload like ?",
+                            (task_id, f"%github.com/{slug}/pull/{num}%")).fetchall()
+    except sqlite3.Error:
+        return False
+    return any(url.search(payload or "") for payload, in rows)
 
 
 def approval_cards(conn, slug, num, cards, repo=""):
@@ -1586,6 +1594,11 @@ def selftest():
                      "('t', 'team-qa', 'see https://github.com/o/r/pull/5');")
     assert owns_pr(oc, "t", "team-dev", "o/r", "677") and not owns_pr(oc, "t", "team-dev", "o/r", "67")
     assert not owns_pr(oc, "t", "team-dev", "o/r", "5")    # posted by someone else
+    oc.executescript("create table task_events(task_id, kind, payload);"
+                     "insert into task_events values ('u', 'worker_result', '{\"last_output\": \"PR https://github.com/o/r/pull/88)\"}'),"
+                     "('u', 'scheduled', '{\"reason\": \"after https://github.com/o/r/pull/9\"}');")
+    assert owns_pr(oc, "u", "team-dev", "o/r", "88") and not owns_pr(oc, "u", "team-dev", "o/r", "9")
+    assert not owns_pr(oc, "u", "team-dev", "o/r", "8")
     # pr-resume: dev asks for review, QA passes and parks the card, a person approves -> back to dev, then resumed;
     # a FOCUS HOLD card with an approved PR stays parked
     h0, H = H, tempfile.mkdtemp(dir=D)
