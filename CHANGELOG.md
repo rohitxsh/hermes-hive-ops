@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Retired two local patches: `kanban-model-cap` (no card pins a scarce model any more; drop
+  `kanban.max_in_progress_per_model`) and `failed-turn-reaction` (cosmetic; its anchor is gone in Hermes v1.0.3, so failed
+  turns get Hermes's own reaction again after the next update).
 - Config stays closer to Hermes's defaults: the overlay no longer sets `agent.max_turns` (Hermes default is unlimited),
   `agent.restart_drain_timeout`, `compression.protect_last_n`, `browser.inactivity_timeout`, the loop-guard thresholds or
   `prompt_caching.cache_ttl`. The overlay only merges, so on an existing install delete those keys yourself (and
