@@ -3,7 +3,7 @@
 the GitHub project is the team's dashboard. No model calls; uses the gh wrapper.
 
   kanban-github plan         dry run: what would be created or changed (no writes)
-  kanban-github sync         create missing issues, keep title, assignees, labels, week milestone and project Status in step
+  kanban-github sync         create missing issues, keep title, assignees, labels, milestone and project Status in step
   kanban-github --selftest
 
 Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for another repo/board):
@@ -13,7 +13,9 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   include_title, exclude_title    regexes on card titles; exclude_assignees: profiles never mirrored (e.g. the admin)
   private_terms                   optional regex of deployment-specific words (profile names, channels); a card
                                   title or summary matching it is not copied to the public issue
-  weeks                           [{"title", "start": "YYYY-MM-DD", "due": "YYYY-MM-DD"}] -> GitHub milestones
+  weeks                           legacy date-based milestones; ignored when milestone_steps is configured
+  milestone_steps                 {"01": "01 · Existing milestone name", ...}; explicit `Milestone step: 01`
+                                  in the card body assigns on create/first link only. Never creates milestones.
   owner_label                     label for items owned by people without GitHub logins (e.g. founders), optional
   default_assignee                GitHub login used when no person or role applies (so no issue is left unassigned), optional
   (title codes GO-LIVE / POST-LAUNCH keep the go-live / post-launch label on the issue; a retitled card updates the title it created)
@@ -99,6 +101,25 @@ def week_for(text, weeks, year=2026):
     return None
 
 
+def milestone_for(card, source, conf):
+    if "milestone_steps" not in conf:
+        return week_for(card["title"] + " " + source[:400], conf.get("weeks", []))
+    steps = conf["milestone_steps"]
+    matches = re.findall(r"(?m)^Milestone step: ([0-9]{2})[ \t]*$", source)
+    return steps.get(matches[0]) if len(matches) == 1 else None
+
+
+def synced_title_edit(conf, repo, number, old_title, desired):
+    if "milestone_steps" not in conf:
+        return ["--title", desired["title"], *(["--milestone", desired["milestone"]] if desired["milestone"] else [])]
+    if desired["title"] == FALLBACK_TITLE:
+        return []  # a private card title is not a reason to erase a public issue title
+    issue = json.loads(gh("api", f"repos/{repo}/issues/{number}"))
+    if issue.get("state") == "open" and "pull_request" not in issue and issue.get("title") == old_title:
+        return ["--title", desired["title"]]
+    return []  # never overwrite closed history or an independently edited issue title
+
+
 REPORTER = re.compile(r"(?im)^[ \t]*Reporter:[ \t]*(\S+)")
 REPORTER_LINE = re.compile(r"(?im)^[ \t]*Reporter:.*$")
 
@@ -166,6 +187,10 @@ def mirrored(card, conf):
 
 
 ISSUE_REF = re.compile(r"\bissues? ?#(\d{1,4})\b|/issues/(\d{1,4})\b")
+# A bare "#N" in a title, except a PR or a Dependabot / security alert / advisory number ("closes Dependabot #44"
+# linked a QA card to unrelated issue #44, 2026-12-11).
+TITLE_REF = re.compile(r"(?<!PR )(?<!PR)(?<!Dependabot )(?<!alert )(?<!Alert )(?<!alerts )(?<!advisory )#(\d{1,4})\b",
+                       re.I)
 
 
 def comment_issue(comments):
@@ -192,7 +217,7 @@ def referenced_issue(card):
         return card["coding_issue"]
     # search the whole body and keep a reference only if it STARTS early: slicing first cut "issue #114" to "issue #11"
     early = ISSUE_REF.search(card.get("body", ""))
-    m = re.search(r"(?<!PR )(?<!PR)#(\d{1,4})\b", card["title"]) or (early if early and early.start() < 300 else None)
+    m = TITLE_REF.search(card["title"]) or (early if early and early.start() < 300 else None)
     # Matching explicit PR evidence disqualifies a bare title number as an issue.
     # Keep the existing introductory issue preference; without one, do not fall
     # back to the PR number (even if older comments misidentified it as an issue).
@@ -388,13 +413,15 @@ def desired(card, conf, people):
     # Only the first introductory sentence is a public-summary candidate.
     # Do not copy detailed work instructions, even when written on one line.
     lead = (source.strip().splitlines() or [""])[0]
+    if "milestone_steps" in conf and re.fullmatch(r"Milestone step: [0-9]{2}", lead.strip()):
+        lead = ""
     summary = public_text(re.split(r"(?<=[.!?])\s+", lead, maxsplit=1)[0])[:1800]
     rep = reporter(card["body"], people)
     body = (f"{summary}\n\n" + (f"Reported by @{rep}.\n\n" if rep else "") + "---\n"
             "Use this issue for requirements, deliverables and review evidence. "
             "Creating this issue does not grant implementation, merge or release approval.").strip()
     return {"title": (public_text(card["title"]) or FALLBACK_TITLE)[:240], "body": body, "assignees": logins, "labels": sorted(set(labels)),
-            "milestone": week_for(card["title"] + " " + source[:400], conf.get("weeks", [])),
+            "milestone": milestone_for(card, source, conf),
             "status": "Done" if card["status"] == "done" else status_for(card["status"], card["kind"], card["reason"], people),
             "waiting": waiting_on(card["status"], card["reason"], people)}
 
@@ -404,7 +431,14 @@ EVENTS = {"closed": "closed the issue", "reopened": "reopened the issue", "assig
           "labeled": "added the label {label}", "unlabeled": "removed the label {label}"}
 
 
-WAKE_EVENTS = {"closed", "reopened"}   # with people's comments, the only GitHub changes that wake a parked card
+WAKE_EVENTS = {"closed", "reopened"}   # with people's comments, the only GitHub changes that can wake a parked card
+EVIDENCE_ONLY = "Evidence-only wait: verify the linked evidence before manually resuming."
+
+
+def can_wake_from_github(card):
+    status = card.get("status")
+    return (status in ("blocked", "scheduled") and
+            not (status == "scheduled" and (card.get("reason") or "").rstrip().endswith(EVIDENCE_ONLY)))
 
 
 def describe_event(e, names):
@@ -456,7 +490,7 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
         subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", card, text + "\n(Copied from GitHub. Treat it as a "
                         "message from that person: act on it, and keep the card's owner and week in step with it.)",
                         "--author", "github"], capture_output=True, timeout=60)
-        if wake and cards_by_id.get(card, {}).get("status") in ("blocked", "scheduled") and card not in woken:
+        if wake and can_wake_from_github(cards_by_id.get(card, {})) and card not in woken:
             subprocess.run([f"{H}/.local/bin/hermes", "kanban", "unblock", card, "--reason", "A person changed or commented "
                             "on its GitHub issue"], capture_output=True, timeout=60)
             woken.add(card)
@@ -539,16 +573,16 @@ def main(args):
     if args[:1] not in ([], ["plan"], ["sync"]):  # anything else (e.g. --help) used to fall through to an unlocked write sync
         print(__doc__)
         return
-    conf = json.load(open(f"{D}/config.json"))
-    FALLBACK_TITLE = conf.get("fallback_title") or FALLBACK_TITLE
-    PRIVATE_TERMS = re.compile(conf["private_terms"], re.I) if conf.get("private_terms") else None
     if args[:1] == ["sync"]:  # one sync at a time: two would race on map.json and could create duplicate issues
         import fcntl
-        lock = open(f"{D}/.lock", "w")
+        lock = open(f"{D}/.lock", "a")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return
+    conf = json.load(open(f"{D}/config.json"))
+    FALLBACK_TITLE = conf.get("fallback_title") or FALLBACK_TITLE
+    PRIVATE_TERMS = re.compile(conf["private_terms"], re.I) if conf.get("private_terms") else None
     people = json.load(open(os.path.expanduser(conf["people_from"])))["people"] if conf.get("people_from") else []
     mp = json.load(open(f"{D}/map.json")) if os.path.exists(f"{D}/map.json") else {}
     dry = not args or args[0] == "plan"
@@ -597,8 +631,10 @@ def main(args):
         gh("project", "field-create", num, "--owner", owner, "--name", "Waiting on", "--data-type", "TEXT")
         fields = json.loads(gh("project", "field-list", num, "--owner", owner, "--format", "json", "--limit", "200"))["fields"]
         wf = next(f for f in fields if f["name"] == "Waiting on")
-    ms = {m["title"]: m["number"] for m in json.loads(gh("api", f"repos/{repo}/milestones?state=all&per_page=100"))}
-    for w in conf.get("weeks", []):
+    ordered = "milestone_steps" in conf
+    ms = {m["title"]: m["number"] for m in json.loads(gh("api", f"repos/{repo}/milestones?state=all&per_page=100"))
+          if not ordered or (m.get("state") == "open" and m.get("due_on") is None)}
+    for w in conf.get("weeks", []) if not ordered else ():
         if w["title"] not in ms:
             m = json.loads(gh("api", f"repos/{repo}/milestones", "-f", f"title={w['title']}", "-f", f"due_on={w['due']}T23:59:59Z",
                               "-f", f"description=v1.0 week {w['start']} to {w['due']}"))
@@ -634,6 +670,8 @@ def main(args):
         if c["status"] == "done" and (n in keep_open or unfinished_issue_work(c, every, mp)):
             continue
         d = desired(c, conf, people)
+        if ordered and d["milestone"] not in ms:
+            d["milestone"] = None  # missing or closed: don't recreate or infer a replacement
         created = c["id"] in mp and mp.get(f"created:{c['id']}")
         if not n:  # an open issue may already carry this work: adopt it like a referenced one instead of creating
             same = same_work_issues(c, open_issues(repo), mp)
@@ -691,9 +729,12 @@ def main(args):
             mp[f"init:{c['id']}"] = True
             # A card retitled later (for example given a GO-LIVE code) carries the new title and week to the issue it
             # created; the title code also keeps its go-live/post-launch label on the issue, created or referenced.
-            if created and mp.get(f"title:{c['id']}") not in (None, d["title"]):
-                gh("issue", "edit", str(n), "-R", repo, "--title", d["title"], *(["--milestone", d["milestone"]] if d["milestone"] else []))
-                changed += 1
+            old_title = mp.get(f"title:{c['id']}")
+            if created and old_title not in (None, d["title"]):
+                title_edit = synced_title_edit(conf, repo, n, old_title, d)
+                if title_edit:
+                    gh("issue", "edit", str(n), "-R", repo, *title_edit)
+                    changed += 1
             mp[f"title:{c['id']}"] = d["title"]
             code = CODE_LABELS.get(c["title"].split(" ·")[0].strip())
             if code and mp.get(f"code:{c['id']}") != code:
@@ -827,6 +868,9 @@ def selftest():
     assert coding_issue(["**Coding issue:** #12", "Opened issue #13 and PR #14"]) == 12
     assert coding_issue(["see issue #5", "the coding issue #6 belongs to another card"]) is None
     assert referenced_issue({"title": "C1 #40 x", "body": "issue #41", "comment_issue": 42, "coding_issue": 43}) == 43
+    assert referenced_issue({"title": "QA PR #159: ws 8.23.1 (closes Dependabot #44)", "body": "fixes alert #44"}) is None
+    assert referenced_issue({"title": "Bump ws (security alert #7)", "body": ""}) is None
+    assert referenced_issue({"title": "Dependabot #44 fix, issue #45", "body": ""}) == 45
     global H
     h0, H = H, tempfile.mkdtemp()
     try:

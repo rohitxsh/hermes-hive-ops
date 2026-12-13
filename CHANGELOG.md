@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `kanban-github`: a bare `#N` after "Dependabot", "alert" or "advisory" in a card title no longer links an issue;
+  optional `milestone_steps` (an explicit `Milestone step: NN` line in the card body picks an existing open
+  milestone; never creates one), issue titles edited on GitHub are not overwritten, and an "Evidence-only wait"
+  park is not woken by GitHub events. `tools/attention/test_waiting_issues.py` covers `waiting_issue_repos`.
 - `attention`: a card also carries a PR when its own run summaries link it, so a QA "changes requested" round
   wakes an implementer whose comments only said "PR #N" (it slept until its timer).
 - `usage-report`: optional line for a personal account's GitHub Actions minutes (`github_billing_user`), read with that
