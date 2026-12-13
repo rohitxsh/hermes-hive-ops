@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Quota: `deepseek` counts as a pay-per-use provider for `paid_api_fallback`, but only once its sealed key exists
+  (`deepseek_api_key` or `DEEPSEEK_API_KEY`), so enabling paid fallback early doesn't resume work into credential failures.
 - Self-check: flags a sealed credential that a systemd unit loads (`LoadCredentialEncrypted=`) but that is
   missing from `/etc/credstore.encrypted/`; the unit would fail at its next start (a deleted key took a gateway down).
 - `tools/langfuse-digest`: weekly summary of what the official `langfuse` plugin traced (no model call), including

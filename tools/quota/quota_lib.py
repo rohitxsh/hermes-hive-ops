@@ -193,7 +193,24 @@ def caps(home):
     return ALL_MODES or auto_mode(home) or caps_always(home)
 
 
-PAID_API = ("openai-api", "anthropic")   # pay-per-use API keys, no subscription windows
+PAID_API = ("openai-api", "anthropic", "deepseek")   # pay-per-use API keys, no subscription windows
+# A paid provider that needs a sealed key counts only once that key exists, so turning paid fallback on before the
+# key is sealed doesn't resume work straight into "no credentials" failures.
+PAID_KEYS = {"deepseek": ("deepseek_api_key", "DEEPSEEK_API_KEY")}
+_SEALED = {}
+
+
+def paid_usable(provider):
+    name, env = PAID_KEYS.get(provider, (None, None))
+    if not name or os.environ.get(env):
+        return True
+    if name not in _SEALED:
+        try:
+            _SEALED[name] = subprocess.run(["sudo", "-n", "test", "-e", f"/etc/credstore.encrypted/{name}"],
+                                           capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _SEALED[name] = False
+    return _SEALED[name]
 
 
 def paid_ok(home):
@@ -207,7 +224,7 @@ def paid_ok(home):
 
 
 def _paid_ahead(providers, i, paid):
-    return paid and any(p in PAID_API for p in providers[i:])
+    return paid and any(p in PAID_API and paid_usable(p) for p in providers[i:])
 
 
 def cap_providers(home):
@@ -779,6 +796,11 @@ def selftest():
     NO_CAPS = True
     machine_caps({})
     assert run_allowed(c, True, fake({"openai-codex": out5, "claude": w96}))[0] and not wrap_up(c, True, fake({"openai-codex": out5, "claude": w81}))
+    _SEALED["deepseek_api_key"] = False
+    assert not _paid_ahead(["openai-codex", "claude", "deepseek"], 2, True)  # no key sealed yet: stays paused
+    _SEALED["deepseek_api_key"] = True
+    assert _paid_ahead(["openai-codex", "claude", "deepseek"], 2, True) and not _paid_ahead(["openai-codex", "claude", "deepseek"], 2, False)
+    _SEALED.clear()
     print("quota_lib selftest ok")
 
 
