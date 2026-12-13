@@ -6,7 +6,7 @@ set -euo pipefail
 VNC_PASSWORD=$(<"$CREDENTIALS_DIRECTORY/ui_password")
 export VNC_PASSWORD ENABLE_VNC=1 VNC_BIND=0.0.0.0 VNC_RFB_BIND=127.0.0.1 VNC_PORT=5900 NOVNC_PORT=6080
 export CAMOFOX_BIND_HOST=127.0.0.1 CAMOFOX_PORT=9377 CAMOFOX_CRASH_REPORT_ENABLED=false NODE_ENV=production
-export TAB_INACTIVITY_MS=900000                  # matches Hermes browser.inactivity_timeout 900
+export TAB_INACTIVITY_MS=900000                  # Camofox closes idle tabs after 15 min (Hermes ends its own browser session sooner)
 export CAMOFOX_PROFILE_DIR="$HOME/.camofox/profiles"
 umask 077
 cd "$HOME/camofox"
