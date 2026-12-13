@@ -244,6 +244,10 @@ PY
 wc="$HOME/agents/src/workspace-clean/workspace-clean.py"; [ -f "$wc" ] && { g=$(python3 "$wc" --growth 2>/dev/null); [ -z "$g" ] || p+=("$g"); }
 # browser tools, chart export and Flutter tests launch Chrome through hermes-chrome (newest ~/.hermes/tools/chromium-*)
 [ -x "$HOME/.local/bin/hermes-chrome" ] && ! "$HOME/.local/bin/hermes-chrome" --version >/dev/null 2>&1 && p+=("hermes-chrome finds no working Chrome for Testing under ~/.hermes/tools: browser tools, chart PNG export and Flutter web tests fail")
+# sealed credentials a service loads must exist: a deleted one stops that service at its next start
+for n in $(sed -n "s/^LoadCredentialEncrypted=\([^:]*\).*/\1/p" /etc/systemd/system/*.service.d/*.conf 2>/dev/null | sort -u); do
+  sudo -n test -e "/etc/credstore.encrypted/$n" 2>/dev/null || p+=("credential $n is loaded by a systemd unit but /etc/credstore.encrypted/$n is missing: that service fails at its next start; re-seal it or drop it from the unit and its run script")
+done
 # kernel faults: a kswapd oops on 28 Nov left a VM degraded for 27 h (writes never reached disk, systemd hung) unnoticed
 k=$(journalctl -k -b 0 --no-pager -o short-iso 2>/dev/null | grep -E "Oops:|BUG:|general protection fault|blocked for more than|Kernel panic" | head -1 | cut -c1-140)
 [ -n "$k" ] && p+=("kernel fault this boot: $k. The kernel may be degraded and writes may not reach disk: run sync now, then reboot gracefully soon")
