@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Admin rule 05: the admin assistant updates official catalog plugins that the self-check reports behind the pin
+  (no local edits, not in `~/agents/plugin-holds`), then runs the self-check and an idle restart. Hermes's own plugin
+  auto-update stays off.
 - Retired two local patches: `kanban-model-cap` (no card pins a scarce model any more; drop
   `kanban.max_in_progress_per_model`) and `failed-turn-reaction` (cosmetic; its anchor is gone in Hermes v1.0.3, so failed
   turns get Hermes's own reaction again after the next update).
