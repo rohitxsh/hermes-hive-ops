@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `kanban-stats` and rule 61: estimates use agent time (first pick-up to done, minus parks that wait on a person or
+  on model quota) plus a 20% buffer; human approvals and decisions are listed as steps, not added as hours.
+  Created-to-done made agents quote roughly twice the real work time.
 - Quota: `deepseek` counts as a pay-per-use provider for `paid_api_fallback`, but only once its sealed key exists
   (`deepseek_api_key` or `DEEPSEEK_API_KEY`), so enabling paid fallback early doesn't resume work into credential failures.
 - Self-check: flags a sealed credential that a systemd unit loads (`LoadCredentialEncrypted=`) but that is
