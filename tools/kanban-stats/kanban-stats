@@ -29,24 +29,69 @@ def hours(x):
     return f"{x / 60:.0f} min" if x < 3600 else (f"{x / 3600:.1f} h" if x < 72 * 3600 else f"{x / 86400:.1f} d")
 
 
+# Parks that wait on a person or on model quota are not agent work: they're reported apart and left out of "agent time".
+PERSON = re.compile(r"\b(approvals?|approve|sign-?off|decisions?|answers?|repl(y|ies)|human|person|people|owner)\b", re.I)
+NAMED = re.compile(r"(?i:waiting) (?i:on|for) ([A-Z][A-Za-z]+)")
+MACHINE_WORDS = {"PR", "QA", "CI", "GitHub", "Codex", "Claude", "The", "A", "An", "Hosted", "Local", "Independent", "Existing"}
+QUOTA = re.compile(r"\b(quota|usage limit|rate limit|used up|weekly reset|5-hour)\b", re.I)
+
+
+def park_kind(reason):
+    """person | quota | work for a park reason (CI, QA turnaround, coding runs and locks count as work)."""
+    r = re.split(r"[:;.]\s", reason or "", maxsplit=1)[0]   # the opening clause says what it waits for
+    m = NAMED.search(r)
+    if PERSON.search(r) or (m and m.group(1) not in MACHINE_WORDS):
+        return "person"
+    return "quota" if QUOTA.search(r) else "work"
+
+
+def park_time(db, since):
+    """{task: {"person": s, "quota": s}} summed over parks (scheduled/blocked until the next claim, unblock or completion)."""
+    ev = db.execute("""select task_id, kind, created_at, payload from task_events where created_at>=? and kind in
+        ('scheduled','blocked','unblocked','claimed','completed') order by task_id, created_at""", (since - 30 * 86400,)).fetchall()
+    out, open_ = {}, {}
+    for tid, kind, at, payload in ev:
+        if kind in ("scheduled", "blocked"):
+            if tid not in open_:
+                try:
+                    reason = (json.loads(payload or "{}") or {}).get("reason") or ""
+                except (ValueError, AttributeError):
+                    reason = ""
+                open_[tid] = (at, park_kind(reason))
+        elif tid in open_:
+            start, k = open_.pop(tid)
+            if k != "work":
+                out.setdefault(tid, {"person": 0, "quota": 0})[k] += at - start
+    return out
+
+
 def card_stats(db, since):
-    """Per assignee: cards finished in the window, median/p80 ready-to-done time, median run length, QA returns."""
+    """Per assignee: cards finished in the window; created->done, agent time (minus waits on people and quota),
+    waits on people, active run time per card, and QA returns."""
     rows = db.execute("""
         select t.id, t.assignee,
                (select min(created_at) from task_events e where e.task_id=t.id and e.kind='created') c,
                (select max(created_at) from task_events e where e.task_id=t.id and e.kind='completed') d,
-               (select count(*) from task_events e where e.task_id=t.id and e.kind in ('changes_requested','blocked')) back
+               (select count(*) from task_events e where e.task_id=t.id and e.kind in ('changes_requested','blocked')) back,
+               (select min(created_at) from task_events e where e.task_id=t.id and e.kind='claimed') w
         from tasks t where t.status='done'""").fetchall()
+    parks = park_time(db, since)
+    try:
+        active = dict(db.execute("select task_id, sum(ended_at-started_at) from task_runs where ended_at is not null "
+                                 "group by task_id").fetchall())
+    except sqlite3.Error:
+        active = {}
     out = {}
-    for _id, who, c, d, back in rows:
+    for tid, who, c, d, back, w in rows:
         if c is None or d is None or d < since:
             continue
-        s = out.setdefault(who or "?", {"n": 0, "cycle": [], "back": []})
+        s = out.setdefault(who or "?", {"n": 0, "cycle": [], "agent": [], "person": [], "active": [], "back": []})
+        pk = parks.get(tid, {"person": 0, "quota": 0})
         s["n"] += 1; s["cycle"].append(d - c); s["back"].append(back)
-    runs = db.execute("select profile, ended_at-started_at from task_runs where started_at>=? and ended_at is not null",
-                      (since,)).fetchall()
-    for who, dur in runs:
-        out.setdefault(who or "?", {"n": 0, "cycle": [], "back": []}).setdefault("runs", []).append(dur)
+        start = w if w is not None and c <= w <= d else c   # the clock starts when an agent first picks the card up
+        s["agent"].append(max(0, d - start - pk["person"] - pk["quota"])); s["person"].append(pk["person"])
+        if tid in active:
+            s["active"].append(active[tid])
     return out
 
 
@@ -112,15 +157,19 @@ def brief(days, repo):
     now = time.time(); since = now - days * 86400
     db = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True)
     L = [f"# Estimation brief (generated {time.strftime('%d %b %Y %H:%M %Z')}, last {days} days, no model)", "",
-         "Estimate from these numbers, not from guesses. Give a range: likely (median) and worst (p80), then add each "
-         "known dependency: QA rounds, a person's approval, security review, CI, the heavy-test slot, quota resets.", "",
+         "Estimate the agents' work from these numbers, not from guesses: likely (median) to worst (p80) agent time plus a 20% "
+         "buffer. List human approvals and decisions separately; don't add their wait as hours.", "",
          "## Cards finished, by assignee", "",
-         "| Assignee | Cards | Created→done median | p80 | Median run | Median returns (changes/blocks) |", "|---|---|---|---|---|---|"]
+         "Agent time = first pick-up→done minus time parked waiting on a person (approvals, decisions, answers) or on model "
+         "quota. It still includes CI, QA turnaround, coding runs and locks: the agents' own pipeline.", "",
+         "| Assignee | Cards | Agent time median | p80 | Active run time per card | Waits on people (median) | Created→done median | Returns |",
+         "|---|---|---|---|---|---|---|---|"]
     for who, s in sorted(card_stats(db, since).items()):
-        if not s.get("n") and not s.get("runs"):
+        if not s.get("n"):
             continue
-        L.append(f"| {who} | {s['n']} | {hours(pct(s['cycle'], 50))} | {hours(pct(s['cycle'], 80))} | "
-                 f"{hours(pct(s.get('runs', []), 50))} | {pct(s['back'], 50) if s['back'] else '–'} |")
+        L.append(f"| {who} | {s['n']} | {hours(pct(s['agent'], 50))} | {hours(pct(s['agent'], 80))} | "
+                 f"{hours(pct(s['active'], 50))} | {hours(pct(s['person'], 50))} | {hours(pct(s['cycle'], 50))} | "
+                 f"{pct(s['back'], 50) if s['back'] else '–'} |")
     w = waits(db, since)
     L += ["", f"Parked waits (scheduled/blocked until the next run): median {hours(pct(w, 50))}, p80 {hours(pct(w, 80))}, "
           f"n={len(w)}.", ""]
@@ -139,12 +188,14 @@ def brief(days, repo):
           f"- Exclusive locks (one holder at a time; queue behind them): {', '.join(locks) or 'none'}.",
           "- Model quotas (95% of a window is the limit):"] + [f"  - {q}" for q in quota] + [
           "", "## How to estimate", "",
-          "- Ticket: the implementer's median created→done plus one QA round per expected round (median above); add the "
-          "security review when the change touches sign-in, sessions, passwords or data access; add the p80 parked wait "
-          "for every human approval or decision it needs.",
-          "- Feature or module: sum its tickets on the critical path (tickets that must go in order), then divide the "
-          "rest by the cards that can run in parallel (max_in_progress, minus the current queue). Add design and "
-          "architecture approval waits before development starts.",
+          "- Ticket: the agents' own work only. Likely = the implementer's agent-time median plus QA's agent-time median for "
+          "each expected QA round (median above); worst = the p80s; then add a 20% buffer to both. Add the security review "
+          "when the change touches sign-in, sessions, passwords or data access.",
+          "- Don't turn waits on people into hours. Name each human step (an approval, a decision, a sign-off) on its own "
+          "line as \"plus <person>'s <step>\"; the clock for the agents' part restarts when it comes back.",
+          "- Feature or module: sum the agent time of the tickets on the critical path (tickets that must go in order), then "
+          "divide the rest by the cards that can run in parallel (max_in_progress, minus the current queue); add the 20% "
+          "buffer once on the total.",
           "- Say the range (likely–worst), the assumptions and the biggest risk in one line each. Re-estimate and tell "
           "the person when the likely date moves by more than half a day or a new blocker appears."]
     return "\n".join(L) + "\n"
@@ -153,16 +204,24 @@ def brief(days, repo):
 def selftest():
     assert pct([1, 2, 3, 4], 50) == 2 and pct([1, 2, 3, 4, 5], 80) == 4 and pct([], 50) is None
     assert hours(90) == "2 min" and hours(7200) == "2.0 h" and hours(4 * 86400) == "4.0 d" and hours(None) == "–"
+    assert park_kind("Waiting on Sam for the exact release line") == "person"
+    assert park_kind("waiting for the owner's approval") == "person"
+    assert park_kind("Waiting for the automatic GitHub Actions checks for PR #12") == "work"
+    assert park_kind("Waiting for a coding CLI quota reset") == "quota" and park_kind("Waiting for QA verdict") == "work"
+    assert park_kind("Waiting for the automatic GitHub Actions checks for PR #9: confirm QA and merge approval") == "work"
     db = sqlite3.connect(":memory:")
-    db.executescript("""create table tasks(id, assignee, status); create table task_events(task_id, kind, created_at);
-        create table task_runs(profile, started_at, ended_at);
+    db.executescript("""create table tasks(id, assignee, status); create table task_events(task_id, kind, created_at, payload);
+        create table task_runs(task_id, profile, started_at, ended_at);
         insert into tasks values ('a','dev','done'),('b','dev','ready');
-        insert into task_events values ('a','created',0),('a','completed',7200),('a','changes_requested',3600),
-                                       ('b','scheduled',100),('b','unblocked',700);
-        insert into task_runs values ('dev',10,610);""")
+        insert into task_events values ('a','created',0,null),('a','claimed',200,null),('a','changes_requested',3600,null),
+            ('a','blocked',1000,'{"reason": "Waiting on Sam for approval"}'),('a','unblocked',4000,null),
+            ('a','scheduled',5000,'{"reason": "Waiting for the automatic GitHub Actions checks"}'),('a','claimed',5600,null),
+            ('a','completed',7200,null),('b','scheduled',100,'{"reason": "x"}'),('b','unblocked',700,null);
+        insert into task_runs values ('a','dev',10,610),('a','dev',5600,7200);""")
     s = card_stats(db, -1)["dev"]
-    assert s["n"] == 1 and s["cycle"] == [7200] and s["back"] == [1] and s["runs"] == [600]
-    assert waits(db, -1) == [600]
+    assert s["n"] == 1 and s["cycle"] == [7200] and s["person"] == [3000] and s["agent"] == [4000], s
+    assert s["active"] == [2200] and s["back"] == [2], s
+    assert waits(db, -1) == [3000, 600, 600], waits(db, -1)
     print("selftest ok")
 
 
