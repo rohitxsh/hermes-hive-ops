@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Config stays closer to Hermes's defaults: the overlay no longer sets `agent.max_turns` (Hermes default is unlimited),
+  `agent.restart_drain_timeout`, `compression.protect_last_n`, `browser.inactivity_timeout`, the loop-guard thresholds or
+  `prompt_caching.cache_ttl`. The overlay only merges, so on an existing install delete those keys yourself (and
+  `max_concurrent_sessions: 0`, `compression.prepare_ahead`, `delegation.prefix_stagger_seconds` or
+  `updates.pre_update_backup: false` if an older setup left them). Admin rule 05: set a key, patch or plugin only with a
+  reason, and drop it when Hermes covers it.
 - `kanban-github`: a bare `#N` after "Dependabot", "alert" or "advisory" in a card title no longer links an issue;
   optional `milestone_steps` (an explicit `Milestone step: NN` line in the card body picks an existing open
   milestone; never creates one), issue titles edited on GitHub are not overwritten, and an "Evidence-only wait"

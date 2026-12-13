@@ -1,9 +1,8 @@
 # Applied to every profile by apply-overlay.py (deep merge: maps are merged, lists and scalars replaced).
-# Values here are the opinions of this kit; adjust before applying.
+# Values here are the opinions of this kit; adjust before applying. Set a key only when the kit needs it (a feature,
+# a safety boundary, a measured problem): everything else stays on Hermes's defaults, which follow each update.
 agent:
-  max_turns: 500                    # inactivity, not wall-clock, ends a turn; long tasks need room
   reasoning_effort: high
-  restart_drain_timeout: 60
   disabled_toolsets: [browser]      # browser_exec off: the camofox plugin's browser_* tools drive Camofox
 logging:
   max_size_mb: 20                   # default 5 MB x 3 kept about 9 hours of agent.log on a busy team VM
@@ -49,7 +48,6 @@ auxiliary:
       model: claude-haiku-5-5
 compression:
   threshold_tokens: 200000          # fewer compressions means fewer lost skills and less lost context
-  protect_last_n: 8
 display:
   busy_input_mode: queue            # messages sent while an agent works wait for the next turn
   tool_progress_command: true       # /verbose toggles tool lines per chat
@@ -81,19 +79,12 @@ webapp:                             # Desktop workspace in a browser, http://<ho
   port: 9120
 browser:
   cloud_provider: camofox           # see setup/services/run/camofox.run
-  inactivity_timeout: 900
 skills:
   index_desc_limit: 160              # Hermes >= 1.0: agents see 160 characters of each skill's description, not 60, so
                                     # trigger words late in a description still route (+~1k cached tokens per request)
   external_dirs: [~/agents/shared-skills]
 terminal:
-  timeout: 600
-tool_loop_guardrails:
-  warnings_enabled: true
-  hard_stop_enabled: false
-  non_interactive_hard_stop_enabled: true
-  warn_after: {exact_failure: 2, same_tool_failure: 3, idempotent_no_progress: 2}
-  hard_stop_after: {exact_failure: 5, same_tool_failure: 8, idempotent_no_progress: 10}
+  timeout: 600                      # agents run builds and test suites in the foreground; the 180 s default cuts them off
 provider_routing:
   data_collection: deny
 secrets:
@@ -105,8 +96,6 @@ cron:
 stt:
   local:
     model: small                    # local Whisper for voice: small is clearly more accurate than base, ~0.5 GB RAM
-prompt_caching:
-  cache_ttl: auto                   # Hermes >= 1.0: 1h cache for chats people type into, 5m for cards, cron and subagents
 delegation:
   auto_resume: true                 # Hermes >= 1.0: a subagent stopped by a restart or usage limit continues after it
                                     # (same model, at most 2 tries, only while its parent still wants it)
