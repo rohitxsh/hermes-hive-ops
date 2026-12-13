@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""langfuse-digest: weekly summary of the AI calls the official `langfuse` Hermes plugin traced.
+
+No model call. Reads Langfuse's v2 metrics API (works in Langfuse v4 events_only mode) and prints one
+Discord-ready message: model calls, tokens and estimated cost with the change from the week before,
+top profiles (Langfuse environments) by cost, models with p95 latency, failed calls, and tools a profile
+used this week but not in the four weeks before (an early sign of prompt injection or a new habit).
+
+Credentials: HERMES_LANGFUSE_PUBLIC_KEY / _SECRET_KEY / _BASE_URL from the environment, else the
+output of `hermes-sealed-env langfuse`. Run as a no-agent Hermes cron script; `--selftest` checks the
+formatting and the new-tool logic offline.
+"""
+import base64, datetime as dt, json, os, socket, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+DAY = dt.timedelta(days=1)
+
+
+def creds():
+    env = {k: os.environ.get(k, "") for k in ("HERMES_LANGFUSE_PUBLIC_KEY", "HERMES_LANGFUSE_SECRET_KEY", "HERMES_LANGFUSE_BASE_URL")}
+    if not all(env.values()):
+        helper = os.path.expanduser("~/.local/bin/hermes-sealed-env")
+        try:
+            out = subprocess.run([helper, "langfuse"], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        for line in out.splitlines():
+            k, _, v = line.partition("=")
+            if k in env and not env[k]:
+                env[k] = v.strip()
+    return env
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def query(env, body):
+    url = env["HERMES_LANGFUSE_BASE_URL"].rstrip("/") + "/api/public/v2/metrics?query=" + urllib.parse.quote(json.dumps(body))
+    auth = base64.b64encode(f'{env["HERMES_LANGFUSE_PUBLIC_KEY"]}:{env["HERMES_LANGFUSE_SECRET_KEY"]}'.encode()).decode()
+    req = urllib.request.Request(url, headers={"Authorization": "Basic " + auth})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r).get("data") or []
+
+
+def obs(env, start, end, otype, dims, metrics):
+    return query(env, {"view": "observations", "fromTimestamp": iso(start), "toTimestamp": iso(end),
+                       "dimensions": [{"field": d} for d in dims],
+                       "metrics": [{"measure": m, "aggregation": a} for m, a in metrics],
+                       "filters": [{"column": "type", "operator": "=", "value": otype, "type": "string"}]})
+
+
+GEN = [("count", "count"), ("totalCost", "sum"), ("totalTokens", "sum"), ("latency", "p95")]
+
+
+def num(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def plural(n, word):
+    return f"{n:,.0f} {word}" + ("" if round(n) == 1 else "s")
+
+
+def human(n):
+    for unit, size in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= size:
+            return f"{n / size:.1f}{unit}"
+    return f"{n:.0f}"
+
+
+def change(now, before):
+    if before <= 0:
+        return ""
+    pct = (now - before) / before * 100
+    return f" ({'+' if pct >= 0 else ''}{pct:.0f}% vs the week before)"
+
+
+def new_tools(week, base):
+    """[(profile, tool, count)] used this week but not in the baseline weeks; None when there is no baseline yet."""
+    if not base:
+        return None
+    seen = {(r.get("environment"), r.get("name")) for r in base}
+    return sorted(((r.get("environment"), r.get("name"), int(num(r.get("count_count")))) for r in week
+                   if (r.get("environment"), r.get("name")) not in seen), key=lambda x: -x[2])
+
+
+def render(gen, prev, tools_new, base_url, days=7, label=None):
+    label = label or os.environ.get("LANGFUSE_DIGEST_LABEL") or socket.gethostname()
+    calls = sum(num(r.get("count_count")) for r in gen)
+    if not calls:
+        return f"**AI calls, last {days} days ({label}):** none traced. Details: {base_url}"
+    cost = sum(num(r.get("sum_totalCost")) for r in gen)
+    toks = sum(num(r.get("sum_totalTokens")) for r in gen)
+    pcalls = sum(num(r.get("count_count")) for r in prev)
+    pcost = sum(num(r.get("sum_totalCost")) for r in prev)
+    failed = [r for r in gen if r.get("level") == "ERROR"]
+    by_prof, by_model = {}, {}
+    for r in gen:
+        p = by_prof.setdefault(r.get("environment") or "?", [0.0, 0.0, 0.0])
+        p[0] += num(r.get("sum_totalCost")); p[1] += num(r.get("count_count"))
+        p[2] += num(r.get("count_count")) if r.get("level") == "ERROR" else 0
+        m = by_model.setdefault(r.get("providedModelName") or "?", [0.0, 0.0, 0.0])
+        m[0] += num(r.get("count_count")); m[1] += num(r.get("sum_totalCost")); m[2] = max(m[2], num(r.get("p95_latency")))
+    lines = [f"**AI calls, last {days} days ({label})**",
+             f"{plural(calls, 'model call')}{change(calls, pcalls)} · {human(toks)} tokens · est. ${cost:,.2f}{change(cost, pcost)} "
+             "(API prices; subscriptions are flat-rate)", "", "**Top profiles by cost**"]
+    for name, (c, n, f) in sorted(by_prof.items(), key=lambda kv: -kv[1][0])[:6]:
+        lines.append(f"• {name}: ${c:,.2f} · {plural(n, 'call')} · {f / n * 100:.0f}% failed" if n else f"• {name}: ${c:,.2f}")
+    lines += ["", "**Models**"]
+    for name, (n, c, p95) in sorted(by_model.items(), key=lambda kv: -kv[1][0])[:6]:
+        lines.append(f"• {name}: {plural(n, 'call')} · ${c:,.2f} · p95 {p95 / 1000:.1f} s")
+    nfail = sum(num(r.get("count_count")) for r in failed)
+    if nfail:
+        top = max(failed, key=lambda r: num(r.get("count_count")))
+        lines += ["", f"**Failed calls:** {nfail:,.0f} (quota limits, provider errors); most: {top.get('environment')} on "
+                      f"{top.get('providedModelName')} ({num(top.get('count_count')):,.0f})"]
+    if tools_new is None:
+        lines += ["", "**New tool use:** baseline still building (needs a few weeks of traces)."]
+    elif tools_new:
+        lines += ["", "**New tool use** (not seen in the 4 weeks before; check if unexpected):"]
+        lines += [f"• {p} → {t} ({n})" for p, t, n in tools_new[:8]]
+    else:
+        lines += ["", "**New tool use:** none."]
+    lines.append(f"Details: {base_url}")
+    return "\n".join(lines)
+
+
+def main():
+    env = creds()
+    if not all(env.values()):
+        print("langfuse-digest: no Langfuse credentials (HERMES_LANGFUSE_* or hermes-sealed-env langfuse)", file=sys.stderr)
+        return 1
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    try:
+        gen = obs(env, now - 7 * DAY, now, "GENERATION", ["environment", "providedModelName", "level"], GEN)
+        prev = obs(env, now - 14 * DAY, now - 7 * DAY, "GENERATION", ["level"], [("count", "count"), ("totalCost", "sum")])
+        tw = obs(env, now - 7 * DAY, now, "TOOL", ["environment", "name"], [("count", "count")])
+        tb = obs(env, now - 35 * DAY, now - 7 * DAY, "TOOL", ["environment", "name"], [("count", "count")])
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        print(f"langfuse-digest: Langfuse query failed: {e}", file=sys.stderr)
+        return 1
+    print(render(gen, prev, new_tools(tw, tb), env["HERMES_LANGFUSE_BASE_URL"]))
+    return 0
+
+
+def selftest():
+    g = [{"environment": "research", "providedModelName": "m1", "level": "DEFAULT", "count_count": 90, "sum_totalCost": 3.5, "sum_totalTokens": 2e6, "p95_latency": 4200},
+         {"environment": "research", "providedModelName": "m1", "level": "ERROR", "count_count": 10, "sum_totalCost": 0, "sum_totalTokens": 0, "p95_latency": 900},
+         {"environment": "support", "providedModelName": "m2", "level": "DEFAULT", "count_count": 50, "sum_totalCost": 9.0, "sum_totalTokens": 1e6, "p95_latency": 12000}]
+    out = render(g, [{"count_count": 100, "sum_totalCost": 6.25}], [("research", "terminal", 3)], "http://lf", label="box")
+    assert out.startswith("**AI calls, last 7 days (box)**"), out
+    assert "150 model calls (+50% vs the week before)" in out, out
+    assert "est. $12.50 (+100% vs the week before)" in out, out
+    assert out.index("• support: $9.00") < out.index("• research: $3.50"), out
+    assert "• research: $3.50 · 100 calls · 10% failed" in out, out
+    assert "p95 12.0 s" in out and "**Failed calls:** 10" in out and "• research → terminal (3)" in out, out
+    assert new_tools([{"environment": "a", "name": "t", "count_count": 2}], []) is None
+    assert new_tools([{"environment": "a", "name": "t", "count_count": 2}, {"environment": "a", "name": "u", "count_count": 1}],
+                     [{"environment": "a", "name": "t"}]) == [("a", "u", 1)]
+    assert "• m2: 50 calls" in out and plural(1, "call") == "1 call"
+    assert "none traced" in render([], [], None, "http://lf")
+    assert "baseline still building" in render(g, [], None, "http://lf")
+    print("langfuse-digest selftest ok")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        selftest()
+    else:
+        sys.exit(main())

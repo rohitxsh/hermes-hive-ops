@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `tools/langfuse-digest`: weekly summary of what the official `langfuse` plugin traced (no model call), including
+  tools a profile used for the first time, as an early prompt-injection signal. Hermes's default capture mode stores
+  prompt and reply text; set `HERMES_LANGFUSE_CAPTURE=metadata` to keep only sizes, models, tokens, cost and tool names.
 - Admin rule 05: the admin assistant updates official catalog plugins that the self-check reports behind the pin
   (no local edits, not in `~/agents/plugin-holds`), then runs the self-check and an idle restart. Hermes's own plugin
   auto-update stays off.
