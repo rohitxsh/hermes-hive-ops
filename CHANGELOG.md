@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- inbox: readable layout. Greeting with counts; "Do first" (up to 4: bold plain topic, issue link, age, quoted Ask/Why);
+  "Quick decisions" bullets with the reason in small text; review asks in a compact grid; one entry per GitHub issue;
+  no card ids, planning codes or usernames (`display` names in the config); link previews off; messages split between
+  items. Rule 59: park reasons on people carry `Ask:` / `Why:` / `See #<issue>`, which the inbox shows as written.
 - Self-check reports failed systemd units (user and system); expected ones go in `~/agents/failed-ok.txt`.
 - quota: a worker stopped by a usage limit (RateLimitError + "cooldown N s (... provider reset)") marks that provider used
   up in the profile until the provider's reset, so the dispatcher stops restarting it every few minutes; a paid
