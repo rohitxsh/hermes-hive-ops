@@ -107,7 +107,9 @@ def items_from(cards, prs, people, default, focus=None):
         for k in hit or [default]:
             # each person sees the wait that names them, not an earlier wait on someone else
             m = next((m for m in WAIT.finditer(reason) if k in named(m.group(1))), None)
-            out[k].append(dict(item, summary=the_ask(reason[m.start():])) if m else item)
+            mine = dict(item, summary=the_ask(reason[m.start():])) if m else dict(item)
+            mine["others"] = [x for x in hit if x != k]
+            out[k].append(mine)
     for pr in prs or []:
         logins = {a.get("login", "").lower() for a in pr.get("assignees") or []}
         logins |= {(r.get("login") or "").lower() for r in pr.get("reviewRequests") or []}
@@ -153,26 +155,134 @@ def pr_state(pr):
     return {"CHANGES_REQUESTED": "changes requested", "REVIEW_REQUIRED": "review requested"}.get(pr.get("reviewDecision"), "needs a person")
 
 
-ACT_NEXT = 5
+DO_FIRST = 4
+CODE = re.compile(r"^(?:(?:[A-Z][A-Z0-9]*(?:[-–][A-Z0-9]+)*(?: approval tracking| review)?|#\d+)(?:\s*[·/]\s*|\s+)?)+(?:#\d+)?\s*[:·]\s*")
+ISSUE = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/(\d+)")
+REVIEW = re.compile(r"^Do(?:es)? (?:the |these )?(.+?) (?:requirements|screens?|screen set)\b.*\bmatch", re.I)
 
 
-def render(person, items, guild, full):
-    lines = []
+def clean_title(title):
+    """Card title without planning codes ("GO-LIVE · SEC-F05: ", "C12: ", "E20 #113: ") or a "PR #N:" prefix."""
+    t = CODE.sub("", title or "").strip()
+    return (t[0].upper() + t[1:]) if t else (title or "")
+
+
+def the_question(summary):
+    """What the person is asked, in plain words: an explicit "Ask:", else the text after "waiting on <who> for"."""
+    text = re.sub(r"\s+", " ", summary or "").strip()
+    m = re.search(r"\bAsk:\s*(.+?)(?=\s*\bWhy:|$)", text)
+    if m:
+        q = m.group(1)
+    else:
+        q = re.sub(r"^Waiting (?:on|for) .+? for ", "", text, count=1, flags=re.I)
+        q = re.sub(r"^the (?:existing|same|single) (?:question:\s*)?", "", q, flags=re.I)
+        q = re.sub(r"^(#\d+ review|[\w -]{0,40} decision)[:\s]+", "", q)
+    q = re.sub(r"^In the [^:]*?#\d+:\s*", "", q, flags=re.I)       # "in the design thread or issue #473: keep ..."
+    q = re.sub(r"\s*(?:See #\d+\.?|→.*)$", "", q).strip().rstrip(";,. ")
+    q = re.sub(r"\s+on issue #\d+$", "", q)
+    q = re.sub(r"^the ", "", q, flags=re.I)
+    return up(q) if q else text
+
+
+def up(t):
+    return t[:1].upper() + t[1:] if t and not t[:3].isupper() else t
+
+
+def the_why(summary):
+    m = re.search(r"\bWhy:\s*(.+?)(?=\s*\b(?:Ask|See):|$)", re.sub(r"\s+", " ", summary or ""))
+    return m.group(1).strip() if m else None
+
+
+def issue_no(it):
+    m = ISSUE.search(it.get("link") or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?:See|issue|on|PR) #(\d+)", it.get("summary") or "") or re.search(r"#(\d+)", it.get("title") or "")
+    return int(m.group(1)) if m else None
+
+
+def shape(items, person, people, repo_url):
+    """Items as display entries: plain topic, question, reason, link, co-owners; one entry per GitHub issue."""
+    names = {p["key"]: p.get("display") or p.get("name") or p["key"] for p in people}
+    out = {}
     for it in sorted(items, key=lambda i: (i.get("priority", 3), -(i["hours"] or 0))):
-        where = it["link"] or (f"https://discord.com/channels/{guild}/{it['thread']}" if it["thread"] else f"card {it['id']}")
-        age = f" · waiting {fmt_age(it['hours'])}" if it["hours"] else ""
-        flag = "**Needs an owner:** " if it["owner_missing"] else ""
-        lines.append(f"• {flag}{it['title'][:100]}{age}\n  {it['summary']} → {where}")
-    if not lines:
-        return f"<@{person['discord']}> Nothing is waiting on you today." if full else ""
+        n = None if it["id"].startswith("pr") else issue_no(it)
+        q = the_question(it["summary"])
+        rev = REVIEW.match(q)
+        e = {"id": it["id"], "topic": clean_title(it["title"]), "ask": q, "why": the_why(it["summary"]),
+             "hours": it["hours"], "priority": it.get("priority", 3), "missing": it["owner_missing"], "count": 1,
+             "golive": bool(re.search(r"GO-LIVE", it["title"] or "")), "kind": "pr" if it["id"].startswith("pr") else
+             "review" if rev else "decision", "short": up(rev.group(1).replace("-", " ")) if rev else None,
+             "with": [names[k] for k in it.get("others", []) if k in names]}
+        if it["id"].startswith("pr"):
+            e["topic"] = it["title"]
+            e["link"] = f"[PR #{it['id'][2:]}]({it['link']})"
+        elif n and repo_url:
+            e["link"] = f"[#{n}]({repo_url}/issues/{n})"
+        elif it.get("link"):
+            e["link"] = f"[link]({it['link']})"
+        elif it.get("thread"):
+            e["link"] = "[thread](https://discord.com/channels/{guild}/" + it["thread"] + ")"
+        else:
+            e["link"] = ""
+        key = ("issue", n) if n and not it["id"].startswith("pr") else ("item", it["id"])
+        if key in out:
+            out[key]["count"] += 1
+            out[key]["golive"] |= e["golive"]
+        else:
+            out[key] = e
+    return list(out.values())
+
+
+def render(person, items, guild, full, repo_url=None, people=()):
+    entries = shape(items, person, people or [person], repo_url)
+    for e in entries:
+        e["link"] = e["link"].replace("{guild}", str(guild))
+    me = f"<@{person['discord']}>"
+    if not entries:
+        return f"{me} Nothing is waiting on you today." if full else ""
+    order = sorted(entries, key=lambda e: (e["priority"] if e["priority"] < 3 else 3, not e["golive"], -e["count"], -(e["hours"] or 0)))
+    first = order if not full else order[:DO_FIRST]
+    rest = [e for e in order if e not in first]
+
+    def block(i, e):
+        age = f" · {fmt_age(e['hours'])}" if e["hours"] else ""
+        more = f" · answers {e['count']} open items" if e["count"] > 1 else ""
+        flag = "Needs an owner: " if e["missing"] else ""
+        head = f"**{i}. {flag}{e['topic'][:90]}**" + (f" · {e['link']}" if e["link"] else "") + age + more
+        lines = [head, f"> **Ask:** {e['ask']}"] + ([f"> **Why:** {e['why']}"] if e["why"] else [])
+        if e["with"]:
+            lines.append(f"> **With:** {', '.join(e['with'])}")
+        return "\n".join(lines)
+
+    total = sum(e["count"] for e in entries)
     if not full:
-        return f"<@{person['discord']}> **New for you:**\n" + "\n".join(lines)
-    head = (f"<@{person['discord']}> **Waiting on you** ({len(lines)}), most urgent first: PRs ready for you, then the "
-            f"current focus, then the rest by age. Reply in each item's own thread; if it isn't yours, say who should take it.")
-    if len(lines) <= ACT_NEXT:
-        return head + "\n" + "\n".join(lines)
-    return (head + "\n**Act next**\n" + "\n".join(lines[:ACT_NEXT]) + f"\n**Also waiting** ({len(lines) - ACT_NEXT})\n"
-            + "\n".join(lines[ACT_NEXT:]))
+        return f"{me} **New for you** ({len(entries)}):\n\n" + "\n\n".join(block(i + 1, e) for i, e in enumerate(first))
+    shared = [n for e in entries for n in e["with"]]
+    top = max(set(shared), key=shared.count) if shared else None
+    if top and shared.count(top) * 2 >= len(entries):
+        for e in entries:
+            e["with"] = [n for n in e["with"] if n != top]
+    head = (f"{me} Good morning: **{len(entries)} question{'s' if len(entries) != 1 else ''} "
+            f"{'are' if len(entries) != 1 else 'is'} waiting on you**"
+            + (f" ({total} open items)" if total != len(entries) else "")
+            + (f", most shared with {top}" if top and shared.count(top) * 2 >= len(entries) else "")
+            + (f". Start with these {len(first)}." if rest else "."))
+    parts = [head, "### 🔴 Do first"] + [block(i + 1, e) for i, e in enumerate(first)]
+    decisions = [e for e in rest if e["kind"] != "review"]
+    reviews = [e for e in rest if e["kind"] == "review"]
+    if decisions:
+        rows = []
+        for e in decisions:
+            line = f"- **{e['ask'][:200]}**" + (f" {e['link']}" if e["link"] else "") + (f" *(with {', '.join(e['with'])})*" if e["with"] else "")
+            rows.append(line + (f"\n-# {e['why']}" if e["why"] else ""))
+        parts.append("### 🟡 Quick decisions (one answer each)\n" + "\n".join(rows))
+    if reviews:
+        cells = [f"{e['short']} {e['link']}".strip() for e in reviews]
+        parts.append(f"### ⚪ Screen reviews ({len(reviews)})\nDoes each screen set match the intended flow?\n"
+                     + "\n".join("- " + " · ".join(cells[k:k + 2]) for k in range(0, len(cells), 2)))
+    parts.append("-# Reply on the GitHub issue (the agents pick it up there), or here with the issue number.")
+    return "\n\n".join(parts)
 
 
 def fmt_age(h):
@@ -180,12 +290,15 @@ def fmt_age(h):
 
 
 def chunks(text, n=1900):
+    """Messages under Discord's limit, split between items (blank lines) and only then between lines."""
     out, cur = [], ""
-    for line in text.split("\n"):
-        if len(cur) + len(line) + 1 > n:
-            out.append(cur)
-            cur = ""
-        cur += line + "\n"
+    for para in text.split("\n\n"):
+        pieces = [para] if len(para) <= n else para.split("\n")
+        for piece in pieces:
+            if cur and len(cur) + len(piece) + 2 > n:
+                out.append(cur)
+                cur = ""
+            cur += ("\n\n" if cur and piece is para else "\n" if cur else "") + piece
     return [c for c in out + [cur] if c.strip()]
 
 
@@ -223,6 +336,7 @@ def gather(conf):
             allp = json.loads(r.stdout or "[]")
             ph.annotate(repo, allp)
             prs = [dict(p, _wait=ph.pr_wait(p), _ci=ph.ci_state(p)) for p in allp if ph.needs_human(p)]
+    conf["_repo"] = f"https://github.com/{repo}" if repo else None
     out = items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
     out[conf["default"]].extend(admin_requests())
     return out
@@ -254,7 +368,7 @@ def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5):
             continue
         text = re.sub(r"^\[assistant: \w+\]\s*", "", msg)
         out.append({"id": f"iss{cols[0]}", "title": f"Admin request {cols[0]}: {text[:80]}",
-                    "summary": "The assistant can't finish this alone; it needs you (issues list).",
+                    "summary": "Needs you: the assistant can't finish this alone (see the issues list).",
                     "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0})
     return out
 
@@ -268,8 +382,8 @@ def stalled_summary(items, people, default, min_hours=72):
         old = [i for i in items[p["key"]] if (i.get("hours") or 0) >= min_hours]
         if old:
             oldest = max(i["hours"] for i in old)
-            lines.append(f"• {p['name']}: {len(old)} item(s) waiting 3+ days, oldest {fmt_age(oldest)} (see their inbox post)")
-    return ("\n**Stalled on others**\n" + "\n".join(lines)) if lines else ""
+            lines.append(f"- {p.get('display') or p['name']}: {len(old)} item(s) waiting 3+ days, oldest {fmt_age(oldest)} (see their inbox post)")
+    return ("\n\n### Stalled on others\n" + "\n".join(lines)) if lines else ""
 
 
 def setup(conf):
@@ -296,7 +410,8 @@ def setup(conf):
 
 def post(tok, p, text):
     for part in chunks(text):
-        api(tok, "POST", f"/channels/{p['post']}/messages", {"content": part, "allowed_mentions": {"users": [p["discord"]]}})
+        api(tok, "POST", f"/channels/{p['post']}/messages",
+            {"content": part, "flags": 4, "allowed_mentions": {"users": [p["discord"]]}})   # 4: no link previews
 
 
 def save(conf):
@@ -328,7 +443,7 @@ def main(args):
         for p in conf["people"]:
             if not args[1:] or p["key"] in args[1:]:
                 extra = stalled_summary(items, conf["people"], conf["default"]) if p["key"] == conf["default"] else ""
-                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True)}{extra}\n")
+                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True, conf.get('_repo'), conf['people'])}{extra}\n")
         return
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     tok = None
@@ -336,7 +451,7 @@ def main(args):
         mine = items[p["key"]]
         seen = set(state.get(p["key"], []))
         fresh = [i for i in mine if i["id"] not in seen]
-        text = render(p, mine, conf["guild"], True) if cmd == "digest" else render(p, fresh, conf["guild"], False)
+        text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"])
         if cmd == "digest" and p["key"] == conf["default"]:
             text += stalled_summary(items, conf["people"], conf["default"])
         if text and p.get("post") and (cmd == "digest" or (fresh and seen is not None and p["key"] in state)):
@@ -390,8 +505,9 @@ def _selftest_orig():
     assert two["r"][0]["link"] == "https://github.com/o/r/issues/7"
     assert out["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000040"
     assert items_from([{"id": "t_8", "title": "q", "reason": "waiting on devops1 for x (https://discord.com/channels/9/1000000000000000060);"}], [], people, "r")["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000060"
-    txt = render(people[0], out["r"], "9", True)
-    assert txt.startswith("<@1> **Waiting on you** (2)") and "**Needs an owner:**" in txt and "discord.com/channels/9/1000000000000000050" in txt
+    txt = render(people[0], out["r"], "9", True, "https://github.com/o/r", people)
+    assert txt.startswith("<@1> Good morning: **2 questions are waiting on you**") and "Needs an owner: " in txt, txt
+    assert "discord.com/channels/9/1000000000000000050" in txt
     assert render(people[0], [], "9", False) == "" and "Nothing is waiting" in render(people[0], [], "9", True)
     assert all(len(c) <= 1900 for c in chunks("x" * 100 + "\n" + ("y" * 80 + "\n") * 60))
     assert first_sentence("Blocked — needs the four answers: provider, account. More text here.") == "Blocked — needs the four answers:"
@@ -422,9 +538,29 @@ def _selftest_orig():
     assert order == ["pr6", "t_21", "pr7", "t_20", "t_22", "t_23", "t_24"], order
     dep = dict(pr_ok, number=8, title="bump deps", url="u8")
     assert items_from([], [dep], people, "r", r"(?i)login")["r"][0]["priority"] == 2   # green but outside the focus
-    txt = render(people[0], o, "9", True)
-    assert "**Act next**" in txt and "**Also waiting** (2)" in txt and txt.index("PR #6") < txt.index("login journey")
-    assert "(CI still running)" in txt
+    txt = render(people[0], o, "9", True, "https://github.com/o/r", people)
+    assert "### 🔴 Do first" in txt and "### 🟡 Quick decisions" in txt and txt.index("PR #6") < txt.index("Login journey"), txt
+    assert "(CI still running)" in txt and "Start with these 4." in txt
+    # plain wording: no planning codes, the question itself, Why when given, one entry per issue, reviews in a grid
+    assert clean_title("GO-LIVE · SEC-F05: carry verification-code protections") == "Carry verification-code protections"
+    assert clean_title("E20 #113: record fleet-map verdict") == "Record fleet-map verdict"
+    assert clean_title("FND-REVIEW · #31: review remaining profile") == "Review remaining profile"
+    assert clean_title("C7–C10: record money-screen verdict") == "Record money-screen verdict"
+    assert the_question("Waiting on owner1 and devops1 for the existing question: Should calls hide numbers? See #117.") == "Should calls hide numbers?"
+    rv = [{"id": f"t_{n}", "title": f"C{n}: thing {n}", "summary": f"Waiting on owner1 for the existing question: Do the "
+           f"route-{n} screens match the flow? See #{n}.", "hours": 300, "link": None, "thread": None, "owner_missing": False,
+           "priority": 3} for n in (40, 41, 42, 43, 44, 45)]
+    rv += [dict(rv[0], id="t_99"), {"id": "t_50", "title": "E1: price", "summary": "Waiting on owner1 for x. Ask: Can drivers "
+           "change the price? Why: Decides the posting screen. See #50.", "hours": 10, "link": None, "thread": None,
+           "owner_missing": False, "priority": 3, "others": ["a"]}]
+    t2 = render(people[0], rv, "9", True, "https://github.com/o/r", people)
+    assert "answers 2 open items" in t2 and "[#40](https://github.com/o/r/issues/40)" in t2 and "t_" not in t2, t2
+    assert "### ⚪ Screen reviews" in t2 or "Do first" in t2
+    assert "**Can drivers change the price?**" in t2 or "> **Ask:** Can drivers change the price?" in t2
+    assert "Decides the posting screen." in t2 and ("(with A)" in t2 or "**With:** A" in t2), t2
+    assert the_question("Waiting on owner1 for the existing profile-photo scope decision in the original design thread or issue #473: keep setup photo-free.") == "Keep setup photo-free"
+    assert the_question("Waiting on owner1 for the combined scope and design review on issue #518;") == "Combined scope and design review"
+    assert all(len(c) <= 1900 for c in chunks(t2 * 3)) and "\n\n".join(chunks(t2)) == t2
     print("inbox selftest ok")
 
 
