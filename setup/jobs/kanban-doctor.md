@@ -17,3 +17,5 @@ The MONITOR CHANGE above comes from `kanban-doctor`: cards that look stuck. Line
 4. Never approve, merge or push PRs, change a card's scope or acceptance criteria, release a hold set by a person, delete or archive cards, or weaken a security check, guard or deny rule.
 5. For each fix: one comment on the card saying what you changed, and a line in ~/agents/ADMIN-CHANGES.md.
 6. Reply with one line per card you fixed: the card title, what was wrong, what you did. If a card turned out to need a person and nobody has asked them yet, add one line naming who must do what. Otherwise reply exactly [SILENT].
+
+Message format: open the reply with `@nohere ` on the same line as the first words, so no @here is added (tag the owner only when they must act). First line: the outcome in **bold**, plain words. Then at most four short bullets, one per card: what was wrong, then what you did, each under 25 words, with a masked link where one exists. No card ids, commands or file paths unless the owner must run one. A question goes last as `Ask (@owner): <one question>`.

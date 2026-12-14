@@ -305,6 +305,32 @@ def person_wait(reason):
     return not AGENT_WAIT.search(r)
 
 
+def first_sentences(text, n=260):
+    """The opening sentence(s) of a park reason, cut at a word boundary, without a trailing full stop."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    m = re.match(r"(.{20,%d}?[.;])(?:\s|$)" % n, text)
+    out = m.group(1) if m else text
+    if len(out) > n:
+        out = out[:n].rsplit(" ", 1)[0] + "…"
+    return out.rstrip(".;")
+
+
+def waiting_ask(reason):
+    """The "waiting on <who> for <what>" sentence when the reason has one (it says what the person must do), else the
+    reason's opening sentence."""
+    text = re.sub(r"\s+", " ", reason or "").strip()
+    m = re.search(r"\b[Ww]aiting (?:on|for) [^.;]{3,}", text)
+    return first_sentences(m.group(0)[0].upper() + m.group(0)[1:] if m else text)
+
+
+def waiting_alert(t, hours):
+    """A 24-hour person wait, readable at a glance: headline, the ask, the card in small text."""
+    days = f"{hours // 24} days" if hours >= 48 else f"{hours} h"
+    return (f"⏳ **Waiting on a person for {days}** · {clip(t['title'], 120).rstrip('.')}\n"
+            f"> {waiting_ask(t['reason']) or 'See the card for what it needs.'}\n"
+            f"-# {t.get('who') or 'unassigned'} · card `{t['id']}` · answer in the card's thread or unblock it on the board")
+
+
 def waiting_events(sent):
     out = []
     for t in kanban_waiting():
@@ -312,9 +338,7 @@ def waiting_events(sent):
             continue
         if t["since"] and NOW.timestamp() - t["since"] > 86400 and f"kanban:{t['id']}:{t['since']}" not in sent:
             hours = int((NOW.timestamp() - t["since"]) // 3600)
-            out.append((f"kanban:{t['id']}:{t['since']}", f"⏳ Waiting on a person for {hours} h: {t.get('who') or 'unassigned'} blocked `{t['id']}` {clip(t['title'], 160)}. "
-                        f"Why: {clip(t['reason'], 700) or 'see the card'}. Full card: `hermes kanban show {t['id']}`. "
-                        f"Next: answer in the card's thread or unblock it on the board."))
+            out.append((f"kanban:{t['id']}:{t['since']}", waiting_alert(t, hours)))
     for e in approvals_waiting():
         at = e.get("at") or e.get("ts") or 0
         if at and NOW.timestamp() - float(at) > 86400 and f"approval:{e['id']}" not in sent:
@@ -395,7 +419,8 @@ def ci_events(state):
         new, failed = ci_new_failures(runs, last, done)
         if not first:
             for r in failed:
-                out.append((f"ci:{r['databaseId']}", f"❌ CI failed on {slug} `{branch}`: {r['workflowName']} ({r['displayTitle'][:60]}). Next: open {r['url']}"))
+                out.append((f"ci:{r['databaseId']}", f"❌ **CI failed on `{branch}`** · {r['workflowName']}\n"
+                                                      f"-# {slug} · [{clip(r['displayTitle'], 60).rstrip('.')}](<{r['url']}>)"))
         done_map[slug] = sorted((done or set()) | set(new) | {r["databaseId"] for r in runs if r.get("status") == "completed"})[-300:]
         seen[slug] = max([last] + new)
     return out
@@ -1363,7 +1388,9 @@ def check():
     state["sent"] = {k: v for k, v in sent.items() if v >= cutoff}
     save("state.json", state)
     if events:
-        print("\n".join(m for _, m in events[:5]) + (f"\n…and {len(events) - 5} more: run `waiting-on-me`." if len(events) > 5 else ""))
+        # "@nohere" opens the post so a team-notification setting adds no @here: these are notes for the admin channel
+        print("@nohere " + "\n\n".join(m for _, m in events[:5])
+              + (f"\n\n…and {len(events) - 5} more: run `waiting-on-me`." if len(events) > 5 else ""))
 
 
 def caller_profile():
@@ -1505,6 +1532,11 @@ def selftest():
                  "already approved by a person", "approved at abc1234"):
         assert not approval_wait(f"Waiting for hosted checks on PR #5; {held}"), held
     assert approval_wait("Waiting for hosted checks and human merge approval on PR #5; QA carries")
+    wa = waiting_alert({"id": "t_1", "title": "CI-RUNNER: produce the web build.", "who": "team-devops",
+                        "reason": "Waiting on Sam for the settings step: create the build environment. More detail here."}, 30)
+    assert wa.startswith("⏳ **Waiting on a person for 30 h** · CI-RUNNER: produce the web build\n> Waiting on Sam for the settings step"), wa
+    assert waiting_ask("FOCUS HOLD: rollout. Separately waiting on Sam for the key. More.") == "Waiting on Sam for the key"
+    assert ".." not in wa and "hermes kanban show" not in wa and wa.endswith("unblock it on the board")
     qa_reason = "Waiting for the automatic GitHub Actions checks for PR #1188: QA passes it; human merge approval remains separate."
     assert holds_for_approval(qa_reason, "team-dev") and not holds_for_approval(qa_reason, "team-qa")
     assert approval_wait("Waiting for hosted checks on PR #5, then human approval")
