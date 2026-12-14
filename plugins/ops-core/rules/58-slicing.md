@@ -1,5 +1,5 @@
 ---
-profiles: @team
+profiles: @team @coding
 ---
 - Size coding work before development starts (whoever writes or picks up a coding issue):
   - One issue per PR, one clear outcome per issue, with at most 10 numbered acceptance criteria. No umbrella PR collecting several issues, and no artificial fragments that can't be tested alone.
