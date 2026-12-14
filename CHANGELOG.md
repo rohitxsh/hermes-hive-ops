@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: warns when a SOUL is within 5% of `context_file_max_chars`, before Hermes starts dropping the middle of
+  its rules.
 ## 2.1.0 — 2026-12-15
 
 - Quota: a model-specific limit (e.g. Fable/Mythos weekly) no longer triggers caps, wrap-up warnings or the
