@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Issue handler job: don't attempt instruction-file edits in a scheduled run (the write guard needs a person; a blocked
+  try only adds a "File-mutation verifier" warning); verify the text, prepare the branch, ask once.
 - Rule 79: a card must stand alone (a worker cannot read Discord history or attachments; save the text or file and
   give the path).
 - Rule 29: the how-to-reply line on Discord says to start a reply with words, not a tag (a tag-first message
