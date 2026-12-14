@@ -8,4 +8,4 @@ profiles: *
   - Give each question its own block with a blank line before the next: `### Q<n> · <the question in plain words>`, then `**Recommended:** <your answer>`, and when it helps `**Why:** <what the answer unblocks>` and a link.
   - Number them Q1, Q2, … across the whole reply so the person can answer "Q3: yes", and keep the same numbers when you list them again in the same conversation.
   - Ask each question once: when several items wait on the same answer, say how many it settles. No internal ids, codes or file paths.
-  - End with one line on how to reply. A single question needs none of this: just ask it.
+  - End with one line on how to reply. On Discord that line says to start the reply with words, not a tag: a message that opens by tagging people is treated as talk between people and does not reach you. A single question needs none of this: just ask it.
