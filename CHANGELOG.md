@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- hermes-update-notice: one short readable message (headline, a bullet changelog for each stable release newer than the
+  installed one, the release link, one small line with the local-patch risk); the raw GitHub notes are no longer pasted;
+  opens with `@nohere`; `--preview` prints the message even when already announced.
 - attention: 24-hour person-wait and CI-failure alerts read at a glance (bold headline, the ask quoted, card and
   details in small text, masked links, no shell command or double full stop); its post opens with `@nohere` so a
   team-notification setting adds no @here. kanban-doctor job template: message format (bold outcome, up to four short
