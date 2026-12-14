@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- patches/yolo-shared-apply.py: with `HERMES_YOLO_ALLOW_SHARED=1` in `~/.hermes/.env`, `/yolo` may be switched on in
+  shared chats (threads) too; everyone in that chat inherits the bypass, and the admin check still decides who may
+  switch it on. Without the variable nothing changes.
 - attention: a QA card waiting for checks wakes on green results even when its park reason mentions a human approval
   (QA never waits for one; a QA park slept 4 h past green checks).
 - inbox: admin requests show as plain text (no issue id, reporter prefix or planning code) and long titles are cut at a
