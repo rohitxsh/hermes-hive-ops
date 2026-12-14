@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 28: long replies and reviews go out in parts with `discord-send` (short summary with real tags, one message per
+  section, numbered questions with recommended answers) plus one PDF; no `.md` attachments, no tags inside files
+  (Hermes files any reply over 8 Discord messages, where tags notify nobody). Rule 15: `execute_code` scripts state
+  their purpose in a first-line comment. Overlay smart_policy: read-only `execute_code` scripts are routine.
 - inbox: readable layout. Greeting with counts; "Do first" (up to 4: bold plain topic, issue link, age, quoted Ask/Why);
   "Quick decisions" bullets with the reason in small text; review asks in a compact grid; one entry per GitHub issue;
   no card ids, planning codes or usernames (`display` names in the config); link previews off; messages split between
