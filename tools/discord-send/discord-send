@@ -7,6 +7,8 @@ profile (the only one with Discord configured), and the target must be one this 
 its channel directory, a thread or channel any profile has talked in, or a thread a Kanban card notifies.
 
   discord-send --to <channel-or-thread-id> [--file PATH ...] [--message TEXT]   (message from stdin if no --message)
+  discord-send --to ... --message PART1 --message PART2 ...   several messages, delivered in this order, each after
+                                      the one before it is confirmed (files go with the first); for long reviews
   discord-send --to ... --no-wait     queue and return without waiting
   discord-send --to ... --resend      send even if the same message went there in the last 30 minutes
   discord-send --selftest
@@ -18,6 +20,9 @@ worker's scratch folder can disappear afterwards; spool folders older than 14 da
 The same message and files to the same target within 30 minutes are not sent again while the earlier send is queued
 or delivered (a caller whose terminal timed out before the result used to resend, posting twice): it prints the
 earlier delivery and exits 0. A failed earlier send can be repeated.
+No @here is added: the gateway's team-notification setting would put @here on every delivery, so each message
+goes out with Hermes's leading @nohere unless it starts with @here (news for the whole team) or @silent. People tagged
+with <@id> are still notified.
 A message that tags a person or @here must read at a glance (2026-11-30, see readability()): otherwise nothing is sent
 and the reasons are printed, so the agent rewrites it."""
 import datetime as dt
@@ -232,6 +237,12 @@ def cleanup_old():
             os.remove(script)
 
 
+def no_auto_here(msg):
+    """The text as delivered: Hermes's leading @nohere, so the team-notification setting adds no @here, unless the
+    message itself opens with @here, @silent or @nohere."""
+    return msg if re.match(r"\s*@(here|silent|nohere)\b", msg) else "@nohere\n" + msg
+
+
 def main():
     if "--help" in sys.argv or "-h" in sys.argv:
         print(__doc__)
@@ -239,16 +250,20 @@ def main():
     to = (arg_list("--to") or [""])[0].strip()
     if not to.isdigit():
         sys.exit("discord-send: --to must be a Discord channel or thread ID (digits)")
-    msg = (arg_list("--message") or [None])[0]
-    if msg is None:
-        msg = sys.stdin.read() if not sys.stdin.isatty() else ""
+    parts = arg_list("--message")
+    if not parts:
+        parts = [sys.stdin.read() if not sys.stdin.isatty() else ""]
     files = arg_list("--file")
-    if not msg.strip() and not files:
+    if len(parts) > 1 and "--no-wait" in sys.argv:
+        sys.exit("discord-send: several --message parts are sent in order, so --no-wait can't be used with them")
+    if not any(p.strip() for p in parts) and not files:
         sys.exit("discord-send: nothing to send")
-    problems = readability(msg)
-    if problems:
-        sys.exit("discord-send: not sent. People read this between other work and must get it at a glance:\n- "
-                 + "\n- ".join(problems) + "\nRewrite it in this shape and send again:\n" + SHAPE)
+    for i, part in enumerate(parts, 1):
+        problems = readability(part)
+        if problems:
+            sys.exit(f"discord-send: not sent{f' (part {i})' if len(parts) > 1 else ''}. People read this between other "
+                     "work and must get it at a glance:\n- " + "\n- ".join(problems)
+                     + "\nRewrite it in this shape and send again:\n" + SHAPE)
     if to not in known_targets():
         sys.exit(f"discord-send: {to} is not a channel or thread this gateway knows (directory, conversations, "
                  "Kanban notifications); post there once from Discord or ask the admin")
@@ -259,14 +274,24 @@ def main():
             sys.exit(f"discord-send: not a file: {f}")
         if os.path.getsize(f) > MAX_MB * 1024 * 1024:
             sys.exit(f"discord-send: {f} is over {MAX_MB} MB (Discord's upload limit); send a smaller file or a link")
+    cleanup_old()
+    for i, part in enumerate(parts):
+        code = send_one(to, part, files if i == 0 else [], len(parts) > 1 and f"{i + 1}/{len(parts)}")
+        if code:
+            if len(parts) > 1:
+                print(json.dumps({"stopped": f"part {i + 1} of {len(parts)} was not confirmed; later parts not sent"}))
+            sys.exit(code)
+
+
+def send_one(to, msg, files, label=None):
+    """Queue one delivery and wait for it; 0 when the gateway confirms it (or it went out in the last 30 minutes)."""
     fp = fingerprint(to, msg, files)
     prev = None if "--resend" in sys.argv else earlier_send(fp, time.time())
     if prev:
-        print(json.dumps({"delivered": "earlier", "duplicate_of": prev, "to": to,
+        print(json.dumps({"delivered": "earlier", "duplicate_of": prev, "to": to, "part": label or None,
                           "note": "the same message and files went to this target in the last 30 minutes (queued or "
                                   "delivered); not sent again. Use --resend to send it anyway."}))
-        return
-    cleanup_old()
+        return 0
     jid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     spool = os.path.join(SPOOL, jid)
     os.makedirs(spool, mode=0o700)
@@ -291,7 +316,7 @@ def main():
     if pdf_failed:
         msg = msg.rstrip() + f"\n\n(PDF copy could not be made for: {', '.join(pdf_failed)})"
     mfile = os.path.join(spool, "message.txt")
-    open(mfile, "w", encoding="utf-8").write(msg)
+    open(mfile, "w", encoding="utf-8").write(no_auto_here(msg))
     os.makedirs(f"{HOME}/scripts", exist_ok=True)
     script = f"delivery-{jid}.sh"
     open(f"{HOME}/scripts/{script}", "w").write(script_text(mfile, copies))
@@ -306,26 +331,29 @@ def main():
         sys.exit(f"discord-send: could not queue the delivery: {(r.stderr or r.stdout).strip()[-300:]}")
     if "--no-wait" in sys.argv:
         print(json.dumps({"queued": True, "job": name, "to": to, "files": len(copies)}))
-        return
+        return 0
     deadline = time.time() + 240
     while time.time() < deadline:
         time.sleep(10)
         j = job_record(name)
         if j and j.get("last_run_at"):
             ok = j.get("last_status") in ("ok", "success") and not j.get("last_delivery_error")
-            out = {"delivered": ok, "to": to, "files": len(copies), "job": name,
+            out = {"delivered": ok, "to": to, "files": len(copies), "job": name, "part": label or None,
                    "status": j.get("last_status"), "error": (j.get("last_delivery_error") or j.get("last_error") or "")[:300]}
             print(json.dumps(out))
             subprocess.run([HERMES, "cron", "remove", j["id"]], capture_output=True, timeout=60,
                            stdin=subprocess.DEVNULL, env=env)  # one-shot: keep the job list clean
             if ok:
                 os.remove(f"{HOME}/scripts/{script}")
-            sys.exit(0 if ok else 1)
+            return 0 if ok else 1
     print(json.dumps({"delivered": None, "to": to, "job": name, "error": "no result within 4 minutes; check `hermes cron list`"}))
-    sys.exit(2)
+    return 2
 
 
 def selftest():
+    assert no_auto_here("FYI <@1>: done") == "@nohere\nFYI <@1>: done"       # tags still notify; no @here added
+    assert no_auto_here("@here news") == "@here news" and no_auto_here(" @silent x") == " @silent x"
+    assert no_auto_here("@hereby") == "@nohere\n@hereby"
     now = dt.datetime(2026, 11, 13, 12, tzinfo=dt.timezone.utc).timestamp()
     jobs = [{"name": "delivery 20261111-0101-aa from x", "last_run_at": "2026-11-11T01:02:00+00:00"},
             {"name": "delivery 20261113-1100-bb from x", "last_run_at": "2026-11-13T11:00:00+00:00"},

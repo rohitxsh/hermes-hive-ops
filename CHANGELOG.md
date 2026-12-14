@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- discord-send: no automatic @here (each delivery opens with Hermes's `@nohere` unless the message starts with
+  `@here` or `@silent`; the gateway's team-notification setting had put @here on every part of a long review), and
+  several `--message` parts in one call are delivered strictly in order, each after the previous one is confirmed.
+  Rule 28: long reviews use one call with one `--message` per part, questions packed several per part, tags only in
+  the first part, the PDF via `--file` on the same call.
 - Rule 28: long replies and reviews go out in parts with `discord-send` (short summary with real tags, one message per
   section, numbered questions with recommended answers) plus one PDF; no `.md` attachments, no tags inside files
   (Hermes files any reply over 8 Discord messages, where tags notify nobody). Rule 15: `execute_code` scripts state
