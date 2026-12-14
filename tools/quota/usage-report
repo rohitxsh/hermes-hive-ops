@@ -17,6 +17,7 @@ import os
 import subprocess
 import shutil
 import json
+import urllib.request
 from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
@@ -213,6 +214,51 @@ def blacksmith_line(now, max_new=400):
 MODEL_NAMES = {"fable": "Fable/Mythos"}  # the provider bills Mythos 5.2 under the Fable weekly limit
 
 
+DS_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "usage-report" / "deepseek.json"
+DS_LOW = 2.0   # USD: below this the line carries a warning
+
+
+def deepseek_spend(state, balance, today):
+    """(new state, spent today, spent since the last report, topped up by) from the balance trail. A balance that
+    went up was a top-up: it raises the day's baseline instead of showing as negative spend."""
+    st = dict(state or {})
+    last = st.get("last")
+    topup = round(balance - last, 2) if last is not None and balance > last + 0.001 else 0.0
+    if st.get("day") != today:
+        st["day"], st["day_start"] = today, (last if last is not None else balance)
+    st["day_start"] = round(st["day_start"] + topup, 4)
+    since = 0.0 if last is None else max(0.0, round(last + topup - balance, 4))
+    st["last"] = balance
+    return st, max(0.0, round(st["day_start"] - balance, 4)), since, topup
+
+
+def deepseek_line(today):
+    """DeepSeek's prepaid API balance and spend (only where a DeepSeek key is sealed; no model is used)."""
+    key = sealed("deepseek_api_key")
+    if not key:
+        return None
+    try:
+        req = urllib.request.Request("https://api.deepseek.com/user/balance", headers={"Authorization": f"Bearer {key}"})
+        info = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        usd = next(x for x in info.get("balance_infos") or [] if x.get("currency") == "USD")
+        balance = float(usd["total_balance"])
+    except Exception as e:  # report the failure instead of hiding the line
+        return f"- **DeepSeek:** balance unavailable ({type(e).__name__})"
+    try:
+        state = json.loads(DS_STATE.read_text())
+    except (OSError, ValueError):
+        state = None
+    state, today_spent, since, topup = deepseek_spend(state, balance, today)
+    DS_STATE.parent.mkdir(parents=True, exist_ok=True)
+    DS_STATE.write_text(json.dumps(state))
+    line = f"- **DeepSeek (paid per call):** ${balance:.2f} left · spent today ${today_spent:.2f} · since last report ${since:.2f}"
+    if topup:
+        line += f" · topped up ${topup:.2f}"
+    if balance < DS_LOW:
+        line += f"\n- ⚠️ **DeepSeek balance below ${DS_LOW:.0f}:** agents that fall back to it pause when it runs out; top up on platform.deepseek.com."
+    return line
+
+
 def model_windows(windows):
     """(title, label) for each model-scoped window (separate per-model limits, e.g. Fable weekly)."""
     out = []
@@ -242,7 +288,8 @@ def main():
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
         for title, label in model_windows(windows):  # e.g. Fable weekly: Mythos's separate weekly limit
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
-    for extra in (actions_line(), user_actions_line(), blacksmith_line(now)):
+    today = now.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+    for extra in (deepseek_line(today), actions_line(), user_actions_line(), blacksmith_line(now)):
         if extra:
             print(extra)
     full = [name for name, windows in readings
@@ -269,6 +316,14 @@ def selftest():
     assert blacksmith_minutes({**j, "labels": ["ubuntu-latest"]}) == 0.0
     assert blacksmith_minutes({**j, "labels": ["blacksmith-2vcpu-ubuntu-2404-arm"]}) == 1.25
     assert blacksmith_minutes({**j, "completed_at": None}) == 0.0
+    st, t, since, up = deepseek_spend(None, 10.0, "2026-12-14")
+    assert (t, since, up) == (0.0, 0.0, 0.0) and st["day_start"] == 10.0
+    st, t, since, up = deepseek_spend(st, 9.5, "2026-12-14")
+    assert (t, since, up) == (0.5, 0.5, 0.0)
+    st, t, since, up = deepseek_spend(st, 29.5, "2026-12-14")    # a $20 top-up (only the net change is visible)
+    assert (t, since, up) == (0.5, 0.0, 20.0), (t, since, up)
+    st, t, since, up = deepseek_spend(st, 29.25, "2026-12-15")   # a new day starts from the last balance
+    assert (t, since, up) == (0.25, 0.25, 0.0), (t, since, up)
     print("selftest ok")
 
 

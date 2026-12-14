@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- usage-report: a DeepSeek line (prepaid balance, spent today, since the last report, top-ups, a low-balance
+  warning) where a `deepseek_api_key` is sealed; no model is used.
 - discord-send: no automatic @here (each delivery opens with Hermes's `@nohere` unless the message starts with
   `@here` or `@silent`; the gateway's team-notification setting had put @here on every part of a long review), and
   several `--message` parts in one call are delivered strictly in order, each after the previous one is confirmed.
