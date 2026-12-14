@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: a QA card waiting for checks wakes on green results even when its park reason mentions a human approval
+  (QA never waits for one; a QA park slept 4 h past green checks).
+- inbox: admin requests show as plain text (no issue id, reporter prefix or planning code) and long titles are cut at a
+  word boundary.
 - usage-report: shows only the limit windows a provider reports (a plan without a 5-hour window shows just
   its weekly line, no "not reported by provider").
 - usage-report: a DeepSeek line (prepaid balance, spent today, since the last report, top-ups, a low-balance
