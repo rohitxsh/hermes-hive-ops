@@ -16,6 +16,8 @@ Policy (owner's rules, 2026-10-25):
 - A machine can set its own caps in ~/agents/quota-caps.json, e.g. {"five_hour": 95, "weekly": 95, "all_modes": true,
   "wrap_margin": 3}: the percentages work stops at, the wrap-up margin, and with all_modes the caps apply to every
   profile whether auto mode is on or off. ~/agents/quota-no-caps (older switch) turns the caps off: work runs until used up.
+  "track": ["claude"] limits usage handling to the listed providers: any other provider counts as available until it
+  refuses (then FAIL_WINDOW / its own reset applies), so it runs until its real limit with no cap or wrap-up.
 - Before a pause, work gets a wrap-up warning: once the profile is within WRAP_MARGIN points of the point
   where it would pause, `quota-status --gate` says "wrap up" so runs finish their step and save a handoff.
 Nothing here is tied to particular providers: rules follow chain positions (first, second, third).
@@ -47,11 +49,13 @@ FAIL_WINDOW = 3600       # seconds a provider Hermes gave up on in a profile cou
 REJECT_WINDOW = 4 * 3600  # seconds a login that refuses the profile's configured model (e.g. a lapsed plan) counts as used up
 EXHAUSTED = 99.5         # a window at or above this is used up
 ALL_MODES = False        # machine caps apply with auto mode off too (quota-caps.json "all_modes")
+TRACK = None             # providers whose usage is handled (quota-caps.json "track"); None = all readable ones
 
 
 def machine_caps(cfg):
     """Apply a machine's ~/agents/quota-caps.json (see the module doc); quota-no-caps lifts the caps to 'used up'."""
-    global AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES
+    global AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES, TRACK
+    TRACK = tuple(cfg["track"]) if cfg.get("track") else None
     AUTO_CAP = float(cfg.get("five_hour", AUTO_CAP))
     WEEKLY_CAP = float(cfg.get("weekly", WEEKLY_CAP))
     WRAP_MARGIN = float(cfg.get("wrap_margin", WRAP_MARGIN))
@@ -238,6 +242,11 @@ def cap_providers(home):
 
 def _named(provider, names):
     return any(provider == n or (n == "claude" and is_claude(provider)) for n in names)
+
+
+def tracked(provider):
+    """Whether this machine handles the provider's usage at all (quota-caps.json "track")."""
+    return TRACK is None or _named(provider, TRACK)
 
 
 # ---------- usage readers ----------
@@ -610,6 +619,8 @@ def profile_usage(home, getu, now=None, models=None, prober=None):
         if provider in failed:
             until = datetime.datetime.fromtimestamp(failed[provider] + FAIL_WINDOW, datetime.timezone.utc).isoformat()
             return [_window("failing", 100.0, until)]
+        if not tracked(provider):  # untracked: available until it refuses
+            return None
         ws = getu(provider)
         return scope_claude(ws, models) if ws and is_claude(provider) else ws
     return get
@@ -819,6 +830,15 @@ def selftest():
     assert "work pauses at 95%" in wrap_up(c, caps(home), fake({"openai-codex": out5, "claude": w93}))
     assert not run_allowed(c, caps(home), fake({"openai-codex": out5, "claude": w96}))[0]  # stops at 95%
     assert claude_code_allowed(caps(home), fake({"claude": w93}))[0] and not claude_code_allowed(True, fake({"claude": w96}))[0]
+    machine_caps({"five_hour": 95, "weekly": 95, "all_modes": True, "wrap_margin": 3, "track": ["claude"]})
+    assert tracked("claude-subscription-directsdk-experimental") and not tracked("openai-codex")
+    quiet = tempfile.mkdtemp()                                                   # a profile with no refusals logged
+    __import__('atexit').register(__import__('shutil').rmtree, quiet, True)
+    g = profile_usage(quiet, fake({"openai-codex": out5, "claude": w96}), models=[], prober=lambda *x: True)
+    assert g("openai-codex") is None and used_up(g("openai-codex")) == []        # untracked ChatGPT: no handling
+    assert run_allowed(c, caps(home), g)[0]                                      # ChatGPT not refused yet: runs
+    machine_caps({"track": []})
+    assert TRACK is None and tracked("openai-codex")
     NO_CAPS = True
     machine_caps({})
     assert run_allowed(c, True, fake({"openai-codex": out5, "claude": w96}))[0] and not wrap_up(c, True, fake({"openai-codex": out5, "claude": w81}))
