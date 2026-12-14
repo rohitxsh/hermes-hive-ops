@@ -2,7 +2,7 @@
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Hermes Agent v1.0.0](https://img.shields.io/badge/Hermes%20Agent-v1.0.0-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
+[![Hermes Agent v1.0.2](https://img.shields.io/badge/Hermes%20Agent-v1.0.2-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
 
 **An opinionated operations kit for [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It turns a vanilla
 Hermes install into an always-on team of agents on a small Linux VM: several profiles behind one gateway (Discord),

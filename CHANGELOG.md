@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+## 2.1.0 — 2026-12-15
+
 - Quota: a model-specific limit (e.g. Fable/Mythos weekly) no longer triggers caps, wrap-up warnings or the
   near-limit Claude Code check; it counts only once used up.
 - Quota: `track` in quota-caps.json limits usage handling to the listed providers (others run until they refuse);
