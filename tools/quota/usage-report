@@ -259,6 +259,16 @@ def deepseek_line(today):
     return line
 
 
+def shown_labels(windows, labels):
+    """The windows to print: only those the provider reports (a plan without a 5-hour window, such as Claude's
+    higher plans, shows just its weekly line). When nothing is reported at all, one line still says so."""
+    if windows is None:
+        return labels[:1]   # the fetch failed: one "unavailable" line
+    have = {w.get("label") for w in windows}
+    found = [(t, lab) for t, lab in labels if lab in have]
+    return found or labels[-1:]
+
+
 def model_windows(windows):
     """(title, label) for each model-scoped window (separate per-model limits, e.g. Fable weekly)."""
     out = []
@@ -284,7 +294,8 @@ def main():
         has = {w.get("label") for w in windows or []}
         if name == "Codex" and "weekly" not in has and "limit" in has:  # a used-up account reports one "limit" window
             labels = [("limit", "limit")]
-        for title, label in labels:
+        shown = shown_labels(windows, labels)
+        for title, label in shown:
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
         for title, label in model_windows(windows):  # e.g. Fable weekly: Mythos's separate weekly limit
             print(f"- **{name} {title}:** {metric(windows, label, now)}")
@@ -316,6 +327,10 @@ def selftest():
     assert blacksmith_minutes({**j, "labels": ["ubuntu-latest"]}) == 0.0
     assert blacksmith_minutes({**j, "labels": ["blacksmith-2vcpu-ubuntu-2404-arm"]}) == 1.25
     assert blacksmith_minutes({**j, "completed_at": None}) == 0.0
+    claude = [("5h", "5-hour"), ("weekly", "weekly")]
+    assert shown_labels([{"label": "weekly", "used": 3}], claude) == [("weekly", "weekly")]     # no 5-hour window
+    assert shown_labels([{"label": "5-hour"}, {"label": "weekly"}], claude) == claude
+    assert shown_labels([], claude) == [("weekly", "weekly")] and shown_labels(None, claude) == [("5h", "5-hour")]
     st, t, since, up = deepseek_spend(None, 10.0, "2026-12-14")
     assert (t, since, up) == (0.0, 0.0, 0.0) and st["day_start"] == 10.0
     st, t, since, up = deepseek_spend(st, 9.5, "2026-12-14")

@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- usage-report: shows only the limit windows a provider reports (a plan without a 5-hour window shows just
+  its weekly line, no "not reported by provider").
 - usage-report: a DeepSeek line (prepaid balance, spent today, since the last report, top-ups, a low-balance
   warning) where a `deepseek_api_key` is sealed; no model is used.
 - discord-send: no automatic @here (each delivery opens with Hermes's `@nohere` unless the message starts with
