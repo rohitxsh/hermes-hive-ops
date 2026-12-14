@@ -18,7 +18,8 @@ approvals:
   discord_prompt_timeout: 21600     # buttons last as long as the longest request (settled cards retire, Hermes >= 0.22.6)
   smart_policy: >-
     Owner policy: the owner wants to be asked only when a command is really concerning or dangerous. APPROVE routine
-    work without asking: reading files, logs and system state; listing, searching, ps, df, cd, mkdir; creating or
+    work without asking: reading files, logs and system state; execute_code scripts that only read, parse or print
+    local files (documents, PDFs, logs, data) and write nothing outside /tmp; listing, searching, ps, df, cd, mkdir; creating or
     editing files in the user's home (~/agents, ~/work, ~/.hermes config, skills and scripts, keeping a backup of
     configs) and in /tmp; running python, node, bash, git and gh, installing into project or Hermes venvs, and the
     local tools (hermes, quota-status, automode, issues, consult, vault-fill, publish-artifact, my-messages,
