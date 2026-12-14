@@ -396,7 +396,7 @@ def auto_cap(provider, windows):
 def active_index(providers, getu):
     """Index of the first provider in the chain that isn't used up (unknown counts as available)."""
     for i, p in enumerate(providers):
-        if not used_up(getu(p)):
+        if paid_usable(p) and not used_up(getu(p)):
             return i
     return len(providers)
 
@@ -455,6 +455,12 @@ def claude_code_allowed(auto, getu):
     return (False, why) if why else (True, "")
 
 
+# A worker stopped by a usage limit logs a RateLimitError, then the provider's own reset as a cooldown (same session tag):
+# that provider counts as used up in the profile until the reset, so the dispatcher stops restarting it every few minutes.
+_RATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ WARNING \[([^\]]+)\] agent\.conversation_loop: API call failed "
+                   r"\(attempt \d+/\d+\) error_type=RateLimitError .*?provider=(\S+)")
+_RESET = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ INFO \[([^\]]+)\] root: Rate-limit backoff .*?cooldown (\d+) s "
+                    r"\([^)]*provider reset\)")
 _FAIL = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*?(?:Fallback to (\S+) failed|API call failed after \d+ retries\..*\| provider=(\S+))")
 
 
@@ -516,9 +522,21 @@ def recent_failures(home, now=None, prober=None):
     governor passes `probe`) is called at most every PROBE_EVERY per provider; others only read recorded results."""
     now = now or time.time()
     lines = _log_tail(os.path.join(home, "logs", "agent.log"))
-    out, models, billing = {}, None, {}
+    out, models, billing, limited = {}, None, {}, {}
     for line in lines:
-        if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line:
+        if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line \
+                and "Rate-limit backoff" not in line:
+            continue
+        m = _RATE.match(line)
+        if m:
+            limited[m.group(1)] = m.group(2)
+            continue
+        m = _RESET.match(line)
+        if m:
+            p = limited.get(m.group(2))
+            end = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) + min(int(m.group(3)), 7 * 86400)
+            if p and now < end:
+                out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
             continue
         m = _BLOCKED.match(line)
         if m:  # an account-level refusal (billing), whatever model is configured: decided after the scan
@@ -704,6 +722,14 @@ def selftest():
                  f"{stamp},2 ERROR [x] agent.conversation_loop: API call failed after 3 retries. HTTP 429: limit | provider=claude-x model=m\n"
                  "2020-01-01 00:00:00,0 ERROR agent.conversation_loop: API call failed after 3 retries. HTTP 402 | provider=nous model=m\n")
     assert set(recent_failures(home)) == {"openai-codex", "claude-x"}
+    lim = os.path.join(home, "lim"); os.makedirs(os.path.join(lim, "logs"))
+    with open(os.path.join(lim, "logs", "agent.log"), "w") as fh:
+        fh.write(f"{stamp},1 WARNING [s1] agent.conversation_loop: API call failed (attempt 1/3) error_type=RateLimitError "
+                 "thread=T provider=codex-q base_url=u model=m\n"
+                 f"{stamp},2 INFO [s1] root: Rate-limit backoff level 0: cooldown 10800 s (180.0 min, backoff#1, provider reset)\n"
+                 f"{stamp},3 INFO [s2] root: Rate-limit backoff level 0: cooldown 10800 s (180.0 min, backoff#1, provider reset)\n")
+    assert set(recent_failures(lim, time.time() + 2 * 3600)) == {"codex-q"}            # past FAIL_WINDOW, before the reset
+    assert not recent_failures(lim, time.time() + 4 * 3600)                              # reset passed
     two_h = time.time() + 2 * 3600                          # an entitlement refusal outlasts FAIL_WINDOW, for the configured model only
     with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
         fh.write("".join(f"{stamp},3 WARNING [x] agent.fallback_cooldown: Model entitlement rejection: this account is not entitled to "

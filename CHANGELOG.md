@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- quota: a worker stopped by a usage limit (RateLimitError + "cooldown N s (... provider reset)") marks that provider used
+  up in the profile until the provider's reset, so the dispatcher stops restarting it every few minutes; a paid
+  fallback whose key isn't sealed yet is shown as such and never counts as the answering provider.
+- hermes-restart-idle: waits up to 30 min for live Hermes background processes (processes.json) before a restart
+  (a restart killed background prechecks); a reboot also waits for claimed script-only cron runs.
+- agent-worker unit template: SuccessExitStatus=75, so graceful restarts stop showing as unit failures.
 - Rules review: rule 60 caps PR fix rounds at 5, then the owning person decides, with an analysis of the back-and-forth;
   PRs stay drafts until QA passes them and QA marks them ready (rule 87: workflows skip heavy jobs on drafts);
   a failed verdict on a separate QA card completes it and dev opens the next one. Waits on people park instead of block

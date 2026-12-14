@@ -19,7 +19,7 @@ tasks finish and no new ones start; a busy board otherwise never has an idle mom
 live the quota guard writes its own allowlist into the marker instead of the config, so neither undoes the other; a
 marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
 --reboot reboots the whole VM instead (after a kernel oops, which leaves the VM degraded): it also waits for detached
-coding runs (~/.local/state/claude-runs/*.status still RUNNING), writes the dispatch list back, syncs, then reboots.
+coding runs and in-flight script-only cron executions, writes the dispatch list back, syncs, then reboots.
 """
 import argparse
 import datetime
@@ -85,6 +85,26 @@ def kanban_running():
                  "select count(*) from tasks where status = 'running'")
 
 
+BG_WAIT = 1800  # background terminal runs (prechecks, builds) get this long to finish before a restart kills them
+
+
+def background_procs(home=None):
+    """Live Hermes background processes (terminal runs started in the background, every profile): a gateway restart
+    kills them (exit 143), as it did two devops prechecks on 13 Dec."""
+    home = home or HERMES_DIR
+    n = 0
+    for f in [os.path.join(home, "processes.json")] + glob.glob(os.path.join(home, "profiles", "*", "processes.json")):
+        try:
+            entries = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        for e in entries if isinstance(entries, list) else []:
+            pid = e.get("pid") if isinstance(e, dict) else None
+            if isinstance(pid, int) and pid > 1 and os.path.exists(f"/proc/{pid}"):
+                n += 1
+    return n
+
+
 def coding_runs(now, d=None, procs=None):
     """Detached Claude Code / Codex runs still going: a reboot kills them, a gateway restart does not. Counts RUNNING
     status files and live `claude -p` / `codex exec` process trees and takes the larger: on 9 Dec a run started from a
@@ -133,10 +153,13 @@ def live_coding_runs(procs=None):
     return n
 
 
-def cron_busy(now, homes=None):
-    """Agent cron runs in flight (Hermes keeps an admission journal per run) plus enabled agent jobs due within
-    CRON_LEAD s (or up to 60 s overdue). Script-only jobs don't count: an interrupted one just runs again, and
-    the every-minute ones would never leave a gap. None when a jobs file can't be read: unknown is never idle."""
+def cron_busy(now, homes=None, *, include_active_scripts=False):
+    """Count admissions, recent active claims, and agent jobs due within CRON_LEAD s (or 60 s overdue).
+
+    A host reboot kills even restart-safe script workers. Count their active claims for reboots, but do not
+    count script schedules that haven't fired: the every-minute jobs would never leave a gap.
+    An unreadable jobs file or ledger returns None, which never counts as idle.
+    """
     if homes is None:
         homes = [HERMES_DIR] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*"))
     n = 0
@@ -155,11 +178,10 @@ def cron_busy(now, homes=None):
                 nxt = j.get("next_run_at")
                 if nxt and -60 <= datetime.datetime.fromisoformat(nxt).timestamp() - now <= CRON_LEAD:
                     n += 1
-            # Runs the scheduler already claimed (next_run_at moved on) but whose worker hasn't written its
-            # admission journal yet: a restart in that ~15 s gap kills the worker (2026-11-27, cb4c22/35175a).
-            agent_ids = {j.get("id") for j in jobs if not j.get("no_agent")}
+            # The ledger catches claimed runs before any admission journal, and script workers that never write one.
+            active_ids = {j.get("id") for j in jobs if include_active_scripts or not j.get("no_agent")}
             ex = os.path.join(home, "cron", "executions.db")
-            if os.path.exists(ex) and agent_ids:
+            if os.path.exists(ex) and active_ids:
                 con = sqlite3.connect(f"file:{ex}?mode=ro", uri=True, timeout=5)
                 try:
                     rows = con.execute("select job_id, claimed_at from executions "
@@ -167,7 +189,7 @@ def cron_busy(now, homes=None):
                 finally:
                     con.close()
                 for job_id, claimed in rows:
-                    if job_id in agent_ids and now - datetime.datetime.fromisoformat(claimed).timestamp() <= CLAIM_STALE:
+                    if job_id in active_ids and now - datetime.datetime.fromisoformat(claimed).timestamp() <= CLAIM_STALE:
                         n += 1
         except sqlite3.OperationalError as e:
             if "no such table" not in str(e):
@@ -310,6 +332,13 @@ def recover_stale():
 
 def selftest():
     import tempfile
+    with tempfile.TemporaryDirectory() as h:
+        os.makedirs(os.path.join(h, "profiles", "p"))
+        with open(os.path.join(h, "processes.json"), "w") as fh:
+            __import__("json").dump([{"pid": os.getpid()}, {"pid": 2 ** 22 + 7}, "junk"], fh)
+        with open(os.path.join(h, "profiles", "p", "processes.json"), "w") as fh:
+            fh.write("not json")
+        assert background_procs(h) == (1 if os.path.isdir("/proc") else 0)   # live pid only; dead pid, junk, bad file skipped
     with tempfile.TemporaryDirectory() as d:
         for name, body, age in (("a", "RUNNING\n", 0), ("b", "DONE:0\n", 0), ("c", "RUNNING\n", CLAIM_STALE + 60)):
             p = os.path.join(d, name + ".status")
@@ -399,7 +428,7 @@ def selftest_drain():
         with tempfile.TemporaryDirectory() as d:
             pids = iter(range(100, 10 ** 6))
             g.update(DRAIN=os.path.join(d, "drain.json"), log=lambda msg: None, read_dispatch=lambda: cfg["v"],
-                     set_dispatch=setv, live_leases=lambda now: 0, cron_busy=lambda now: 0, last_inbound=lambda: 0,
+                     set_dispatch=setv, live_leases=lambda now: 0, cron_busy=lambda now, **_: 0, last_inbound=lambda: 0,
                      report=lambda text: None, restore_extras=lambda: None, main_pid=lambda: str(next(pids)),
                      systemctl=lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
             time.sleep = lambda s: None
@@ -453,17 +482,19 @@ def main():
     try:
         while True:
             now = time.time()
-            leases, quiet_for, tasks, cron = live_leases(now), now - last_inbound(), kanban_running(), cron_busy(now)
+            leases, quiet_for, tasks = live_leases(now), now - last_inbound(), kanban_running()
+            cron = cron_busy(now, include_active_scripts=a.reboot)
             runs = coding_runs(now) if a.reboot else 0
+            bg = background_procs() if now - start < BG_WAIT else 0   # after BG_WAIT they no longer hold the restart
             if a.dry_run:
-                print(f"turns running: {leases}; Kanban tasks running: {tasks}; agent cron runs in flight or due: {cron}; "
-                      f"last inbound message {quiet_for:.0f} s ago; detached coding runs: {coding_runs(now)}; "
+                print(f"turns running: {leases}; Kanban tasks running: {tasks}; cron runs in flight or due: {cron}; "
+                      f"last inbound message {quiet_for:.0f} s ago; detached coding runs: {coding_runs(now)}; background processes: {background_procs()}; "
                       f"idle: {is_idle(leases, tasks, quiet_for, cron)}  (None = state unreadable, counted as busy)")
                 m = read_marker()
                 if m is not None:
                     print(f"Kanban drain marker: saved {m['saved']}, live: {drain_live(m)}")
                 return
-            if is_idle(leases, tasks, quiet_for, cron) and runs == 0:
+            if is_idle(leases, tasks, quiet_for, cron) and runs == 0 and bg == 0:
                 log(f"idle (no turns running, {quiet_for:.0f} s since the last message): "
                     + ("rebooting" if a.reboot else "restarting"))
                 break
@@ -472,7 +503,7 @@ def main():
                 if draining:
                     log(f"busy ({tasks} Kanban task(s) running): new Kanban claims paused until the restart")
             if now - start >= (a.max_wait_kanban if tasks != 0 or runs else a.max_wait):
-                busy = (f"{leases} turn(s), {tasks} Kanban task(s), {cron} agent cron run(s), {runs} detached coding run(s) "
+                busy = (f"{leases} turn(s), {tasks} Kanban task(s), {cron} cron run(s), {runs} detached coding run(s) "
                         "running or due (None = unreadable)")
                 if a.force:
                     log(f"still busy after {now - start:.0f} s ({busy}): --force, restarting anyway; running turns finish first")
