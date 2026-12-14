@@ -155,6 +155,7 @@ for d in "$H" "$H"/profiles/*; do
   grep -qE 'block your Kanban card with the full PR URL|never end a run without `kanban_complete`, `kanban_block` or|\(waiting for a person, a decision or a quota reset\), block it|block (it|the task) (for|asking) |hermes kanban request-changes' "$d/SOUL.md" 2>/dev/null \
     && p+=("SOUL.md in $d has the superseded 'block to wait' instruction: fix its source (waits use kanban_schedule) and rebuild")
   [ "$sz" -le "${lim:-65280}" ] || p+=("SOUL.md in $d is $sz chars, over its ${lim:-65280}-char limit: runs on smaller-window models drop the middle of the rules (set context_file_max_chars in its config.yaml, or trim)")
+  [ "$sz" -gt "${lim:-65280}" ] || [ $((sz * 100)) -lt $((${lim:-65280} * 95)) ] || p+=("SOUL.md in $d is $sz chars, within 5% of its ${lim:-65280}-char limit: raise context_file_max_chars in its config.yaml (or trim) before it overflows and Hermes drops the middle of the rules")
 done
 # a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
 c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
