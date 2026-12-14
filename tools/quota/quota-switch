@@ -6,6 +6,12 @@ weekly window as the limit instead. For every profile matching ~/.hermes/quota-s
 "threshold": 95}: when the primary provider (model.provider) is at or over the threshold and a later
 subscription provider in fallback_providers is under it, the two swap places (provider and model). When the original
 primary is under the threshold again, they swap back. API-key providers (no usage windows) are never promoted.
+"demote": {"provider": "claude", "threshold": 95, "profiles": ["*"]} (2026-12-15) instead moves one subscription out
+of the way wherever it sits: when its 5-hour or weekly window (model-specific windows aside) is at or over the
+threshold, it goes behind the next provider in the chain (to the end of fallback_providers, or, when it is the primary,
+it swaps with the first fallback), and returns to its place once it is under the threshold again. Only profiles whose
+paid API fallback is on (quota-caps.json paid_api_fallback) are reordered: elsewhere the governor pauses their
+scheduled work instead. Both modes can be configured; an untracked provider is never measured.
 Run by a no-model scheduled job every 5 minutes; prints one line per change (Hermes posts it).
   quota-switch            apply   |   quota-switch --dry-run   |   quota-switch --selftest
 """
@@ -31,7 +37,7 @@ def block(text, key):
     m = re.search(rf"(?m)^{key}:[^\n]*\n", text)
     if not m:
         return None
-    n = re.search(r"(?m)^\S", text[m.end():])
+    n = re.search(r"(?m)^(?![-#])\S", text[m.end():])  # a YAML list may start at column 0
     return m.start(), (m.end() + n.start()) if n else len(text)
 
 
@@ -65,6 +71,65 @@ def swap(text, a, b):
     fb = re.sub(r"(?m)^([ \t]*- provider:[ \t]*)" + re.escape(b[0]) + r"([ \t]*\n[ \t]+model:[ \t]*)" + re.escape(b[1]),
                 lambda m: m.group(1) + a[0] + m.group(2) + a[1], fb, count=1)
     return text[:s] + fb + text[e:]
+
+
+def entries(text):
+    """(start, end, head, chunks, tail) of the fallback_providers block, one text chunk per list item, or None."""
+    r = block(text, "fallback_providers")
+    if not r:
+        return None
+    body = text[r[0]:r[1]]
+    marks = [m.start() for m in re.finditer(r"(?m)^[ \t]*- ", body)]
+    if not marks:
+        return None
+    chunks = [body[a:b] for a, b in zip(marks, marks[1:] + [len(body)])]
+    core = chunks[-1].rstrip("\n") + "\n"
+    tail, chunks[-1] = chunks[-1][len(core):], core
+    return r[0], r[1], body[:marks[0]], chunks, tail
+
+
+def chunk_provider(chunk):
+    m = re.search(r"provider:[ \t]*\"?([^\s\"#]+)", chunk)
+    return m.group(1) if m else None
+
+
+def plain(chunk):
+    """A list item that holds only provider and model, so swapping those two lines moves the whole entry."""
+    keys = re.findall(r"(?m)^[ \t]*-?[ \t]*([A-Za-z_]+):", chunk)
+    return sorted(keys) == ["model", "provider"]
+
+
+def move(text, src, dst):
+    """Move fallback item src to index dst."""
+    s, e, head, chunks, tail = entries(text)
+    chunks.insert(dst, chunks.pop(src))
+    return text[:s] + head + "".join(chunks) + tail + text[e:]
+
+
+def demote(text, is_it, level, threshold, st):
+    """(new_text, new_state, note) or None. ``is_it(provider)``: the demoted provider; ``level``: its peak % or None."""
+    if st:  # back in place once it is under the threshold
+        if level is None or level >= threshold:
+            return None
+        if st["mode"] == "primary":
+            orig = tuple(st["orig"])
+            return (swap(text, primary(text), orig), None, "back in its place") if orig in fallbacks(text) else None
+        ent = entries(text)
+        at = [i for i, c in enumerate(ent[3]) if is_it(chunk_provider(c))] if ent else []
+        return (move(text, at[-1], min(st["index"], len(ent[3]) - 1)), None, "back in its place") if at else None
+    if level is None or level < threshold:
+        return None
+    a = primary(text)
+    ent = entries(text)
+    if is_it(a[0]):
+        if not ent or not plain(ent[3][0]):
+            return None
+        b = fallbacks(text)[0]
+        return swap(text, a, b), {"mode": "primary", "orig": list(a)}, f"{b[1]} put first"
+    at = [i for i, c in enumerate(ent[3]) if is_it(chunk_provider(c))] if ent else []
+    if not at or at[0] == len(ent[3]) - 1:
+        return None  # nothing after it to take over
+    return move(text, at[0], len(ent[3]) - 1), {"mode": "fallback", "index": at[0]}, "moved to the end of the chain"
 
 
 def decide(text, use, threshold, swapped):
@@ -105,6 +170,28 @@ def selftest():
     assert swap(t, d2[1], d2[2]) == cfg
     assert decide(cfg, {"openai-codex": 96.0, "claude-subscription-directsdk-experimental": 99.0}.get, 95, None) is None
     assert decide(cfg, {"openai-codex": 50.0}.get, 95, None) is None
+    # demote: the subscription steps behind the next provider at the threshold, wherever it is, and comes back
+    cl = lambda p: bool(p) and p.startswith("claude-subscription")
+    cfg2 = cfg.replace("last: 2\n", "  - provider: anthropic\n    model: claude-opus-5-5\n    key_env: ANTHROPIC_TOKEN\nlast: 2\n")
+    assert demote(cfg2, cl, 94.0, 95, None) is None and demote(cfg2, cl, None, 95, None) is None
+    t2, st, _ = demote(cfg2, cl, 96.0, 95, None)
+    assert [chunk_provider(c) for c in entries(t2)[3]] == ["openai-api", "anthropic", "claude-subscription-directsdk-experimental"]
+    assert st == {"mode": "fallback", "index": 0} and "key_env: OPENAI_API_KEY" in t2 and "last: 2" in t2
+    assert demote(t2, cl, 96.0, 95, st) is None                                       # still high: stays behind
+    back = demote(t2, cl, 40.0, 95, st)
+    assert back[0] == cfg2 and back[1] is None
+    solo = "model:\n  default: gpt-6.2-sol\n  provider: openai-codex\nfallback_providers:\n" \
+           "  - provider: claude-subscription-directsdk-experimental\n    model: claude-opus-5-5[1m]\nx: 1\n"
+    assert demote(solo, cl, 99.0, 95, None) is None                                     # nothing after it
+    first = ("model:\n  default: \"claude-sonnet-5-5\"   # note\n\n  provider: \"claude-subscription-directsdk-experimental\"\n"
+             "kanban: 1\nfallback_providers:\n- provider: deepseek\n  model: deepseek-flash\nsecrets: 2\n")
+    t3, st3, _ = demote(first, cl, 97.0, 95, None)
+    assert primary(t3) == ("deepseek", "deepseek-flash") and fallbacks(t3) == [("claude-subscription-directsdk-experimental", "claude-sonnet-5-5")]
+    t4 = demote(t3, cl, 10.0, 95, st3)[0]
+    assert primary(t4) == ("claude-subscription-directsdk-experimental", "claude-sonnet-5-5") and fallbacks(t4) == [("deepseek", "deepseek-flash")]
+    import yaml
+    for t in (t2, t3, t4):
+        yaml.safe_load(t)
     print("ok")
 
 
@@ -117,6 +204,7 @@ def main():
         return  # not configured on this machine
     import quota_lib as q
     pats, thr = conf.get("profiles") or [], float(conf.get("threshold", 95))
+    dem = conf.get("demote") or {}
     try:
         state = json.load(open(STATE))
     except (OSError, ValueError):
@@ -125,10 +213,41 @@ def main():
 
     def use(provider):
         if provider not in cache:
-            cache[provider] = peak(q.usage(provider)) if provider and (provider == "openai-codex" or q.is_claude(provider)) else None
+            cache[provider] = peak(q.usage(provider)) if provider and q.tracked(provider) and (
+                provider == "openai-codex" or q.is_claude(provider)) else None
         return cache[provider]
 
+    def level(provider):
+        """Peak of the provider's own windows: a model-specific limit (e.g. Fable weekly) does not move the provider."""
+        ws = [w for w in q.usage(provider) or [] if not w.get("model")] if q.tracked(provider) else []
+        return peak(ws)
+
     dry = "--dry-run" in sys.argv
+    if dem:
+        who, dthr = str(dem.get("provider", "claude")), float(dem.get("threshold", 95))
+        is_it = lambda p: bool(p) and q._named(p, (who,))
+        lv = level("claude" if who == "claude" else who)
+        for name, home in q.profiles():
+            if not any(fnmatch.fnmatch(name, p) for p in dem.get("profiles") or []) or not q.paid_ok(home):
+                continue
+            path = os.path.join(home, "config.yaml")
+            text = open(path).read()
+            key = f"demote:{name}"
+            d = demote(text, is_it, lv, dthr, state.get(key))
+            if not d:
+                continue
+            new, st, note = d
+            import yaml
+            yaml.safe_load(new)  # never write a config that doesn't parse
+            print(f"{'(dry run) ' if dry else ''}{name}: {q.provider_name(who) + ' ' if st and 'first' not in note else ''}"
+                  f"{note} ({q.provider_name(who)} at {lv:.0f}%)")
+            if dry:
+                continue
+            open(path, "w").write(new)
+            if st:
+                state[key] = st
+            else:
+                state.pop(key, None)
     for name, home in q.profiles():
         if not any(fnmatch.fnmatch(name, p) for p in pats):
             continue
