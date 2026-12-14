@@ -249,7 +249,7 @@ def render(person, items, guild, full, repo_url=None, people=()):
         age = f" · {fmt_age(e['hours'])}" if e["hours"] else ""
         more = f" · answers {e['count']} open items" if e["count"] > 1 else ""
         flag = "Needs an owner: " if e["missing"] else ""
-        head = f"**{i}. {flag}{e['topic'][:90]}**" + (f" · {e['link']}" if e["link"] else "") + age + more
+        head = f"**{i}. {flag}{short(e['topic'], 90)}**" + (f" · {e['link']}" if e["link"] else "") + age + more
         lines = [head, f"> **Ask:** {e['ask']}"] + ([f"> **Why:** {e['why']}"] if e["why"] else [])
         if e["with"]:
             lines.append(f"> **With:** {', '.join(e['with'])}")
@@ -283,6 +283,12 @@ def render(person, items, guild, full, repo_url=None, people=()):
                      + "\n".join("- " + " · ".join(cells[k:k + 2]) for k in range(0, len(cells), 2)))
     parts.append("-# Reply on the GitHub issue (the agents pick it up there), or here with the issue number.")
     return "\n\n".join(parts)
+
+
+def short(text, n):
+    """Text cut at a word boundary with an ellipsis, never mid-word."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
 
 
 def fmt_age(h):
@@ -367,7 +373,9 @@ def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5):
         if hours < min_hours:
             continue
         text = re.sub(r"^\[assistant: \w+\]\s*", "", msg)
-        out.append({"id": f"iss{cols[0]}", "title": f"Admin request {cols[0]}: {text[:80]}",
+        text = re.sub(r"^[\w-]+:\s+(?=\S)", "", text, count=1)          # "default: " / "team-devops: " reporter prefix
+        text = re.sub(r"\s*\([A-Z][A-Z0-9_-]{2,}\)", "", text)        # planning codes such as "(DRIFT)"
+        out.append({"id": f"iss{cols[0]}", "title": short(text, 90),
                     "summary": "Needs you: the assistant can't finish this alone (see the issues list).",
                     "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0})
     return out
@@ -558,6 +566,7 @@ def _selftest_orig():
     assert "### ⚪ Screen reviews" in t2 or "Do first" in t2
     assert "**Can drivers change the price?**" in t2 or "> **Ask:** Can drivers change the price?" in t2
     assert "Decides the posting screen." in t2 and ("(with A)" in t2 or "**With:** A" in t2), t2
+    assert short("Team dev-vs-production drift (Supabase and GitHub): 39 findings", 40) == "Team dev-vs-production drift (Supabase…"
     assert the_question("Waiting on owner1 for the existing profile-photo scope decision in the original design thread or issue #473: keep setup photo-free.") == "Keep setup photo-free"
     assert the_question("Waiting on owner1 for the combined scope and design review on issue #518;") == "Combined scope and design review"
     assert all(len(c) <= 1900 for c in chunks(t2 * 3)) and "\n\n".join(chunks(t2)) == t2

@@ -428,6 +428,13 @@ def approval_wait(reason):
     return bool(APPROVAL_WAIT.search(APPROVAL_HELD.sub(" ", reason or "")))
 
 
+def holds_for_approval(reason, who):
+    """A card that waits for a person's approval as well as checks: green checks alone don't wake it. Never a QA card:
+    QA's next step after green checks is its own (pass, mark ready, label), whatever approval its reason mentions
+    (14 Dec: a QA park noting "human merge approval remains separate" slept 4 h past its green checks)."""
+    return approval_wait(reason) and not str(who or "").endswith("-qa")
+
+
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
                      r"|\bCI\b.{0,20}\b(?:finish|complete)"
                      r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
@@ -1252,7 +1259,7 @@ def pr_resume():
         if not (fb or approved) or (approved and used.get(t["id"]) == why):
             # A previously consumed approval must not mask a new hosted result.
             records = ci_finished(prs) if CI_WAIT.search(wait_part(reason)) else []
-            if approval_wait(reason):
+            if holds_for_approval(reason, t.get("who")):
                 # Green checks alone can't move a card that also waits for a person's approval: its approval wake
                 # brings it back. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
                 records = [r for r in records if ": FAILED " in r[0]]
@@ -1498,6 +1505,8 @@ def selftest():
                  "already approved by a person", "approved at abc1234"):
         assert not approval_wait(f"Waiting for hosted checks on PR #5; {held}"), held
     assert approval_wait("Waiting for hosted checks and human merge approval on PR #5; QA carries")
+    qa_reason = "Waiting for the automatic GitHub Actions checks for PR #1188: QA passes it; human merge approval remains separate."
+    assert holds_for_approval(qa_reason, "team-dev") and not holds_for_approval(qa_reason, "team-qa")
     assert approval_wait("Waiting for hosted checks on PR #5, then human approval")
     assert review_keys("t", "o/r#1 approved in review review-event:5,6 at abc1234 qa-passed; o/r#2 merged") == {"t:5", "t:6"}
     assert review_keys("t", "o/r#1 approved in review review-event:exact-head-verified at abc1234") == set()
