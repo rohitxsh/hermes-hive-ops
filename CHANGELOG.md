@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 79: a card must stand alone (a worker cannot read Discord history or attachments; save the text or file and
+  give the path).
 - Rule 29: the how-to-reply line on Discord says to start a reply with words, not a tag (a tag-first message
   does not start the agent, so answers went unread).
 - Issue handler job: run specific checks, not whole wrapper scripts, inside the cron run (lifecycle guard scan budget).
