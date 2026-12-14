@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: 24-hour person-wait and CI-failure alerts read at a glance (bold headline, the ask quoted, card and
+  details in small text, masked links, no shell command or double full stop); its post opens with `@nohere` so a
+  team-notification setting adds no @here. kanban-doctor job template: message format (bold outcome, up to four short
+  bullets, no ids or commands, `@nohere`).
 - patches/yolo-shared-apply.py: with `HERMES_YOLO_ALLOW_SHARED=1` in `~/.hermes/.env`, `/yolo` may be switched on in
   shared chats (threads) too; everyone in that chat inherits the bypass, and the admin check still decides who may
   switch it on. Without the variable nothing changes.
