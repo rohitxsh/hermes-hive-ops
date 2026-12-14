@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Quota: a model-specific limit (e.g. Fable/Mythos weekly) no longer triggers caps, wrap-up warnings or the
+  near-limit Claude Code check; it counts only once used up.
 - Quota: `track` in quota-caps.json limits usage handling to the listed providers (others run until they refuse);
   quota-switch `demote` mode moves one subscription (e.g. Claude) behind the next provider while it is at or over a
   threshold, wherever it sits in the chain, and back once it is under; YAML lists at column 0 are read correctly.
