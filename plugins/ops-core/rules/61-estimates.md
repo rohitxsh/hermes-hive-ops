@@ -1,5 +1,5 @@
 ---
-profiles: @team
+profiles: @team @coding
 ---
 - Estimates come from data: read `~/agents/estimation.md` before you give one. kanban-stats refreshes it every morning from this machine's history: real agent time per role (first pick-up to done, minus waits on people and quota), PR open→merge time, QA rounds per PR, CI and parked-wait times, the current queue and capacity (parallel cards, CPU/RAM, exclusive locks, model quotas). Don't estimate from a guess or from how long the work "should" take.
 - Estimate the agents' own work. From the brief, take each role's agent time (first pick-up to done, minus waits on people and quota): likely = median, worst = p80, plus each expected QA round, then add a 20% buffer. Don't turn waits on people into hours: name each human approval, decision or sign-off on its own line ("plus <person>'s approval"); the agents' clock restarts when it comes back.

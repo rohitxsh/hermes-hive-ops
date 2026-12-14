@@ -1,5 +1,6 @@
 ---
-profiles: *-dev
+profiles: *-dev @coding
+exclude: *-qa *-devops *-architect
 ---
 - Cross-review every code PR by the other model before it goes to QA (or, where there is no QA step, before you merge it). Run it in the PR's worktree in the background, like a coding run, and read the output file when it finishes:
   - Claude Code wrote the code: `codex review --base origin/<default branch> --title "<one line: the issue>" > ~/.local/state/claude-runs/<repo>-pr-<N>-review.txt 2>&1` (Codex defaults to gpt-6.2-sol at high reasoning; Codex CLI 0.167+ refuses a review prompt together with `--base`, so the issue goes in `--title` and the acceptance criteria are checked by QA).

@@ -5,7 +5,8 @@ with the same name replaces the plugin's). Each starts with front matter naming 
 
     ---
     profiles: *            (fnmatch patterns on profile names, space-separated; "default" is ~/.hermes itself;
-                            @pm = a team lead, i.e. a profile X with an X-dev sibling; @team = a lead and its X-* profiles)
+                            @pm = a team lead, i.e. a profile X with an X-dev sibling; @team = a lead and its X-* profiles;
+                            @coding = *-dev *-qa *-devops *-architect plus the names in ~/agents/rules/coding-profiles)
     exclude: random        (optional)
     ---
     - the rule text, as SOUL bullets
@@ -79,7 +80,20 @@ def leads(root: str | None = None) -> set[str]:
     return {n for n in names if f"{n}-dev" in names}
 
 
-def _match(profile: str, pat: str, pms: set[str]) -> bool:
+CODING_ROLES = ("*-dev", "*-qa", "*-devops", "*-architect")
+
+
+def coders(dirs=None) -> set[str]:
+    """Coding profiles outside the X-<role> naming (a solo coding agent), listed in <local rules>/coding-profiles."""
+    try:
+        return set(open(os.path.join((dirs or _rule_dirs())[-1], "coding-profiles"), encoding="utf-8").read().split())
+    except OSError:
+        return set()
+
+
+def _match(profile: str, pat: str, pms: set[str], extra: set[str] = frozenset()) -> bool:
+    if pat == "@coding":
+        return profile in extra or any(fnmatch.fnmatch(profile, r) for r in CODING_ROLES)
     if pat == "@pm":
         return profile in pms
     if pat == "@team":
@@ -87,10 +101,10 @@ def _match(profile: str, pat: str, pms: set[str]) -> bool:
     return fnmatch.fnmatch(profile, pat)
 
 
-def applies(meta: dict, profile: str, pms: set[str] = frozenset()) -> bool:
+def applies(meta: dict, profile: str, pms: set[str] = frozenset(), extra: set[str] = frozenset()) -> bool:
     inc = (meta.get("profiles") or "*").split()
     exc = (meta.get("exclude") or "").split()
-    return any(_match(profile, p, pms) for p in inc) and not any(_match(profile, p, pms) for p in exc)
+    return any(_match(profile, p, pms, extra) for p in inc) and not any(_match(profile, p, pms, extra) for p in exc)
 
 
 def souls(root: str) -> list[tuple[str, str]]:
@@ -99,8 +113,10 @@ def souls(root: str) -> list[tuple[str, str]]:
     return [(n, p) for n, p in found if os.path.exists(p)]
 
 
-def block_for(profile: str, rules, pms: set[str] = frozenset()) -> str:
-    bodies = [body for _, meta, body in rules if applies(meta, profile, pms)]
+def block_for(profile: str, rules, pms: set[str] = frozenset(), extra: set[str] = frozenset()) -> str:
+    # number marker so "see rule 87" in other rules resolves for the agent reading the SOUL
+    bodies = [f"<!-- rule {re.match(r'[0-9]+[a-z]?', name).group(0) if re.match(r'[0-9]', name) else name[:-3]} -->\n{body}"
+              for name, meta, body in rules if applies(meta, profile, pms, extra)]
     return "\n".join([BEGIN, HEADING, ""] + bodies + [END]) if bodies else ""
 
 
@@ -118,10 +134,10 @@ def render(soul: str, block: str) -> str:
 
 def run(action: str, dry: bool = False, root: str | None = None, dirs=None) -> list[str]:
     """apply / check: the SOULs that were (or would be) changed."""
-    rules, changed, pms = load_rules(dirs), [], leads(root)
+    rules, changed, pms, extra = load_rules(dirs), [], leads(root), coders(dirs)
     for profile, path in souls(root or _root()):
         soul = open(path, encoding="utf-8").read()
-        new = render(soul, block_for(profile, rules, pms))
+        new = render(soul, block_for(profile, rules, pms, extra))
         if new == soul:
             continue
         changed.append(profile)
@@ -139,7 +155,7 @@ def _cli_setup(p):
 
 def _cli(args) -> int:
     if args.action == "show":
-        print(block_for(args.profile or "default", load_rules(), leads()) or "(no rules apply)")
+        print(block_for(args.profile or "default", load_rules(), leads(), coders()) or "(no rules apply)")
         return 0
     changed = run(args.action, args.dry_run)
     verb = "would update" if args.action == "check" or args.dry_run else "updated"
@@ -433,6 +449,11 @@ def _selftest():
         pm, tm = {"profiles": "@pm"}, {"profiles": "@team", "exclude": "team-qa"}
         assert [n for n in ("team", "team-dev", "teamx", "solo") if applies(pm, n, pms)] == ["team"]
         assert [n for n in ("team", "team-dev", "team-qa", "teamx", "solo") if applies(tm, n, pms)] == ["team", "team-dev"]
+        with open(f"{local}/coding-profiles", "w", encoding="utf-8") as fh:
+            fh.write("solo\n")
+        cd = {"profiles": "@coding", "exclude": "*-devops"}
+        assert [n for n in ("team", "team-dev", "team-devops", "teamx", "solo") if applies(cd, n, pms, coders(dirs))] == ["team-dev", "solo"]
+        assert coders([plug]) == set()
         w(f"{d}/jobs.json", json.dumps({"jobs": [{"id": "a1", "name": "issue handler"}, {"id": "b2", "name": "kanban doctor"}]}))
         assert doctor_job_id(f"{d}/jobs.json") == "b2" and doctor_job_id(f"{d}/missing.json") is None
         w(f"{root}/profiles/team-qa/auto-mode.json", json.dumps({"enabled": True, "since": "2026-11-03T22:28:12+05:30"}))

@@ -1,5 +1,5 @@
 ---
-profiles: *-dev *-qa *-devops *-architect
+profiles: @coding
 ---
 - Before you start a Claude Code or Codex run, size the work and pass the model and thinking level explicitly (Claude Code: `claude -p … --model <model> --effort <level>`; Codex: `codex exec -m <model> -c model_reasoning_effort=<level> …`). Use only this table, the current model lineup:
   | Size | When | Codex | Claude Code |

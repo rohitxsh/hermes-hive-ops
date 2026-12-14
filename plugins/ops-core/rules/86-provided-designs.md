@@ -1,6 +1,5 @@
 ---
-profiles: *
-exclude: random
+profiles: @team *-design *-dev *-qa @coding
 ---
 ## A person's design screenshots come first (owner, 5 Dec)
 - When a person provides design screenshots or mockups for a screen or flow, build and review it to match them: layout, order, sizes, spacing, colours, wording and components. This applies to design, dev and QA alike and takes priority over our own design rules and defaults (reach and spacing rules, the design system, real-world-use preferences and any other rule that would change what they show).

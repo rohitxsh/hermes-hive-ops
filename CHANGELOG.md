@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rules review: rule 60 caps PR fix rounds at 5, then the owning person decides, with an analysis of the back-and-forth;
+  PRs stay drafts until QA passes them and QA marks them ready (rule 87: workflows skip heavy jobs on drafts);
+  a failed verdict on a separate QA card completes it and dev opens the next one. Waits on people park instead of block
+  (rule 55, sections). New `@coding` group (role globs plus `<local rules>/coding-profiles`) gives solo coding agents
+  the coding rules. Every rendered rule carries a `<!-- rule NN -->` marker. Generic rules (08, 10, 20, 30, 71, 77)
+  now reach every profile; 74 excludes random; 86 is scoped to design/build roles. Sections: no reassign, no
+  duplicate skill/conversation-size bullets, memory vs fact_store routing, one first-line shape.
 - Rule 29 (all profiles): format for scanning (lists for two or more items, numbered steps, tables for items that share fields;
   Hermes renders tables on Discord as bold-label bullet groups).
 - `kanban-stats` and rule 61: estimates use agent time (first pick-up to done, minus parks that wait on a person or
