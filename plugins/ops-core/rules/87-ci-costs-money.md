@@ -5,7 +5,7 @@ profiles: @team @coding
 Paid runners bill per minute, and free allowances run out mid-month. Spend CI only where it catches something a cheaper step can't.
 - **Before you push:** run the relevant checks locally first. Keep the PR a draft while you work and through QA rounds; QA marks it ready when it passes (review-rounds rule), which starts the full suite once. Push fix-ups together, not one commit at a time: every push to a ready PR re-runs the whole suite.
 - **When a run fails:** read the failure before re-running. Re-run only for a runner or network fault, once. Never re-run to "see if it passes".
-- **Manual runs:** dispatch manual builds, deploys or full suites only when the card needs their result.
+- **Manual runs:** dispatch manual builds, deploys or full suites only when the card needs their result. Never dispatch PR checks by hand (`workflow_dispatch`) to test a draft: run them locally.
 - **When you add or change a workflow:**
   - trigger only on the paths it checks;
   - skip heavy jobs on draft PRs (`if: github.event.pull_request.draft == false`, with `ready_for_review` in the `pull_request` types);

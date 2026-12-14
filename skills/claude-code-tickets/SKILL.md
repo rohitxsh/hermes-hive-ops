@@ -20,7 +20,7 @@ After you and the user agree on a plan, create one GitHub issue per coding task,
 - **Out of scope:** what not to touch.
 - `Depends on #N` lines where order matters.
 
-If your SOUL names a GitHub Project board, add each ticket to it (`gh project item-add <number> --owner example --url <issue-url>`) and keep its Status current as the ticket moves. Label each new ticket `ready`. The labels are `ready`, `in-progress`, `review` and `blocked`; create any that are missing once with `gh label create`. Tell the user how many tickets were created and in what order they will run, with links.
+If your SOUL names a GitHub Project board and the repo has no auto-add workflow, add each ticket to it (`gh project item-add <number> --owner example --url <issue-url>`) and keep its Status current as the ticket moves. Label each new ticket `ready`. The labels are `ready`, `in-progress`, `review` and `blocked`; create any that are missing once with `gh label create`. Tell the user how many tickets were created and in what order they will run, with links.
 
 ## 2. Hand off one ticket at a time
 
@@ -70,7 +70,7 @@ When the run finishes, read the JSON: `is_error`, `result` (Claude Code's summar
 4. **If not:** send concrete feedback to the same Claude Code session, again in the background with `notify_on_complete`:
    `cd <worktree> && claude -r <session_id> -p "<what is wrong and what to change>" --dangerously-skip-permissions --max-turns 100 --output-format json > ~/.local/state/claude-runs/<repo>-issue-N-r<k>.json 2>&1`
    Codex: `cd <worktree> && codex exec resume <session_id> --dangerously-bypass-approvals-and-sandbox --json -o ~/.local/state/claude-runs/<repo>-issue-N-r<k>.summary.txt "<what is wrong and what to change>" > ~/.local/state/claude-runs/<repo>-issue-N-r<k>.jsonl 2>&1`
-   Allow at most 2 rework rounds. After that, label it `blocked`, comment on the issue with what is still wrong, tell the user, and move on to the next ticket.
+   Rework rounds follow your SOUL's review-rounds rule: up to 5; after that, comment on the issue with what is still wrong and why it took that many rounds, ask the person who owns the work whether to continue, split or stop, and move on to the next ticket.
 
 Merging follows your SOUL. **If your SOUL defines a review pipeline** (for example qa and the user's sign-off before any merge), stop at step 2 instead: hand the PR on as your SOUL says, and merge only when it allows. Anything that would deploy, publish or reach outside the repo still needs the user's OK.
 
