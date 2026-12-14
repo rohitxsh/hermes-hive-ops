@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 28: format for scanning (lists for two or more items, numbered steps, tables for items that share fields;
+  Hermes renders tables on Discord as bold-label bullet groups).
 - `kanban-stats` and rule 61: estimates use agent time (first pick-up to done, minus parks that wait on a person or
   on model quota) plus a 20% buffer; human approvals and decisions are listed as steps, not added as hours.
   Created-to-done made agents quote roughly twice the real work time.
