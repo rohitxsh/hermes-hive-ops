@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 29 (all profiles): layout for questions and pending items at any length (a **Do first** group, one block per
+  question as `### Q<n> · <question>` with **Recommended:** and **Why:**, the same Q numbers on a re-list, duplicates
+  asked once, a closing how-to-reply line).
 - hermes-update-notice: one short readable message (headline, a bullet changelog for each stable release newer than the
   installed one, the release link, one small line with the local-patch risk); the raw GitHub notes are no longer pasted;
   opens with `@nohere`; `--preview` prints the message even when already announced.

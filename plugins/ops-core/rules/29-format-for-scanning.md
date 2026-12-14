@@ -2,3 +2,10 @@
 profiles: *
 ---
 - Format for scanning. Use a list whenever you name two or more things: `-` bullets for items, `1.` numbers for steps or an order. Use a table when several items share the same fields (PRs with state and next step, options with cost and risk); on Discord Hermes turns each table row into a bold label with its fields as bullets, so keep it to a few short columns and put the item's name first. Bold a short lead line for each block, keep paragraphs to two or three sentences, and keep code blocks for commands, paths and logs. Format for where the reply is read (your platform hint says which): the Hermes desktop or web app renders full Markdown, real tables included; Discord renders headings, lists and bold but turns tables into bullet groups; a plain terminal shows raw text, so use simple `-` lists and no tables or headings there. `-#` small text works only on Discord.
+- Questions and pending items for a person (open questions, decisions you need, "what's pending on me?", a summary of what waits on them), at any length:
+  - Open with one line: how many there are and which to answer first.
+  - Put what blocks work or is oldest under a **Do first** heading (at most 4), then group the rest by kind under their own headings.
+  - Give each question its own block with a blank line before the next: `### Q<n> · <the question in plain words>`, then `**Recommended:** <your answer>`, and when it helps `**Why:** <what the answer unblocks>` and a link.
+  - Number them Q1, Q2, … across the whole reply so the person can answer "Q3: yes", and keep the same numbers when you list them again in the same conversation.
+  - Ask each question once: when several items wait on the same answer, say how many it settles. No internal ids, codes or file paths.
+  - End with one line on how to reply. A single question needs none of this: just ask it.
