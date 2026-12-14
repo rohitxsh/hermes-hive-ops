@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check reports failed systemd units (user and system); expected ones go in `~/agents/failed-ok.txt`.
 - quota: a worker stopped by a usage limit (RateLimitError + "cooldown N s (... provider reset)") marks that provider used
   up in the profile until the provider's reset, so the dispatcher stops restarting it every few minutes; a paid
   fallback whose key isn't sealed yet is shown as such and never counts as the answering provider.

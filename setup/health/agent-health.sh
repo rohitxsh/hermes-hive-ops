@@ -13,6 +13,13 @@ if systemctl list-unit-files 'agent-worker@.service' >/dev/null 2>&1 && systemct
     [ "$u" = hermes ] || systemctl is-active -q "agent-worker@$u" || p+=("agent-worker@$u is $(systemctl is-active "agent-worker@$u") (enabled service not running)")
   done
 fi
+# failed systemd units, user and system: a timer whose service keeps failing is otherwise silent (a runner-tier
+# timer failed every 5 minutes unnoticed, 14 Dec). Expected ones go in ~/agents/failed-ok.txt: unit name, then why.
+fok=$(grep -v '^#' "$HOME/agents/failed-ok.txt" 2>/dev/null | awk '{print $1}')
+for u in $( { XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user --failed --no-legend --plain 2>/dev/null
+              systemctl --failed --no-legend --plain 2>/dev/null; } | awk '{print $1}'); do
+  grep -qxF "$u" <<<"$fok" || p+=("systemd unit $u has failed (see its journal): fix it, or list it in ~/agents/failed-ok.txt with the reason")
+done
 # coding CLIs still logged in (the fallback coding CLI fails silently otherwise)
 for c in claude codex; do  # a link left dangling (an npm prune removed the package) used to skip the check silently
   [ -L "$HOME/.local/bin/$c" ] && [ ! -e "$HOME/.local/bin/$c" ] && p+=("$c CLI link is broken (package removed?): reinstall it, e.g. setup/devtools/install-devtools.sh $c")
