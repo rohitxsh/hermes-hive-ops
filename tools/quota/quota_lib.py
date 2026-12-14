@@ -383,6 +383,11 @@ def pauser():
     return "work pauses" if ALL_MODES else "auto mode pauses"
 
 
+def own(windows):
+    """The provider's own windows: a model-specific limit (e.g. Fable weekly) only counts once it is used up."""
+    return [w for w in windows or [] if not w.get("model")]
+
+
 def five_hour(windows):
     return next((w for w in windows or [] if w["label"] == "5-hour"), None)
 
@@ -395,7 +400,7 @@ def auto_cap(provider, windows):
     if w and w["used"] >= AUTO_CAP:
         return (f"{provider_name(provider)}'s 5-hour window is at {w['used']:.0f}% (auto-mode cap {AUTO_CAP:.0f}%), "
                 f"resets {local_time(w['resets_at'])}")
-    for w in windows or []:
+    for w in own(windows):
         if w["label"].endswith("weekly") and w["used"] >= WEEKLY_CAP:
             return (f"{provider_name(provider)}'s {w['label']} limit is at {w['used']:.0f}% (auto-mode cap {WEEKLY_CAP:.0f}%), "
                     f"resets {local_time(w['resets_at'])}")
@@ -457,7 +462,7 @@ def claude_code_allowed(auto, getu):
     if used_up(windows):
         return False, f"Claude is used up ({describe(windows)})"
     why = auto_cap("claude", windows) if auto else ""
-    near = [w for w in windows or [] if w["used"] >= EXHAUSTED - WRAP_MARGIN]
+    near = [w for w in own(windows) if w["used"] >= EXHAUSTED - WRAP_MARGIN]
     if not why and near:  # a run started this close to the limit would likely be cut off mid-way
         why = (f"Claude's {near[0]['label']} limit is at {near[0]['used']:.0f}%, too close to the limit to start a run, "
                f"resets {local_time(near[0]['resets_at'])}")
@@ -640,7 +645,7 @@ def wrap_up(providers, auto, getu, capped=(), paid=False):
             w = five_hour(ws)
             if w and w["used"] >= AUTO_CAP - WRAP_MARGIN:
                 return f"{provider_name(provider)}'s 5-hour window is at {w['used']:.0f}% (this profile pauses at {AUTO_CAP:.0f}%)"
-            w = next((w for w in ws if w["label"].endswith("weekly") and w["used"] >= WEEKLY_CAP - WRAP_MARGIN), None)
+            w = next((w for w in own(ws) if w["label"].endswith("weekly") and w["used"] >= WEEKLY_CAP - WRAP_MARGIN), None)
             if w:
                 return f"{provider_name(provider)}'s {w['label']} limit is at {w['used']:.0f}% (this profile pauses at {WEEKLY_CAP:.0f}%)"
 
@@ -651,9 +656,9 @@ def wrap_up(providers, auto, getu, capped=(), paid=False):
             w = five_hour(ws)
             if w and w["used"] >= AUTO_CAP - WRAP_MARGIN:
                 return f"{name}'s 5-hour window is at {w['used']:.0f}% ({pauser()} at {AUTO_CAP:.0f}%)"
-            w = next((w for w in ws if w["label"].endswith("weekly") and w["used"] >= WEEKLY_CAP - WRAP_MARGIN), None)
+            w = next((w for w in own(ws) if w["label"].endswith("weekly") and w["used"] >= WEEKLY_CAP - WRAP_MARGIN), None)
             return f"{name}'s {w['label']} limit is at {w['used']:.0f}% ({pauser()} at {WEEKLY_CAP:.0f}%)" if w else ""
-        w = next((w for w in ws if w["used"] >= EXHAUSTED - WRAP_MARGIN), None)
+        w = next((w for w in own(ws) if w["used"] >= EXHAUSTED - WRAP_MARGIN), None)
         return f"{name}'s {w['label']} limit is at {w['used']:.0f}%" if w else ""
 
     if i == last:
@@ -837,6 +842,11 @@ def selftest():
     g = profile_usage(quiet, fake({"openai-codex": out5, "claude": w96}), models=[], prober=lambda *x: True)
     assert g("openai-codex") is None and used_up(g("openai-codex")) == []        # untracked ChatGPT: no handling
     assert run_allowed(c, caps(home), g)[0]                                      # ChatGPT not refused yet: runs
+    fable97 = [_window("weekly", 50, None), dict(_window("Fable weekly", 97, None), model="fable")]
+    assert not auto_cap("claude", fable97) and claude_code_allowed(True, fake({"claude": fable97}))[0]  # model limit: runs to 100%
+    assert not wrap_up(c, True, fake({"openai-codex": out5, "claude": fable97}))
+    fable100 = [_window("weekly", 50, None), dict(_window("Fable weekly", 100, None), model="fable")]
+    assert not claude_code_allowed(False, fake({"claude": fable100}))[0]                              # used up: stops
     machine_caps({"track": []})
     assert TRACK is None and tracked("openai-codex")
     NO_CAPS = True
