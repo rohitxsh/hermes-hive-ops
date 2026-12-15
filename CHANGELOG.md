@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: a parked card whose wait names other Kanban cards (`t_…`) is woken once when every one of them is done or
+  archived, unless it waits on a person; a card that parked just after the card it waited for had closed stayed
+  asleep for days.
 - hermes-restart-idle: the short wait after a Kanban drain counts from when tasks and coding runs last cleared (it
   gave up at once on a passing cron run); Hermes's own Claude-subscription model transport no longer counts as a
   detached coding run. `test_max_wait.py`.

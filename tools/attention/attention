@@ -1008,6 +1008,28 @@ def finished_runs(reason, since, folder=None):
     return out
 
 
+CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
+ROLE_WAIT = re.compile(r"\bwaiting (?:on|for) (?:the )?(?:[a-z]+-)?(?:dev|devops|qa|pm|architect|architecture|design|growth|ops|"
+                       r"admin|assistant)\b", re.I)
+
+
+def finished_cards(conn, tid, reason):
+    """[(card, status)] for the other Kanban cards a park waits on, once every one of them is done or archived; [] while
+    any is open, or when the wait is on a person (their answer, not the card, is what it needs). A card that parked
+    just after the card it waited for had finished sat idle for 3.5 days with nothing to wake it (15 Dec)."""
+    w = wait_part(reason or "")
+    if PERSON_WAIT.search(w.lower()) and not ROLE_WAIT.search(w):
+        return []
+    ids = sorted(set(CARD_ID.findall(w)) - {tid})
+    out = []
+    for i in ids:
+        row = conn.execute("select status from tasks where id = ?", (i,)).fetchone()
+        if not row or row[0] not in ("done", "archived"):
+            return []
+        out.append((i, row[0]))
+    return out
+
+
 def newer_focus_hold(conn, task, author):
     """Respect the configured PM's latest explicit hold/release after this park.
 
@@ -1233,6 +1255,22 @@ def pr_resume():
                 state["run_woken"] = (state["run_woken"] + [run_key])[-500:]
                 active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
                 print(f"🏁 {t['id']} ({t['who']}) resumed: run finished: {names}")
+            continue
+        # every other card the park waits on has finished: wake once per park instead of waiting for a hand-off that
+        # may never come (the finished card may have closed before this one parked)
+        cards = finished_cards(c, t["id"], t["reason"]) if t["status"] == "scheduled" else []
+        card_key = f"{t['id']}:" + ",".join(i for i, _ in cards)   # once per finished card: a re-park naming it again stays parked
+        if cards and card_key not in state.setdefault("card_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(i for i, _ in cards)
+            rc, out = resume_card(t, f"Resumed automatically: the card it waited for is finished ({names}). "
+                                     f"Read its result and carry on.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["card_woken"] = (state["card_woken"] + [card_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🧩 {t['id']} ({t['who']}) resumed: card finished: {names}")
             continue
         # A timed shared Local CI slot wait names PRs as queue context, not wake conditions.
         # Also keep it out of this branch when the same timer has already been consumed.
@@ -1516,6 +1554,14 @@ def renewal_cmd(args):
 
 
 def selftest():
+    mem = sqlite3.connect(":memory:")
+    mem.execute("create table tasks (id text, status text)")
+    mem.executemany("insert into tasks values (?, ?)", [("t_aaaaaaaa", "done"), ("t_bbbbbbbb", "scheduled"), ("t_cccccccc", "archived")])
+    assert finished_cards(mem, "t_dddddddd", "Waiting for DevOps to verify; recovery card t_aaaaaaaa should wake this card") == [("t_aaaaaaaa", "done")]
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa and t_bbbbbbbb to finish") == []          # one still open
+    assert finished_cards(mem, "t_dddddddd", "waiting on Priya for the result of t_aaaaaaaa") == []              # a person's answer
+    assert finished_cards(mem, "t_dddddddd", "Waiting for PR #5. On wake: read t_aaaaaaaa") == []                # names it only after the wait
+    assert finished_cards(mem, "t_aaaaaaaa", "Waiting for QA card t_cccccccc; this card is t_aaaaaaaa") == [("t_cccccccc", "archived")]
     assert not person_wait("waiting for a coding CLI quota reset: required Claude Code path is at 100%")
     assert not person_wait("Waiting for PR #1005 to merge with the current dev function versions")
     assert not person_wait("EXTERNAL_EVENT_WAIT: DevOps to record the refreshed dev drift-pin candidate on issue #1008")
