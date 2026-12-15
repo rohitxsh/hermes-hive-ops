@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 25 (all profiles): find out a fact yourself with your own access (machine, repo, consoles you are signed in to,
+  public docs, earlier messages and their files) before asking anyone; ask only for the missing part.
+- New `tools/discord-fetch`: download a Discord message's attachments by its link with fresh links (saved links
+  expire after about a day). Rule 79: save files people share as input under the project's docs folder the same turn;
+  an expired link means re-fetching, never asking the person again.
 - attention: a parked card that names a Hermes background process (`proc_…`) is woken once when that process has an
   exit file, instead of waiting for its timer.
 - inbox: three or more items with the same ask and the same people render as one grouped block listing their titles.
