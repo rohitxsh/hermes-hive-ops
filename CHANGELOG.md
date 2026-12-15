@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- attention: a parked card that names a Hermes background process (`proc_…`) is woken once when that process has an
+  exit file, instead of waiting for its timer.
 - inbox: three or more items with the same ask and the same people render as one grouped block listing their titles.
 - attention: a parked card whose wait names other Kanban cards (`t_…`) is woken once when every one of them is done or
   archived, unless it waits on a person; a card that parked just after the card it waited for had closed stayed
