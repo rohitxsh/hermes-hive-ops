@@ -122,6 +122,11 @@ def coding_runs(now, d=None, procs=None):
 
 def is_coding_cli(argv):
     names = [os.path.basename(a) for a in argv]
+    # Hermes's own Claude subscription model transport (`claude -p --tools "" --system-prompt-file
+    # .../claude-directsdk-*/system.md`) is part of a turn already counted as a lease, not a detached coding run
+    # (2026-12-15: two of them held the reboot drain as "detached coding runs: 2").
+    if any("/claude-directsdk-" in a for a in argv):
+        return False
     if "claude" in names and "-p" in names[names.index("claude"):]:
         return True
     return any(x.startswith("codex") for x in names) and "exec" in names
@@ -389,7 +394,9 @@ def selftest():
         assert cron_busy(now, [d]) is None
     selftest_drain()
     fake = {1: (0, ["bash"]), 10: (1, ["flock", "x", "claude", "-p", "go"]), 11: (10, ["node", "/x/claude", "-p", "go"]),
-            20: (1, ["codex", "exec", "y"]), 30: (1, ["claude"])}
+            20: (1, ["codex", "exec", "y"]), 30: (1, ["claude"]),
+            40: (1, ["/h/.local/bin/claude", "-p", "--tools", "--system-prompt-file",
+                     "/h/.hermes/cache/scratch/claude-directsdk-ab12/system.md"])}  # model transport: not a run
     assert live_coding_runs(fake) == 2, live_coding_runs(fake)  # wrapper+CLI once, codex once, interactive claude not
     print("hermes-restart-idle selftest ok")
 
@@ -479,6 +486,7 @@ def main():
         recover_stale()
     start = time.time()
     draining = None  # one drain attempt per run
+    cleared_at = start  # when Kanban tasks and detached coding runs were last seen at 0 (None while they run)
     try:
         while True:
             now = time.time()
@@ -502,7 +510,14 @@ def main():
                 draining = drain_start(start + max(a.max_wait, a.max_wait_kanban) + 1800)
                 if draining:
                     log(f"busy ({tasks} Kanban task(s) running): new Kanban claims paused until the restart")
-            if now - start >= (a.max_wait_kanban if tasks != 0 or runs else a.max_wait):
+            # The short wait counts from when Kanban tasks and coding runs last cleared, not from the start: after a long
+            # Kanban drain the first moment with 0 tasks would otherwise give up at once on a passing cron run (2026-12-15).
+            if tasks != 0 or runs:
+                cleared_at = None
+            elif cleared_at is None:
+                cleared_at = now
+            if (now - start >= a.max_wait_kanban if cleared_at is None
+                    else now - max(start, cleared_at) >= a.max_wait and now - start >= a.max_wait):
                 busy = (f"{leases} turn(s), {tasks} Kanban task(s), {cron} cron run(s), {runs} detached coding run(s) "
                         "running or due (None = unreadable)")
                 if a.force:

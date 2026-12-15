@@ -157,6 +157,9 @@ for d in "$H" "$H"/profiles/*; do
   [ "$sz" -le "${lim:-65280}" ] || p+=("SOUL.md in $d is $sz chars, over its ${lim:-65280}-char limit: runs on smaller-window models drop the middle of the rules (set context_file_max_chars in its config.yaml, or trim)")
   [ "$sz" -gt "${lim:-65280}" ] || [ $((sz * 100)) -lt $((${lim:-65280} * 95)) ] || p+=("SOUL.md in $d is $sz chars, within 5% of its ${lim:-65280}-char limit: raise context_file_max_chars in its config.yaml (or trim) before it overflows and Hermes drops the middle of the rules")
 done
+# an empty kanban.db in a board folder (a tool opened the wrong board path) makes Hermes read a board with no tables:
+# finished cards' workspace cleanup then logs "Cannot read board db ... no such table: tasks" for every card (15 Dec)
+for b in "$HOME"/.hermes/kanban/boards/*/kanban.db; do [ -f "$b" ] && [ ! -s "$b" ] && p+=("empty Kanban board database $b (0 bytes): move it out of the boards folder; Hermes reads it as a board and cleanup fails"); done
 # a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
 c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
 [ -z "$c" ] || [ $(( ($(date +%s) - $(date -d "$c" +%s)) / 3600 )) -lt 3 ] || p+=("a local Supabase stack has been running for over 3 h (forgotten?): local-supabase stop <its repo dir>")

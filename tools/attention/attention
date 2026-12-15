@@ -946,7 +946,10 @@ def quota_back(reason, usage=None, caps=None):
         q = _quota_lib()
         if q is None:
             return None
-        usage, caps = (lambda p: q.usage(p)), (q.AUTO_CAP, q.WEEKLY_CAP)
+        # Wake only below the wrap-up line (cap - WRAP_MARGIN), where quota-status --gate says ok again: at the cap
+        # itself a card woke while the gate still said "wrap up" and only re-parked (2026-12-15).
+        usage = lambda p: q.usage(p)
+        caps = (q.AUTO_CAP - q.WRAP_MARGIN, q.WEEKLY_CAP - q.WRAP_MARGIN)
     five_cap, week_cap = caps or (70.0, 80.0)
 
     def free(p):
