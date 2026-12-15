@@ -234,8 +234,27 @@ def shape(items, person, people, repo_url):
     return list(out.values())
 
 
+def group_same(entries, min_n=3):
+    """Entries with the same ask, kind and people collapse into one block listing their titles: a batch of new tickets
+    that all asked for one confirmation arrived as 12 separate items (15 Dec)."""
+    key = lambda e: (e["ask"], tuple(e["with"]), e["kind"])
+    groups = {}
+    for e in entries:
+        groups.setdefault(key(e), []).append(e)
+    out = []
+    for e in entries:
+        g = groups[key(e)]
+        if len(g) < min_n:
+            out.append(e)
+        elif g[0] is e:
+            out.append(dict(e, topic=f"{len(g)} items: " + "; ".join(short(x["topic"], 50) for x in g), grouped=True,
+                            count=sum(x["count"] for x in g), link=next((x["link"] for x in g if x["link"]), None),
+                            hours=max((x["hours"] or 0) for x in g) or None, missing=any(x["missing"] for x in g)))
+    return out
+
+
 def render(person, items, guild, full, repo_url=None, people=()):
-    entries = shape(items, person, people or [person], repo_url)
+    entries = group_same(shape(items, person, people or [person], repo_url))
     for e in entries:
         e["link"] = e["link"].replace("{guild}", str(guild))
     me = f"<@{person['discord']}>"
@@ -249,7 +268,7 @@ def render(person, items, guild, full, repo_url=None, people=()):
         age = f" · {fmt_age(e['hours'])}" if e["hours"] else ""
         more = f" · answers {e['count']} open items" if e["count"] > 1 else ""
         flag = "Needs an owner: " if e["missing"] else ""
-        head = f"**{i}. {flag}{short(e['topic'], 90)}**" + (f" · {e['link']}" if e["link"] else "") + age + more
+        head = f"**{i}. {flag}{short(e['topic'], 600 if e.get('grouped') else 90)}**" + (f" · {e['link']}" if e["link"] else "") + age + more
         lines = [head, f"> **Ask:** {e['ask']}"] + ([f"> **Why:** {e['why']}"] if e["why"] else [])
         if e["with"]:
             lines.append(f"> **With:** {', '.join(e['with'])}")
@@ -470,6 +489,12 @@ def main(args):
 
 
 def selftest():
+    same = [{"ask": "Confirm the ticket order", "with": ["Priya"], "kind": "decision", "topic": f"0{n}: ticket {n}",
+             "count": 1, "link": None, "hours": n, "missing": False, "priority": 3} for n in range(1, 5)]
+    other = dict(same[0], ask="Something else", topic="other")
+    g = group_same(same + [other])
+    assert len(g) == 2 and g[0]["grouped"] and g[0]["count"] == 4 and g[0]["topic"].startswith("4 items: 01: ticket 1")
+    assert group_same(same[:2]) == same[:2]                                  # two alike stay separate
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         md = f"{d}/open.md"
