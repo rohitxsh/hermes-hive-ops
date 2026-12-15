@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- hermes-restart-idle: the short wait after a Kanban drain counts from when tasks and coding runs last cleared (it
+  gave up at once on a passing cron run); Hermes's own Claude-subscription model transport no longer counts as a
+  detached coding run. `test_max_wait.py`.
+- attention: a quota-parked card wakes only below the wrap-up line (cap minus wrap margin), where the gate says ok,
+  instead of waking at the cap and re-parking.
+- Self-check: reports an empty `kanban/boards/<slug>/kanban.db` (Hermes reads it as a board, so finished cards'
+  workspace cleanup fails).
 - Self-check: warns when a SOUL is within 5% of `context_file_max_chars`, before Hermes starts dropping the middle of
   its rules.
 ## 2.1.0 — 2026-12-15
