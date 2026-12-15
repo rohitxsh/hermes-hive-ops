@@ -134,9 +134,9 @@ def pages(conn, more, what, key):
             raise Fail(f"{what}: missing connection/pageInfo")
         count = conn.get("totalCount")
         if type(count) is not int or count < 0:
-            raise Fail(f"{what}: missing or changing totalCount")
+            raise Fail(f"{what}: missing or invalid totalCount")
         if total not in (None, count):
-            raise CountChanged(f"{what}: missing or changing totalCount")
+            raise CountChanged(f"{what}: totalCount changed between pages")
         total = count
         for n in conn["nodes"]:
             k = key(n) if isinstance(n, dict) else None
