@@ -160,6 +160,20 @@ done
 # an empty kanban.db in a board folder (a tool opened the wrong board path) makes Hermes read a board with no tables:
 # finished cards' workspace cleanup then logs "Cannot read board db ... no such table: tasks" for every card (15 Dec)
 for b in "$HOME"/.hermes/kanban/boards/*/kanban.db; do [ -f "$b" ] && [ ! -s "$b" ] && p+=("empty Kanban board database $b (0 bytes): move it out of the boards folder; Hermes reads it as a board and cleanup fails"); done
+# kit drift (15 Dec): a kit tool edited here after the kit's last change to it is an in-place fix that never reached the
+# kit, and the next kit deploy would overwrite it; merge it into the kit, or list it in ~/agents/kit-drift-ok if it is local
+K="$HOME/hermes-hive-ops"
+if [ -d "$K/.git" ]; then
+  timeout 20 git -C "$K" pull -q --ff-only >/dev/null 2>&1
+  kd=""
+  for f in "$K"/tools/*/*; do
+    [ -f "$f" ] || continue; t=${f#"$K"/tools/}; i="$HOME/agents/src/$t"
+    { [ -f "$i" ] && ! cmp -s "$f" "$i"; } || continue
+    grep -qxF "$t" "$HOME/agents/kit-drift-ok" 2>/dev/null && continue
+    kt=$(git -C "$K" log -1 --format=%ct -- "tools/$t"); [ -n "$kt" ] && [ "$(stat -c %Y "$i")" -gt "$kt" ] && kd="$kd $t"
+  done
+  [ -n "$kd" ] && p+=("kit tools changed here after the kit's last change to them:$kd (merge the fix into the kit, or add the path to ~/agents/kit-drift-ok if it is local on purpose)")
+fi
 # a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
 c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
 [ -z "$c" ] || [ $(( ($(date +%s) - $(date -d "$c" +%s)) / 3600 )) -lt 3 ] || p+=("a local Supabase stack has been running for over 3 h (forgotten?): local-supabase stop <its repo dir>")

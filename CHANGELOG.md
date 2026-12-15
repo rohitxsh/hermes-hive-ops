@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: reports kit tools edited on the machine after the kit's last change to them (an in-place fix that never
+  reached the kit), using a kit clone at ~/hermes-hive-ops; `~/agents/kit-drift-ok` lists files that are local on purpose.
+- board-sync: clearer messages for a missing or changing totalCount. local-supabase: `--cli-version` and a
+  caller-selected Supabase CLI (the first `supabase` on PATH), so a pinned CLI version can run the stack.
 - Rule 25 (all profiles): find out a fact yourself with your own access (machine, repo, consoles you are signed in to,
   public docs, earlier messages and their files) before asking anyone; ask only for the missing part.
 - New `tools/discord-fetch`: download a Discord message's attachments by its link with fresh links (saved links
