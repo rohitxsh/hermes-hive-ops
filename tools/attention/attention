@@ -1030,6 +1030,28 @@ def finished_cards(conn, tid, reason):
     return out
 
 
+PROC_ID = re.compile(r"\bproc_[0-9a-f]{12}\b")
+
+
+def finished_procs(reason, who, root=None):
+    """[(proc, exit code)] for the Hermes background processes (proc_<12 hex>) a park waits on, once every one of them has
+    an exit file in the profile's logs/process-output; [] while any is still running or unknown. A QA card waited 20
+    minutes on a timer after its browser check had finished (15 Dec)."""
+    root = root or f"{H}/.hermes"
+    ids = sorted(set(PROC_ID.findall(wait_part(reason or ""))))
+    dirs = [f"{root}/profiles/{who}/logs/process-output", f"{root}/logs/process-output"]
+    out = []
+    for i in ids:
+        f = next((f"{d}/{i}.exit" for d in dirs if os.path.exists(f"{d}/{i}.exit")), None)
+        if not f:
+            return []
+        try:
+            out.append((i, (open(f).read().strip() or "?")[:8]))
+        except OSError:
+            return []
+    return out
+
+
 def newer_focus_hold(conn, task, author):
     """Respect the configured PM's latest explicit hold/release after this park.
 
@@ -1255,6 +1277,21 @@ def pr_resume():
                 state["run_woken"] = (state["run_woken"] + [run_key])[-500:]
                 active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
                 print(f"🏁 {t['id']} ({t['who']}) resumed: run finished: {names}")
+            continue
+        # a Hermes background process the park names has exited: wake once per process
+        procs = finished_procs(t["reason"], t["who"]) if t["status"] == "scheduled" else []
+        proc_key = f"{t['id']}:" + ",".join(i for i, _ in procs)
+        if procs and proc_key not in state.setdefault("proc_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(f"{i} (exit {c})" for i, c in procs)
+            rc, out = resume_card(t, f"Resumed automatically: the background process it waited for has finished: {names}. "
+                                     f"Read its result and carry on.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["proc_woken"] = (state["proc_woken"] + [proc_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🏁 {t['id']} ({t['who']}) resumed: process finished: {names}")
             continue
         # every other card the park waits on has finished: wake once per park instead of waiting for a hand-off that
         # may never come (the finished card may have closed before this one parked)
@@ -1554,6 +1591,13 @@ def renewal_cmd(args):
 
 
 def selftest():
+    import tempfile
+    tmp = tempfile.mkdtemp(); os.makedirs(f"{tmp}/profiles/team-qa/logs/process-output")
+    open(f"{tmp}/profiles/team-qa/logs/process-output/proc_aaaaaaaaaaaa.exit", "w").write("0\n")
+    assert finished_procs("Waiting for the queued check (proc_aaaaaaaaaaaa).", "team-qa", tmp) == [("proc_aaaaaaaaaaaa", "0")]
+    assert finished_procs("Waiting for proc_aaaaaaaaaaaa and proc_bbbbbbbbbbbb", "team-qa", tmp) == []   # one still running
+    assert finished_procs("Waiting for PR #5. On wake: read proc_aaaaaaaaaaaa", "team-qa", tmp) == []     # named only after the wait
+    __import__("shutil").rmtree(tmp, True)
     mem = sqlite3.connect(":memory:")
     mem.execute("create table tasks (id text, status text)")
     mem.executemany("insert into tasks values (?, ?)", [("t_aaaaaaaa", "done"), ("t_bbbbbbbb", "scheduled"), ("t_cccccccc", "archived")])
