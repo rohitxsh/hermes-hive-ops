@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 81: GitHub closing words (close/fix/resolve and their forms, with or without a colon) before #N close other
+  PRs too; mention them as "see #N", and check `closingIssuesReferences` before merging.
+- Rule 88 (dev and devops roles): check the failure paths QA round 1 keeps finding (timeouts, partial or lost
+  responses, retries without duplicate side effects, main moving mid-run, reruns) before handing a PR to QA.
+- hermes-restart-idle --reboot: stops the gateway before writing the dispatch list back, so the dispatcher cannot
+  claim cards seconds before the reboot kills them.
+- workspace-clean: removes anonymous Docker volumes no container uses after 2 days (`WORKSPACE_DOCKER_DAYS`).
 - Self-check: reports approved, mergeable PRs idle for 12 h with no open card naming them (orphaned after the
   author and QA cards finished). `~/agents/pr-owners` lists the GitHub owners to watch.
 - Self-check: reports kit tools edited on the machine after the kit's last change to them (an in-place fix that never

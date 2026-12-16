@@ -23,7 +23,8 @@ A running card is never touched, and nothing a live process has as its working d
 on the card and in GitHub, and Hermes recreates a worktree when a card reopens. Each run also records disk use in
 ~/.local/state/disk-samples; `--growth` prints one warning line when / grew by more than GROWTH_GB (default 10) in
 the last day (the self-check reports it). It then runs `hermes pm gc`, which removes the dependency environments
-of old Hermes and plugin versions once nothing has used them for a day. Prints one summary line when it freed space; `--dry-run` lists what it
+of old Hermes and plugin versions once nothing has used them for a day, and removes anonymous Docker volumes (64-hex
+names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
@@ -52,6 +53,7 @@ TMP_DAYS = float(os.environ.get("WORKSPACE_TMP_DAYS", 3))
 WORK_TMP_DAYS = float(os.environ.get("WORKSPACE_WORK_TMP_DAYS", 2))  # ~/work/tmp: agent scratch since 1 Dec
 WORK_DAYS = float(os.environ.get("WORKSPACE_WORK_DAYS", 7))
 GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
+DOCKER_DAYS = float(os.environ.get("WORKSPACE_DOCKER_DAYS", 2))
 TEMP = re.compile(r"^(ci-[\w.-]+|.*\.tmp[\w.-]*|[\w.-]+-\d{8}-\d{4}\.[A-Za-z0-9]{6})$")  # local-CI runs, mktemp dirs
 RUN = re.compile(r"\d{4}")  # a date, time or run number in the name marks a per-run copy
 DATED = re.compile(r"20\d{6}")
@@ -250,6 +252,40 @@ def growth(now, used, path=SAMPLES):
     return ""
 
 
+def docker_volumes(now, dry=False):
+    """Anonymous Docker volumes no container uses, older than DOCKER_DAYS. Named volumes (a Supabase stack's data) stay."""
+    if not shutil.which("docker"):
+        return 0
+    try:
+        names = subprocess.run(["docker", "volume", "ls", "-q", "-f", "dangling=true"], capture_output=True, text=True,
+                               timeout=60).stdout.split()
+        names = [n for n in names if re.fullmatch(r"[0-9a-f]{64}", n)]
+        if not names:
+            return 0
+        out = subprocess.run(["docker", "volume", "inspect", "-f", "{{.Name}} {{.CreatedAt}}", *names],
+                             capture_output=True, text=True, timeout=120).stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    old = []
+    for line in out:
+        name, _, created = line.partition(" ")
+        try:
+            t = time.mktime(time.strptime(created[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            continue
+        if now - t > DOCKER_DAYS * 86400:
+            old.append(name)
+    if dry:
+        if old:
+            print(f"would remove {len(old)} unused anonymous Docker volumes")
+        return 0
+    removed = 0
+    for i in range(0, len(old), 50):
+        r = subprocess.run(["docker", "volume", "rm", *old[i:i + 50]], capture_output=True, text=True, timeout=300)
+        removed += len(r.stdout.split())
+    return removed
+
+
 def selftest():
     d = tempfile.mkdtemp()
     try:
@@ -360,6 +396,8 @@ def main():
         for git in glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git"):
             subprocess.run(["git", "-C", os.path.dirname(git), "worktree", "prune"], capture_output=True)
         print(f"{time.strftime('%F %T')} workspace-clean freed {max(freed, 0) / 1e9:.1f} GB ({removed} folders)")
+    if "--dry-run" in sys.argv:
+        docker_volumes(time.time(), dry=True)
     if "--dry-run" not in sys.argv:
         # Each Hermes or plugin update leaves its old dependency environments (39 GB after the 28 Nov round); Hermes's
         # own gc removes generations nothing has used for a day.
@@ -369,6 +407,9 @@ def main():
                 print(f"{time.strftime('%F %T')} {gc.stdout.strip().splitlines()[-1]}")
         except (OSError, subprocess.TimeoutExpired):
             pass
+        n = docker_volumes(time.time())
+        if n:
+            print(f"{time.strftime('%F %T')} workspace-clean removed {n} unused anonymous Docker volumes")
         record_sample(time.time(), used_bytes())
 
 
