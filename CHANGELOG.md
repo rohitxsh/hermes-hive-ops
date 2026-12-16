@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Docling Serve as a local service (agent-worker@docling, loopback :5001, CPU PyTorch, models preloaded, 4G cap):
+  `install-devtools.sh docling`, then `install-services.sh <user> docling`. Tool `docling-convert` (file or URL ->
+  Markdown file plus a one-line summary) and the `documents` skill.
 - Rule 71: its own line forbids re-loading a skill already loaded in the session (118 of 121 repeat loads on one
   devops profile in a day had no compression in between).
 - Rule 59: engineering the agents can do goes to the owning agent role even when a person is named as owner; ask a
