@@ -1,6 +1,6 @@
 #!/bin/bash
 # Developer tools for coding agents, each verified against its published checksum where one exists:
-#   setup/devtools/install-devtools.sh [base] [claude] [codex] [gh] [flutter] [supabase] [deno] [rtk] [context7] [presentations] [android-test] [k6]
+#   setup/devtools/install-devtools.sh [base] [claude] [codex] [docling] [gh] [flutter] [supabase] [deno] [rtk] [context7] [presentations] [android-test] [k6]
 # Installs into ~/.local/opt with links in ~/.local/bin; no sudo. Sign in to each tool yourself afterwards.
 set -uo pipefail
 OPT=$HOME/.local/opt; BIN=$HOME/.local/bin; mkdir -p "$OPT" "$BIN"
@@ -65,6 +65,14 @@ if want k6; then echo "== k6 (load testing)"
   grep " $f\$" k6.sums | sha256sum -c - >/dev/null && tar -xzf "$f" && mkdir -p "$OPT/k6" && mv "k6-v$KV-linux-amd64/k6" "$OPT/k6/k6" && ln -sf "$OPT/k6/k6" "$BIN/k6"
   echo "  $($BIN/k6 version 2>/dev/null | head -1)"
 fi
+if want docling; then echo "== Docling Serve (local document conversion; then: sudo setup/services/install-services.sh $USER docling)"
+  # Own Python 3.12 venv, CPU-only PyTorch (no GPU wheels), RapidOCR; models downloaded once into ~/agents/docling/models
+  # so the service never fetches at runtime (HF_HUB_OFFLINE in its run script). About 2.6 GB venv + 1.4 GB models.
+  UV=$(ls -d "$HOME"/.hermes/tools/uv-*/uv 2>/dev/null | sort -V | tail -1); D="$HOME/agents/docling"; mkdir -p "$D/models"
+  "$UV" python install 3.12 -q && "$UV" venv -q --python 3.12 "$D/venv" && \
+  "$UV" pip install -q -p "$D/venv/bin/python" --index-strategy unsafe-best-match \
+    --extra-index-url https://download.pytorch.org/whl/cpu "docling-serve[rapidocr]==1.43.0" && \
+  "$D/venv/bin/docling-tools" models download -o "$D/models" >/dev/null && echo "  docling-serve 1.43.0, models $(du -sh "$D/models" | cut -f1)"; fi
 if want gh; then echo "== GitHub CLI"
   GV=$(latest cli/cli)
   curl -fsSL -o gh.tgz "https://github.com/cli/cli/releases/download/v$GV/gh_${GV}_linux_amd64.tar.gz"

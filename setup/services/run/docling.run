@@ -1,0 +1,10 @@
+#!/bin/bash
+# Docling Serve: local document conversion for the agents (PDF, DOCX, PPTX, XLSX, HTML, images -> Markdown), no model
+# calls. Loopback only; models in ~/agents/docling/models (downloaded once, no runtime fetches). Use it through
+# `docling-convert` (the documents skill).
+set -euo pipefail
+D="$HOME/agents/docling"
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=3 \
+  DOCLING_SERVE_ENG_LOC_NUM_WORKERS=1 DOCLING_SERVE_MAX_SYNC_WAIT=900 \
+  DOCLING_SERVE_SINGLE_USE_RESULTS=true DOCLING_SERVE_LOAD_MODELS_AT_BOOT=false
+exec "$D/venv/bin/docling-serve" run --host 127.0.0.1 --port 5001 --artifacts-path "$D/models"

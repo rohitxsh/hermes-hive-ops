@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""docling-convert: turn a document into Markdown with the local Docling Serve (no model calls, nothing leaves the VM
+except fetching a URL you give it).
+
+  docling-convert FILE|URL [--out PATH] [--ocr] [--accurate-tables] [--json]
+
+Reads PDF, DOCX, PPTX, XLSX, HTML, Markdown, CSV and images (PNG/JPEG/TIFF). Writes Markdown (or Docling JSON with
+--json) to --out, default ~/work/tmp/docling/<name>.md, and prints only a one-line summary: never the content. Read the
+result with search (grep, or read_file with offset and limit), not whole. Images become placeholders.
+  --ocr              force OCR on every page (scans, PDFs whose text layer is broken)
+  --accurate-tables  slower, better table structure for complex tables
+Server: $DOCLING_URL (default http://127.0.0.1:5001), the agent-worker@docling service.
+"""
+import json, os, re, subprocess, sys, time
+
+URL = os.environ.get("DOCLING_URL", "http://127.0.0.1:5001").rstrip("/")
+OUTDIR = os.path.expanduser("~/work/tmp/docling")
+
+
+def die(msg):
+    print(f"docling-convert: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip()); return
+    if argv[0] == "--selftest":
+        assert re.sub(r"[^A-Za-z0-9._-]+", "-", "a b/c.pdf") == "a-b-c.pdf"; print("selftest ok"); return
+    src, out, ocr, accurate, as_json = None, None, False, False, False
+    it = iter(argv)
+    for a in it:
+        if a == "--out": out = next(it, None)
+        elif a == "--ocr": ocr = True
+        elif a == "--accurate-tables": accurate = True
+        elif a == "--json": as_json = True
+        elif a.startswith("-"): die(f"unknown option {a}")
+        else: src = a
+    if not src:
+        die("give a file path or a URL")
+    fmt = "json" if as_json else "md"
+    is_url = bool(re.match(r"https?://", src))
+    if not is_url and not os.path.isfile(src):
+        die(f"no such file: {src}")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(src.split("?")[0].rstrip("/")) or "document")[0]) or "document"
+    out = os.path.expanduser(out or os.path.join(OUTDIR, f"{stem}.{fmt}"))
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    opts = {"to_formats": [fmt], "image_export_mode": "placeholder", "do_ocr": True, "force_ocr": ocr,
+            "table_mode": "accurate" if accurate else "fast"}
+    t0 = time.time()
+    tmp = None
+    if is_url:  # the server refuses URLs (its SSRF guard): fetch here, convert the local copy
+        ext = os.path.splitext(src.split("?")[0])[1][:6]
+        if not re.fullmatch(r"[.][A-Za-z0-9]+", ext or ""):
+            ext = ".pdf"
+        os.makedirs(OUTDIR, exist_ok=True)
+        tmp = os.path.join(OUTDIR, ".download-%d%s" % (os.getpid(), ext))
+        r = subprocess.run(["curl", "-sSL", "--fail", "--max-time", "300", "--max-filesize", "200000000",
+                            "-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0 Safari/537.36",
+                            "-o", tmp, src], capture_output=True)
+        if r.returncode:
+            die("could not download %s: %s" % (src, r.stderr.decode()[:200].strip()))
+        src = tmp
+    cmd = ["curl", "-sS", "--max-time", "1000", "-X", "POST", URL + "/v1/convert/file", "-F", "files=@" + src]
+    for k, v in opts.items():
+        for x in (v if isinstance(v, list) else [v]):
+            cmd += ["-F", "%s=%s" % (k, str(x).lower() if isinstance(x, bool) else x)]
+    try:
+        r = subprocess.run(cmd, capture_output=True)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+    if r.returncode:
+        die("the Docling service did not answer (%s); check agent-worker@docling" % r.stderr.decode()[:200].strip())
+    raw = r.stdout
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        die("unexpected answer from the Docling service: %r" % raw[:200])
+    doc = d.get("document") or {}
+    content = doc.get("md_content") if fmt == "md" else doc.get("json_content")
+    if d.get("status") not in ("success", "partial_success") or content in (None, ""):
+        die(f"conversion {d.get('status')}: {str(d.get('errors'))[:300]}")
+    text = content if isinstance(content, str) else json.dumps(content)
+    open(out, "w", encoding="utf-8").write(text)
+    lines = text.splitlines()
+    print(f"{out}: {len(text)} chars, {sum(1 for l in lines if l.startswith('#'))} headings, "
+          f"{sum(1 for l in lines if l.startswith('|'))} table rows, {d.get('status')} in {time.time() - t0:.0f} s"
+          + (f" (errors: {str(d.get('errors'))[:120]})" if d.get("errors") else ""))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
