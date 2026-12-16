@@ -22,6 +22,19 @@ if [ -d "$HOME/.local/lib/node_modules/@openai/codex" ] && command -v npm >/dev/
   [ "$a" = "$b" ] || echo "$(date '+%F %T') codex $a -> $b" >> "$LOG"
   [ -n "$b" ] || echo "$(date '+%F %T') codex does not start after the update: check node/npm" >> "$LOG"
 fi
+# gh (16 Dec): the devtools script installs it under ~/.local/opt/gh and nothing updated it afterwards (both VMs were
+# four releases behind). Reinstall through the same checksum-verified step when a newer release exists.
+D=$HOME/hermes-hive-ops/setup/devtools/install-devtools.sh
+if [ -x "$HOME/.local/opt/gh/bin/gh" ] && [ -f "$D" ]; then
+  a=$("$HOME/.local/opt/gh/bin/gh" --version 2>/dev/null | head -1 | awk '{print $3}')
+  l=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))' 2>/dev/null)
+  if [ -n "$l" ] && [ "$a" != "$l" ]; then
+    timeout 600 bash "$D" gh >/dev/null 2>&1
+    b=$("$HOME/.local/opt/gh/bin/gh" --version 2>/dev/null | head -1 | awk '{print $3}')
+    [ "$a" = "$b" ] && echo "$(date '+%F %T') gh update to $l FAILED" >> "$LOG" || echo "$(date '+%F %T') gh $a -> $b" >> "$LOG"
+  fi
+fi
 # Then move every configured model to the newest of its family (Codex, OpenAI API, Claude); posts in the assistant
 # channel when it switches. Only crashes are logged here; switches log themselves.
 f=$HOME/agents/src/model-follow/model-follow.py

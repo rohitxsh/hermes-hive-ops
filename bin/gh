@@ -23,4 +23,9 @@ if [ -n "$repo" ]; then
     | "$HOME/.local/bin/git-credential-sealed" get | sed -n 's/^password=//p')
   [ -n "$GH_TOKEN" ] && export GH_TOKEN || unset GH_TOKEN
 fi
+# `gh pr/issue view --json ... --comments` is refused by gh; with --json the comments field already carries them,
+# so drop --comments (agents tried the pair 75 times in 4 days; 16 Dec)
+if [[ " $* " == *" --json"* && " $* " == *" --comments "* ]]; then
+  a=(); for x in "$@"; do [ "$x" = --comments ] || a+=("$x"); done; set -- "${a[@]}"
+fi
 exec "$HOME/.local/opt/gh/bin/gh" "$@"
