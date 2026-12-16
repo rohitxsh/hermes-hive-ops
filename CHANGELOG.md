@@ -5,6 +5,14 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: patch checks now find `--check` in either quote style (four patches were skipped); warns when a profile's
+  subagent tiers have no fallback while its model chain has one; warns when a newer kernel is installed than the one
+  GRUB is pinned to.
+- cli-update: also updates gh through the checksum-verified devtools step when a newer release exists.
+- venv-extras-restore.sh is now in the kit (tools/maintenance), linked where update-hermes.sh and restart-idle call it,
+  and exits quietly without a baseline.
+- bin/hermes-sealed-env always prints one line (Hermes warned on every run otherwise); bin/gh drops `--comments` when
+  `--json` is given.
 - Rule 81: GitHub closing words (close/fix/resolve and their forms, with or without a colon) before #N close other
   PRs too; mention them as "see #N", and check `closingIssuesReferences` before merging.
 - Rule 88 (dev and devops roles): check the failure paths QA round 1 keeps finding (timeouts, partial or lost

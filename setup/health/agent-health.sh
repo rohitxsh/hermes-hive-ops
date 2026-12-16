@@ -38,7 +38,7 @@ fi
 [ -x "$HOME/.local/bin/codex" ] && { "$HOME/.local/bin/codex" login status 2>&1 | grep -q "Logged in" || p+=("Codex CLI is not logged in: run codex login --device-auth"); }
 # local Hermes patches (a hermes update can drop them)
 for f in "$KIT_PATCHES"/*-apply.py; do
-  [ -f "$f" ] && grep -q '"--check"' "$f" || continue   # only patches with a report-only mode; others would re-apply
+  [ -f "$f" ] && grep -q -e "--check" "$f" || continue   # only patches with a report-only mode; others would re-apply (either quote style: 4 patches were skipped until 16 Dec)
   (cd /tmp && "$HPY" "$f" --check >/dev/null 2>&1) || p+=("Hermes patch $(basename "$f") is missing (hermes update?): re-run setup/install.sh --steps patches, then restart the gateway when idle")
 done
 # Every config.yaml must parse the way Hermes reads it (duplicate keys refused), or Hermes runs that profile on default
@@ -141,6 +141,12 @@ for f in [f"{H}/config.yaml"] + sorted(glob.glob(f"{H}/profiles/*/config.yaml"))
         print(f"profile {name}: approval checks have no fallback (auxiliary.approval.fallback_chain is empty) while its "
               "model chain has one, so commands needing a check stall when the main provider is used up; copy the list "
               "from a sibling profile")
+    # subagent tiers too (16 Dec): the same config write emptied one profile's delegation fallbacks, unnoticed for 14 days
+    tiers = (((c.get("delegation") or {}).get("backends") or {}).get("model_map") or {}).get("options") or []
+    empty = [t.get("name", "?") for t in tiers if isinstance(t, dict) and not t.get("fallback_providers")]
+    if c.get("fallback_providers") and empty:
+        print(f"profile {name}: subagent tiers {', '.join(empty)} have no fallback_providers while its model chain has "
+              "one, so delegate_task fails when the main provider is used up; copy them from a sibling profile")
 PY
 )
 # outbound-guard enabled in every profile
@@ -173,6 +179,14 @@ if [ -d "$K/.git" ]; then
     kt=$(git -C "$K" log -1 --format=%ct -- "tools/$t"); [ -n "$kt" ] && [ "$(stat -c %Y "$i")" -gt "$kt" ] && kd="$kd $t"
   done
   [ -n "$kd" ] && p+=("kit tools changed here after the kit's last change to them:$kd (merge the fix into the kit, or add the path to ~/agents/kit-drift-ok if it is local on purpose)")
+fi
+# kernel pin (16 Dec): GRUB_DEFAULT=saved holds one kernel since the 7.0.0-44 oops; a newer kernel then installs with
+# its security fixes but never boots. Warn once a newer one is installed so it gets tested and the pin moved.
+if [ -f /etc/default/grub.d/90-kernel-pin.cfg ]; then
+  kpin=$(grub-editenv list 2>/dev/null | sed -n 's/^saved_entry=.*gnulinux-\([0-9][0-9.]*-[0-9]*\)-generic.*/\1/p')
+  knew=$(ls /boot/vmlinuz-*-generic 2>/dev/null | sed 's#.*/vmlinuz-##; s#-generic$##' | sort -V | tail -1)
+  [ -n "$kpin" ] && [ -n "$knew" ] && [ "$knew" != "$kpin" ] && [ "$(printf '%s\n%s\n' "$kpin" "$knew" | sort -V | tail -1)" = "$knew" ] \
+    && p+=("kernel $knew is installed but GRUB stays pinned to $kpin (/etc/default/grub.d/90-kernel-pin.cfg): move the pin to it (grub-set-default), reboot at 03:00 with hermes-restart-idle --reboot, then check dmesg for an oops")
 fi
 # orphaned approved PRs (16 Dec): approved, mergeable and idle for 12 h with no open card naming them; the author and QA
 # cards had finished, so no approval wake reached anyone. ~/agents/pr-owners lists the GitHub owners to watch, one per line
