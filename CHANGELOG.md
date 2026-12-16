@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 71: its own line forbids re-loading a skill already loaded in the session (118 of 121 repeat loads on one
+  devops profile in a day had no compression in between).
 - Rule 59: engineering the agents can do goes to the owning agent role even when a person is named as owner; ask a
   person only for what no agent can do (a workflow-file push, a sign-in, a secret or account, a payment, a decision).
 - Self-check: patch checks now find `--check` in either quote style (four patches were skipped); warns when a profile's
