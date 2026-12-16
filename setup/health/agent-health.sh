@@ -174,6 +174,22 @@ if [ -d "$K/.git" ]; then
   done
   [ -n "$kd" ] && p+=("kit tools changed here after the kit's last change to them:$kd (merge the fix into the kit, or add the path to ~/agents/kit-drift-ok if it is local on purpose)")
 fi
+# orphaned approved PRs (16 Dec): approved, mergeable and idle for 12 h with no open card naming them; the author and QA
+# cards had finished, so no approval wake reached anyone. ~/agents/pr-owners lists the GitHub owners to watch, one per line
+if [ -s "$HOME/agents/pr-owners" ] && command -v gh >/dev/null; then
+  op=""; cut12=$(date -u -d "-12 hours" +%FT%TZ)
+  while read -r o; do
+    [ -n "$o" ] || continue
+    while read -r repo n upd; do
+      [[ "$upd" < "$cut12" ]] || continue
+      [ "$(timeout 30 gh pr view "$n" -R "$repo" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null)" = CLEAN ] || continue
+      live=$(sqlite3 -readonly "$HOME/.hermes/kanban.db" "select count(*) from tasks where status not in ('done','archived') and (title like '%#$n%' or body like '%#$n%')" 2>/dev/null)
+      [ "${live:-0}" = 0 ] && op="$op ${repo#*/}#$n"
+    done < <(timeout 60 gh search prs --owner "$o" --state open --review approved --draft=false --json repository,number,updatedAt \
+               --jq '.[] | "\(.repository.nameWithOwner) \(.number) \(.updatedAt)"' 2>/dev/null)
+  done < "$HOME/agents/pr-owners"
+  [ -n "$op" ] && p+=("approved, mergeable PRs idle 12 h+ with no open card:$op (create a card for the merging role, or merge if it is release-gating)")
+fi
 # a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
 c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
 [ -z "$c" ] || [ $(( ($(date +%s) - $(date -d "$c" +%s)) / 3600 )) -lt 3 ] || p+=("a local Supabase stack has been running for over 3 h (forgotten?): local-supabase stop <its repo dir>")

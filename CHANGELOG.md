@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: reports approved, mergeable PRs idle for 12 h with no open card naming them (orphaned after the
+  author and QA cards finished). `~/agents/pr-owners` lists the GitHub owners to watch.
 - Self-check: reports kit tools edited on the machine after the kit's last change to them (an in-place fix that never
   reached the kit), using a kit clone at ~/hermes-hive-ops; `~/agents/kit-drift-ok` lists files that are local on purpose.
 - board-sync: clearer messages for a missing or changing totalCount. local-supabase: `--cli-version` and a
