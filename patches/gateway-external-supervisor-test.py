@@ -52,17 +52,17 @@ class RestartGap(unittest.TestCase):
         self.ready = runtime.GatewayDiscovery('ready')
         for module, attr, value in [
                 (hermes_constants, 'account_default_hermes_home', lambda: ROOT),
-                (service, '_exists', lambda path: path == FRAGMENT),
+                (service, '_exists', lambda path, **_kw: path == FRAGMENT),
                 (service, '_run', self.show),
-                (runtime, '_overlay_owner_home', lambda home: home),
-                (runtime, '_update_fenced', lambda homes: False),
-                (runtime, 'run_elsewhere_verdict', lambda home: None),
-                (runtime, '_starting_multiplexer_root', lambda home: None),
-                (runtime, '_awaited_root_refusal', lambda *a: None),
-                (multiplex, 'implied_host_root', lambda home: ROOT if home.parent == ROOT / 'profiles' else None),
-                (multiplex, 'multiplexer_serves_home', lambda home: None),
-                (start, 'stdio_log_size', lambda home: 0),
-                (service, 'refresh_ready_owner_launcher', lambda *a: None),
+                (runtime, '_overlay_owner_home', lambda home, **_kw: home),  # v1.0.5 added repair=
+                (runtime, '_update_fenced', lambda homes, **_kw: False),
+                (runtime, 'run_elsewhere_verdict', lambda home, **_kw: None),
+                (runtime, '_starting_multiplexer_root', lambda home, **_kw: None),
+                (runtime, '_awaited_root_refusal', lambda *a, **_kw: None),
+                (multiplex, 'implied_host_root', lambda home, **_kw: ROOT if home.parent == ROOT / 'profiles' else None),
+                (multiplex, 'multiplexer_serves_home', lambda home, **_kw: None),
+                (start, 'stdio_log_size', lambda home, **_kw: 0),
+                (service, 'refresh_ready_owner_launcher', lambda *a, **_kw: None),
                 (runtime, 'discover_gateway_endpoint', self.discover),
                 (start, 'spawn_unmanaged_gateway', self.spawn)]:
             self.enterContext(patch.object(module, attr, value))
@@ -72,7 +72,7 @@ class RestartGap(unittest.TestCase):
         self.assertEqual(tuple(argv), ARGV, 'no start, restart, or signal command is permitted')
         return SimpleNamespace(returncode=0, stdout='\n'.join(f'{key}={val}' for key, val in self.props.items()))
 
-    def discover(self, home, timeout):
+    def discover(self, home, timeout, **_kw):
         self.seen.append(home)
         return runtime.GatewayDiscovery('absent') if len(self.seen) < 3 else self.ready
 
