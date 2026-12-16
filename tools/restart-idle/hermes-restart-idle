@@ -19,7 +19,7 @@ tasks finish and no new ones start; a busy board otherwise never has an idle mom
 live the quota guard writes its own allowlist into the marker instead of the config, so neither undoes the other; a
 marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
 --reboot reboots the whole VM instead (after a kernel oops, which leaves the VM degraded): it also waits for detached
-coding runs and in-flight script-only cron executions, writes the dispatch list back, syncs, then reboots.
+coding runs and in-flight script-only cron executions, stops the gateway, writes the dispatch list back, syncs, then reboots.
 """
 import argparse
 import datetime
@@ -529,6 +529,9 @@ def main():
                 return 3
             time.sleep(15)
         if a.reboot:
+            # stop the gateway before writing the dispatch list back: restoring it first let the still-running
+            # dispatcher claim four cards seconds before the reboot killed them (15 Dec)
+            systemctl("stop", UNIT)
             if draining:
                 drain_end()      # the gateway starts after the reboot with the normal dispatch list
                 draining = None
