@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 15: one-off `systemd-run` jobs use `--collect` so finished or failed jobs don't linger as failed units.
 - Hermes v1.0.5: every local patch applies unchanged (rehearsed on both VMs). gateway-external-supervisor-test's
   stand-ins accept extra keyword arguments (v1.0.5 passes `repair=` to several gateway_runtime helpers).
 - Docling Serve as a local service (agent-worker@docling, loopback :5001, CPU PyTorch, models preloaded, 4G cap):
