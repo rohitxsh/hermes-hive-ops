@@ -1,6 +1,6 @@
 # owner-controls
 
-Owner keywords answered without a model call, in any chat with any agent:
+Keywords answered without a model call, in any chat with any agent, from anyone the gateway lets talk to the agents:
 
 | Send | What happens |
 |---|---|
@@ -11,7 +11,7 @@ Owner keywords answered without a model call, in any chat with any agent:
 Also as `/quota`, `/pausework`, `/resumework`. Hermes's own `/pause` and `/resume` are different: an emergency stop of
 all new work (chats too) and opening old sessions.
 
-Only user IDs in `~/agents/owner-ids` (one per line) can use them; for anyone else the words reach the agent as usual.
+Messages from bots, including the other agents, never trigger them.
 The pause is stored in `~/.hermes/owner-pause.json`, enforced by the quota guard (`tools/quota/quota-guard.py`, every
 5 minutes, and run straight away by the keyword) and by `quota-status --gate`.
 

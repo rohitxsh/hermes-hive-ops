@@ -1,6 +1,6 @@
 name: owner-controls
 version: 1.0.0
-description: "Owner keywords answered without a model call: quota (account usage), pause / resume (the team's background work)."
+description: "Keywords answered without a model call: quota (account usage), pause / resume (the team's background work)."
 author: hermes-hive-ops
 kind: standalone
 requires_hermes: ">=1.0.0"

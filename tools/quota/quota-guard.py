@@ -99,8 +99,8 @@ def run():
         cp = q.cap_providers(home) if capped else ()
         ok, why = q.run_allowed(providers, capped, pu, cp, q.paid_ok(home))
         op = q.owner_pause(name, pauses)
-        if op:  # the owner's `pause`: the team's background work stops, whatever the quota (chats still run)
-            ok, why = False, "the owner paused background work"
+        if op:  # the `pause` keyword: the team's background work stops, whatever the quota (chats still run)
+            ok, why = False, "background work was paused with the pause keyword"
         wrap = q.wrap_up(providers, capped, pu, cp, q.paid_ok(home)) if ok else ""
         if not ok:
             blocked.append(name)

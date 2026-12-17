@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `owner-controls`: `quota`, `pause` and `resume` now work for every person the gateway lets in, not only the owner (bots and other agents still can't trigger them); `~/agents/owner-ids` is no longer used.
 - Self-check: warns when the Google Cloud CLI writes file logs (`core/disable_file_logging`), which can capture newly created keys.
 - Rule 06: admins repair index-only SQLite integrity errors online (backup, REINDEX, integrity_check).
 - Rule 18: what an owner pause means for agents (finish the step, hand off, don't work around it; chats continue).
