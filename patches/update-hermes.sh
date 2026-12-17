@@ -22,6 +22,17 @@ busy() {
 for i in $(seq 1 90); do busy || break; [ $i = 1 ] && echo "  waiting for idle (coding runs $cw, running cards $kr, queued restarts $rq)"; sleep 30; done
 busy && echo "  still busy after 45 min: updating anyway (running work keeps the old code until the restart)" || echo "  idle at $(date +%T)"
 
+# Hold new work while the tree is swapped (17 Dec: cron and card workers that started mid-swap crashed on a mix of old
+# and new code). Hermes's own pause (~/.hermes/ESTOP): cron, Kanban dispatch and new chat turns wait, and a chat gets a
+# short "paused" notice; work already running carries on. Released once the patch checks ran, or on any exit.
+# A pause someone else engaged is left alone.
+ESTOP_FILE=$HH/ESTOP; ESTOP_OURS=""
+if [ ! -e "$ESTOP_FILE" ]; then
+  printf '{"reason": "Hermes update in progress, back in a few minutes", "engaged_at": "%s"}\n' "$(date -u +%FT%TZ)" > "$ESTOP_FILE" \
+    && ESTOP_OURS=1 && echo "  new work paused for the swap (ESTOP)"
+  trap '[ -n "$ESTOP_OURS" ] && rm -f "$ESTOP_FILE"' EXIT
+fi
+
 # 1. record and set the local patches aside
 cd $A || exit 1
 OLD=$(venv); $UV pip freeze -p $OLD/bin/python > $P/venv-before-$D.txt
@@ -91,6 +102,7 @@ echo "  reschedule test: $($V $P/kanban-reschedule-apply.py --test 2>&1 | tail -
 [ -f $P/test_team_notification_here.py ] && echo "  team-notification test: $(PYTHONPATH=$A $V $P/test_team_notification_here.py 2>&1 | tail -1)"
 ok=0; n=0; bad=""; for f in $P/*-apply.py; do grep -q -e "--check" $f || continue; n=$((n+1)); if $HPY $f --check >/dev/null 2>&1; then ok=$((ok+1)); else bad="$bad $(basename $f)"; fi; done
 echo "  patch checks: $ok/$n${bad:+ failing:$bad}"
+[ -n "$ESTOP_OURS" ] && rm -f "$ESTOP_FILE" && ESTOP_OURS="" && echo "  new work resumed (ESTOP released)"
 for t in md-pdf discord-send; do echo "  $t selftest: $(cd /tmp && $t --selftest 2>&1 | tail -1)"; done
 
 # 6. graceful restart only when every patch check passes; otherwise leave the gateway on the old code and say so
