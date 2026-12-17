@@ -26,6 +26,9 @@ Give every task the same `context`: the absolute path of the document, the line 
 of files it cites (specs, code, contracts). Nothing else: no summary, no conversation, no intent. Each task's `goal` is
 the lens text below, verbatim, followed by: "Read-only: do not write, edit, run builds or change anything. Report in
 plain language. Mode: REVIEW. Target: <path> (<range>)."
+When `delegate_task` offers a `review` option, set `option: review` on every lens task: the reviewers then run on
+the review route (its own fallback, Sonnet, when Codex is out) while you keep your own model. Without an option a
+reviewer inherits your model and its fallback.
 
 **First read** (new reader). "You are a fresh reader who just joined the project; you know software, not this
 project. First paraphrase, under two headings, **What this proposes** and **How the existing system works, per this
@@ -49,6 +52,10 @@ each finding: Severity (Blocker | Major | Nit), Affected scope, Finding and guid
 **Fail closed.** A reviewer that errors, times out or returns no report did not review: retry it once; if it fails
 again mark it `not run`, never "no findings". If no fresh subagent can be started, stop and say so: a review in your
 own context is not an independent review.
+
+**Save raw output first.** As soon as the lenses return, write each lens's full report to a file in the evidence
+folder (for example `round2/lens1-reaudit.md`) before triaging. Long reviews outlive context compaction only on disk;
+otherwise the text has to be dug out of session history.
 
 ## 2. Synthesize the report
 Merge all findings, remove duplicates, normalize scopes, group them 🔴 Blocker → 🟡 Major → 🟢 Nit, and write
