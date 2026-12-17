@@ -305,6 +305,11 @@ print("; ".join(out))
 PY
 )
 [ -n "$pgap" ] && p+=("kit plugins enabled in the default profile are missing in $pgap: copy ~/.hermes/plugins/<name> into that profile's plugins/ and run hermes -p <profile> plugins enable <name>, or list a deliberate gap in ~/agents/plugin-profile-skips")
+# private files stay private (17 Dec: backups, gcloud command logs and some databases were group/world-readable)
+loose=$( { find "$HOME/agents/backups" "$HOME/hermes-backups" "$HOME/.config/gcloud" "$HOME/archive" -maxdepth 0 -perm /077 2>/dev/null
+           find "$HOME/.hermes" -maxdepth 4 \( -name '*.db' -o -name '.env' -o -name '*.env' \) -type f -perm /077 2>/dev/null
+           find "$HOME/agents/src" -maxdepth 3 -name '*.env' -type f -perm /077 2>/dev/null; } | wc -l)
+[ "${loose:-0}" -gt 0 ] && p+=("$loose private files or folders (backups, gcloud logs, databases, .env files) are readable by group or others: chmod 700 those folders (~/agents/backups, ~/hermes-backups, ~/.config/gcloud, ~/archive) and chmod 600 the .db/.env files")
 # disk space
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)
