@@ -62,6 +62,14 @@ def recover_drain():
 
 
 def main():
+    # The owner's pause keyword runs the guard straight away, so a cron run and a keyword run must not overlap.
+    import fcntl  # Linux only; imported here so the kit's checks can load this file anywhere
+    with open(os.path.join(q.HERMES_DIR, "quota-guard.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run()
+
+
+def run():
     memo = {}
 
     def getu(provider):
@@ -72,6 +80,8 @@ def main():
 
     state = q.load_gov_state()
     paused, lines = state["paused"], []
+    pauses, was_paused = q.owner_pauses(), set(state["owner_paused"])
+    newly_paused, newly_resumed = set(pauses) - was_paused, was_paused - set(pauses)
     if recover_drain():
         lines.append("▶ Kanban: dispatching again (a stopped gateway restart had paused it).")
     wrapping, now_wrapping = state.get("wrapping", []), []
@@ -88,6 +98,9 @@ def main():
         pu = q.profile_usage(home, getu, prober=q.probe)  # a billing refusal resumes only once a live probe answers
         cp = q.cap_providers(home) if capped else ()
         ok, why = q.run_allowed(providers, capped, pu, cp, q.paid_ok(home))
+        op = q.owner_pause(name, pauses)
+        if op:  # the owner's `pause`: the team's background work stops, whatever the quota (chats still run)
+            ok, why = False, "the owner paused background work"
         wrap = q.wrap_up(providers, capped, pu, cp, q.paid_ok(home)) if ok else ""
         if not ok:
             blocked.append(name)
@@ -119,9 +132,9 @@ def main():
             lines.append(f"⏳ {tag}: {wrap}. Scheduled work is wrapping up (runs finish their step and save a handoff) before the pause.")
         if wrap:
             now_wrapping.append(name)
-        if stopped:
+        if stopped and not op:  # the owner's pause is reported by the keyword's own reply
             lines.append(f"⏸ {tag}: paused {', '.join(stopped)}. {why}. Resumes automatically.")
-        if started:
+        if started and not newly_resumed & {"*", q.team(name)}:
             lines.append(f"▶ {tag}: quota is back, resumed {', '.join(started)}.")
         if failed:  # a failed pause/resume used to be silent, leaving jobs stuck
             lines.append(f"⚠ {tag}: quota governor could not " + "; ".join(failed))
@@ -130,11 +143,13 @@ def main():
     kanban_allowed = state["kanban_allowed"]
     if (blocked or kanban_allowed is not None) and allowed != kanban_allowed and set_kanban(allowed):
         kanban_allowed = allowed
-    if sorted(blocked) != sorted(state["kanban_blocked"]):
+    if newly_paused or newly_resumed:
+        pass  # the owner's keyword reply already says what stopped or restarted
+    elif sorted(blocked) != sorted(state["kanban_blocked"]):
         lines.append(f"⏸ Kanban: no new workers for {', '.join(blocked)} until quota allows." if blocked
                      else "▶ Kanban: dispatching workers again.")
     q.save_gov_state({"paused": paused, "kanban_blocked": sorted(blocked), "kanban_allowed": kanban_allowed,
-                      "wrapping": now_wrapping})
+                      "wrapping": now_wrapping, "owner_paused": sorted(pauses)})
     if lines:
         print("\n".join(lines))
 

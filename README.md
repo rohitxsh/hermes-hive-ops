@@ -2,7 +2,7 @@
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Hermes Agent v1.0.2](https://img.shields.io/badge/Hermes%20Agent-v1.0.2-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
+[![Hermes Agent v1.0.6](https://img.shields.io/badge/Hermes%20Agent-v1.0.6-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
 
 **An opinionated operations kit for [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It turns a vanilla
 Hermes install into an always-on team of agents on a small Linux VM: several profiles behind one gateway (Discord),
@@ -10,7 +10,7 @@ Kanban that repairs its own stuck cards, shared agent rules kept in one place (t
 maintenance, safer approvals, memory that learns, and fixes for problems hit in daily use.
 It is one way of running Hermes, not the only one, and it is not affiliated with Nous Research.
 
-**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v1.0.0** and Ubuntu 26.04.
+**Status.** Runs every day on two VMs with about 25 profiles. Tested on Hermes Agent **v1.0.6** and Ubuntu 26.04.
 Patches target that release: after a Hermes update, each patch's `--check` and the daily self-check tell you which
 still apply. Take the parts you need; nothing here depends on running all of it.
 
@@ -127,6 +127,7 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 - `approval-notify`
 - `ask-assistant` (a locked profile can ask the admin profile)
 - `token-usage`
+- `owner-controls` (owner-only keywords with no model call: `quota` shows account usage; `pause` / `resume` stop and restart the background work of the agent's team, or of every agent when sent to the assistant; chats keep working; owner IDs in `~/agents/owner-ids`)
 - `quota-alert` (the quota note on replies; it replaced codex-usage-alert)
 - `llm-pacer`
 - `searxng-tuned`
