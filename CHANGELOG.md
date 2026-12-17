@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- No personal names in code: attention's default owner-gate label is `needs-owner-review`, discord-send reads the owner's name from `HERMES_OWNER_NAME` ("From the owner" always works), and the team-notification patch strips a leading `@Owner`.
 - `hermes-backup.sh`: optional `~/agents/backup-extras.txt` (one path per line) backs up databases and files outside Hermes (online SQLite `.backup`) into a private `extras-<date>.tar.gz` with the same retention and backup-drive copy.
 - Self-check: private folders (backups, gcloud logs, archive) and Hermes `.db`/`.env` files must not be group/world-readable.
 - Quota: a successful model call clears an earlier rate-limit cooldown mark for that provider.
