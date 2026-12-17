@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `setup/install.sh` leaves a plugin copy alone when its folder has a `LOCAL-EDITS` note (a deliberate local change to merge by hand).
 - Self-check: kit plugins enabled in the default profile but missing from another profile (skips in `~/agents/plugin-profile-skips`).
 - Rule 15: in a card run, `background=true` dies with the worker after the turn; longer commands run as `systemd-run --user --collect` jobs with a log and an exit file, and the card is parked until they finish.
 - Rule 79: outside a card run, `kanban_*` calls need an explicit `task_id`.

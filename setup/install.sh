@@ -76,7 +76,12 @@ json.dump(c, open(p, 'w'), indent=1)" "${ATTENTION_DOMAINS:-}" "${GITHUB_OWNER:-
 }
 step_plugins() {  # every kit plugin into every profile's plugins/ (enabling happens in the config step)
   for p in $(profiles); do h=$(home_of "$p"); run mkdir -p "$h/plugins"
-    for d in "$KIT"/plugins/*/; do run rm -rf "$h/plugins/$(basename "$d")"; run cp -r "$d" "$h/plugins/"; done
+    for d in "$KIT"/plugins/*/; do
+      # A plugin copy with a LOCAL-EDITS note carries a deliberate local change (17 Dec: a deploy overwrote one profile's
+      # guard edit): leave it, and merge by hand.
+      if [ -f "$h/plugins/$(basename "$d")/LOCAL-EDITS" ]; then echo "skip $h/plugins/$(basename "$d"): LOCAL-EDITS"; continue; fi
+      run rm -rf "$h/plugins/$(basename "$d")"; run cp -r "$d" "$h/plugins/"
+    done
   done
 }
 step_patches() {  # local fixes to Hermes; re-run this step after every `hermes update`
