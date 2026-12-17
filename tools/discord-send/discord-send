@@ -61,7 +61,9 @@ SHAPE = ("<Project> – <topic>\nAsk (@person): <one question they can answer in
 def readability(msg):
     """Problems that make a message tagging people hard to take in at a glance; [] when fine or nobody is tagged."""
     lines = msg.strip().splitlines()
-    if not lines or re.match(r"\W*From the owner\b", lines[0]):   # the owner's own words go out as written
+    # the owner's own words go out as written ("From <owner>: ..."; the name comes from HERMES_OWNER_NAME)
+    if not lines or re.match(r"\W*From (?:the owner|" + re.escape(os.environ.get("HERMES_OWNER_NAME", "the owner")) + r")\b",
+                             lines[0], re.I):
         return []
     head = []
     for line in lines:
