@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `report-issue` also reads the problem text from stdin.
+- `soul-learn` drops a date the lesson brings itself (it adds its own), so entries no longer start with a doubled date.
+- A VM-local self-check scans the team account's recent GitHub comments for machine names, IP addresses and decisions credited to a person (VM-local).
 - Rule 15: check a background process with `process_manage action=wait` (returns on exit), never a `poll` loop.
 - Rule 71: no unchanged retries of a failing call; one browser call per form step, not per keypress or sleep.
 - `update-hermes.sh` engages Hermes's own pause (ESTOP) while the tree is swapped and releases it after the patch checks or on any exit, so cron and card workers can't start on mixed old and new code.

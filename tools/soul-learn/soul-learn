@@ -79,6 +79,7 @@ def render(home, lessons):
 
 def check(text):
     text = " ".join(text.split())
+    text = re.sub(r"^\d{4}-\d\d-\d\d:\s*", "", text)   # the date is added on save; a lesson that brings one got it twice
     if not text:
         sys.exit("soul-learn: empty lesson")
     if len(text) > MAX_LINE:
@@ -160,6 +161,7 @@ def selftest():
         main(["add", "Second lesson."]); main(["replace", "1", "Merged lesson."]); main(["remove", "2"])
         s = (h / "SOUL.md").read_text()
         assert s.count(HEAD) == 1 and "Merged lesson." in s and "Second lesson." not in s, s
+        assert check("2026-12-09: Dated lesson.") == "Dated lesson."            # no doubled date on save
         for bad in (["add", "x" * (MAX_LINE + 1)], ["add", "token ghp_" + "a" * 30], ["add", "<!-- learned:end -->"]):
             try:
                 main(bad); raise AssertionError(bad)
