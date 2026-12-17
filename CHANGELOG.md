@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `update-hermes.sh` engages Hermes's own pause (ESTOP) while the tree is swapped and releases it after the patch checks or on any exit, so cron and card workers can't start on mixed old and new code.
 - No personal names in code: attention's default owner-gate label is `needs-owner-review`, discord-send reads the owner's name from `HERMES_OWNER_NAME` ("From the owner" always works), and the team-notification patch strips a leading `@Owner`.
 - `hermes-backup.sh`: optional `~/agents/backup-extras.txt` (one path per line) backs up databases and files outside Hermes (online SQLite `.backup`) into a private `extras-<date>.tar.gz` with the same retention and backup-drive copy.
 - Self-check: private folders (backups, gcloud logs, archive) and Hermes `.db`/`.env` files must not be group/world-readable.
