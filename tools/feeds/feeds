@@ -159,7 +159,8 @@ def main(args):
                 err = f"  (failing: {f['parsing_error_message'][:80]})" if f.get("parsing_error_count") else ""
                 rules = " ".join(r for r in (f.get("block_filter_entry_rules") and "[block filter]",
                                              f.get("keep_filter_entry_rules") and "[keep filter]") if r)
-                print(f"  {f['id']}: {f['title']} | {f['feed_url']}{' ' + rules if rules else ''}{err}")
+                url = re.sub(r"token=[^&\s]+", "token=<hidden>", f['feed_url'])   # feed URLs can carry access tokens
+                print(f"  {f['id']}: {f['title']} | {url}{' ' + rules if rules else ''}{err}")
     elif cmd == "add" and len(args) == 1:
         cat = category_id(cat_name or "General", create=True)
         fid = api("/feeds", {"feed_url": args[0], "category_id": cat})["feed_id"]

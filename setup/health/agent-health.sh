@@ -251,7 +251,7 @@ for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
   for s in "$HOME"/agents/src/*/"$n" "$HOME"/agents/src/*/"${n%.py}"; do
     [ -f "$s" ] || continue
     case "$n" in *.py) ;; *) [ "$(basename "$s")" = "$n" ] || continue;; esac
-    cmp -s "$f" "$s" || grep -qF "${s#"$HOME"/}" "$f" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then install -m 755 the source over the copy")
+    cmp -s "$f" "$s" || grep -qF "${s#"$HOME"/}" "$f" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then replace the copy with a wrapper that runs the source in place (as setup/install.sh writes them), never a fresh copy")
     break
   done
 done
@@ -259,9 +259,41 @@ done
 for b in "$HOME"/.local/bin/*; do
   [ -f "$b" ] && [ ! -L "$b" ] || continue
   for s in "$HOME"/agents/src/*/"$(basename "$b")"; do
-    [ -f "$s" ] && ! cmp -s "$b" "$s" && p+=("command ~/.local/bin/$(basename "$b") differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source first; then install -m 755 the source over the copy")
+    [ -f "$s" ] && ! cmp -s "$b" "$s" && p+=("command ~/.local/bin/$(basename "$b") differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source first; then replace the copy with a link: ln -sf the source over it, never a fresh copy")
   done
 done
+# kit plugins in every profile (17 Dec: profiles made after install lacked token-usage, so `tokens` did not answer there);
+# a deliberate gap goes in ~/agents/plugin-profile-skips as "<profile> <plugin>"
+pgap=$(python3 - <<'PY' 2>/dev/null
+import os, yaml
+H = os.path.expanduser("~/.hermes"); K = os.path.expanduser("~/hermes-hive-ops/plugins")
+try:
+    kit = set(os.listdir(K))
+except OSError:
+    kit = set()
+def en(c):
+    try:
+        return set(((yaml.safe_load(open(c)) or {}).get("plugins") or {}).get("enabled") or [])
+    except Exception:
+        return set()
+skips = set()
+try:
+    skips = {tuple(l.split()[:2]) for l in open(os.path.expanduser("~/agents/plugin-profile-skips")) if l.strip() and not l.startswith("#")}
+except OSError:
+    pass
+want = en(f"{H}/config.yaml") & kit
+out = []
+for p in sorted(os.listdir(f"{H}/profiles")):
+    c = f"{H}/profiles/{p}/config.yaml"
+    if p.startswith(".") or p == "random" or not os.path.isfile(c):
+        continue
+    gap = sorted(n for n in want - en(c) if (p, n) not in skips)
+    if gap:
+        out.append(f"{p}: {', '.join(gap)}")
+print("; ".join(out))
+PY
+)
+[ -n "$pgap" ] && p+=("kit plugins enabled in the default profile are missing in $pgap: copy ~/.hermes/plugins/<name> into that profile's plugins/ and run hermes -p <profile> plugins enable <name>, or list a deliberate gap in ~/agents/plugin-profile-skips")
 # disk space
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)

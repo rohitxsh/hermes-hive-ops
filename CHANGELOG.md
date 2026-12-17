@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: kit plugins enabled in the default profile but missing from another profile (skips in `~/agents/plugin-profile-skips`).
+- Rule 15: in a card run, `background=true` dies with the worker after the turn; longer commands run as `systemd-run --user --collect` jobs with a log and an exit file, and the card is parked until they finish.
+- Rule 79: outside a card run, `kanban_*` calls need an explicit `task_id`.
+- `setup/install.sh` writes scheduled scripts in `~/.hermes/scripts` as wrappers that run `~/agents/src` in place, not copies, so they can't drift; the self-check's fix text now says wrap or link, never re-copy.
+- `outbound-guard`: machine-local public-ID URL patterns (`~/agents/outbound-guard-public-ids.txt`, one regex per line with named groups) skip public posting IDs inside those URLs only.
+- `feeds list` hides `token=` values in feed URLs.
 - `owner-controls`: `quota`, `pause` and `resume` now work for every person the gateway lets in, not only the owner (bots and other agents still can't trigger them); `~/agents/owner-ids` is no longer used.
 - Self-check: warns when the Google Cloud CLI writes file logs (`core/disable_file_logging`), which can capture newly created keys.
 - Rule 06: admins repair index-only SQLite integrity errors online (backup, REINDEX, integrity_check).

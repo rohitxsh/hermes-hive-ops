@@ -51,7 +51,13 @@ step_tools() {  # tools into ~/agents/src, commands linked into ~/.local/bin, sc
            gateway-heal/gateway-heal.py:gateway-heal.py quota/quota-guard.py:quota-guard.py maintenance/hermes-backup.sh:hermes-backup.sh \
            maintenance/hermes-update-notice.py:hermes-update-notice.py kanban-doctor/kanban-doctor:kanban-doctor.py \
            config-track/config-track:config-track.py; do
-    run install -m 755 "$SRC/${s%%:*}" "$HH/scripts/${s##*:}"
+    # A wrapper, not a copy: Hermes runs scheduled scripts only from this folder (it refuses symlinks out of it), and a
+    # copy kept old code live whenever only ~/agents/src was updated (17 Dec: quota-guard.py drifted twice in a day).
+    [ "$DRY" = 1 ] && { echo "wrapper $HH/scripts/${s##*:} -> $SRC/${s%%:*}"; continue; }
+    case "${s##*:}" in
+      *.sh) printf '#!/bin/sh\n# wrapper: runs the source in place (setup/install.sh)\nexec bash %s "$@"\n' "$SRC/${s%%:*}" ;;
+      *) printf '#!/usr/bin/env python3\n# wrapper: runs the source in place (setup/install.sh)\nimport runpy, sys\nsys.argv[0] = %s\nrunpy.run_path(sys.argv[0], run_name="__main__")\n' "'$SRC/${s%%:*}'" ;;
+    esac > "$HH/scripts/${s##*:}" && chmod 755 "$HH/scripts/${s##*:}"
   done
   [ "$DRY" = 1 ] || printf '#!/bin/sh\nexec /usr/bin/python3 %s/attention/attention check\n' "$SRC" > "$HH/scripts/attention-check.sh"
   [ "$DRY" = 1 ] || printf '#!/bin/sh\nexec /usr/bin/python3 %s/attention/attention pr-resume\n' "$SRC" > "$HH/scripts/pr-resume.sh"
