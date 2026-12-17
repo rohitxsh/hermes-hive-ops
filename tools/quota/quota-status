@@ -271,6 +271,11 @@ def main():
         ap.error("--model requires --claude-code and a claude- model name")
     profile = a.profile or q.current_profile()
     home = q.profile_home(profile)
+    op = q.owner_pause(profile)
+    if a.gate and op and (not (a.claude_code or a.codex_cli) or q.background_context()):
+        when = f" at {q.local_time(op['since'])}" if op.get("since") else ""
+        print(f"paused: the owner paused background work{when}; it restarts when the owner sends resume")
+        sys.exit(1)
     providers = q.chain(home)
     auto = q.auto_mode(home)
     capped = q.caps(home)  # the auto-mode caps also apply when the owner made them permanent (quota-caps.json)
@@ -301,6 +306,8 @@ def main():
             sys.exit(2)
         print("ok" if ok else f"paused: {why}")
         sys.exit(0 if ok else 1)
+    if op:
+        print("Background work: paused by the owner (send resume to restart); chats still run.")
     i = q.active_index(providers, getu)
     print(f"Quota for profile {profile} (auto mode {'ON' if auto else 'off'}"
           f"{'; auto-mode caps always on' if capped and not auto else ''}):")

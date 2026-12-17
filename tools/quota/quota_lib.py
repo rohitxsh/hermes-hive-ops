@@ -39,6 +39,7 @@ HOME = os.path.expanduser("~")
 HERMES_DIR = os.path.join(HOME, ".hermes")
 HERMES = os.path.join(HOME, ".local", "bin", "hermes")
 CACHE = os.path.join(HERMES_DIR, "quota-cache.json")
+OWNER_PAUSE = os.path.join(HERMES_DIR, "owner-pause.json")  # the owner's background pause (the `pause` keyword)
 CACHE_TTL = 240          # seconds a usage reading is reused
 AUTO_CAP = 70.0          # % of the second provider's 5-hour window that auto mode may use
 WEEKLY_CAP = 80.0        # % of the second provider's weekly windows that auto mode may use
@@ -50,6 +51,55 @@ REJECT_WINDOW = 4 * 3600  # seconds a login that refuses the profile's configure
 EXHAUSTED = 99.5         # a window at or above this is used up
 ALL_MODES = False        # machine caps apply with auto mode off too (quota-caps.json "all_modes")
 TRACK = None             # providers whose usage is handled (quota-caps.json "track"); None = all readable ones
+
+
+def team(profile):
+    """The team a profile's owner pause covers: the default profile (the assistant) covers every profile, any other
+    profile its name's first part, so acme-dev is in team acme with acme, acme-qa, ...; notes is a team of one."""
+    p = profile or "default"
+    return "*" if p == "default" else p.split("-")[0]
+
+
+def owner_pauses():
+    """The owner's background pauses, set by the `pause` keyword (owner-controls plugin): {team: {"since", "by"}}.
+    A paused team's scheduled jobs and Kanban dispatch stay off and its plain gate says paused; chats keep working.
+    An unreadable file pauses everything (fail safe)."""
+    try:
+        with open(OWNER_PAUSE) as fh:
+            d = json.load(fh)
+        teams = d.get("teams") if isinstance(d, dict) else None
+        return teams if isinstance(teams, dict) else {"*": {"since": ""}}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return {"*": {"since": ""}}
+
+
+def owner_pause(profile=None, pauses=None):
+    """The pause covering this profile (the machine-wide one first), or None."""
+    pauses = owner_pauses() if pauses is None else pauses
+    return pauses.get("*") or pauses.get(team(profile))
+
+
+def set_owner_pause(team_key, on, by=""):
+    """Turn a team's pause on or off ("*" off clears every pause). Returns the pauses now in force."""
+    pauses = owner_pauses()
+    if on:
+        pauses[team_key] = {"since": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "by": by}
+    elif team_key == "*":
+        pauses = {}
+    else:
+        pauses.pop(team_key, None)
+    tmp = OWNER_PAUSE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"teams": pauses}, fh)
+    os.replace(tmp, OWNER_PAUSE)
+    return pauses
+
+def background_context(env=None):
+    """True inside a Kanban worker or a scheduled job (Hermes sets these for them, not for chats)."""
+    env = os.environ if env is None else env
+    return bool(env.get("HERMES_KANBAN_TASK") or env.get("HERMES_CRON_SESSION"))
 
 
 def machine_caps(cfg):
@@ -133,7 +183,8 @@ def load_gov_state():
     if isinstance(paused, list):  # first version kept a list of {profile, id, name}
         paused = {f"{j['profile']}:{j['id']}": j for j in paused}
     return {"paused": paused, "kanban_blocked": s.get("kanban_blocked", []), "kanban_allowed": s.get("kanban_allowed"),
-            "wrapping": s.get("wrapping", [])}
+            "wrapping": s.get("wrapping", []),
+            "owner_paused": s.get("owner_paused") if isinstance(s.get("owner_paused"), list) else []}
 
 
 def save_gov_state(state):
@@ -685,6 +736,9 @@ def selftest_model_scoped():
 
 
 def selftest():
+    assert team(None) == team("default") == "*" and team("acme") == team("acme-dev") == "acme" and team("notes") == "notes"
+    assert owner_pause("acme-qa", {"acme": {"since": "x"}}) and not owner_pause("notes", {"acme": {"since": "x"}})
+    assert owner_pause("notes", {"*": {"since": "x"}}) and not owner_pause("default", {"acme": {"since": "x"}})
     global NO_CAPS, AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES, BILLING_PROBES
     NO_CAPS, AUTO_CAP, WEEKLY_CAP, WRAP_MARGIN, ALL_MODES = False, 70.0, 80.0, 10.0, False  # check the default cap logic
     selftest_model_scoped()
