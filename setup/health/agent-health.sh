@@ -28,6 +28,9 @@ done
 if command -v gcloud >/dev/null && [ -s "$HOME/.config/gcloud/credentials.db" ]; then
   timeout 60 gcloud auth print-access-token >/dev/null 2>&1 \
     || p+=("Google Cloud CLI sign-in stopped working: the owner re-runs gcloud auth login $(gcloud config get-value account 2>/dev/null) --no-launch-browser --update-adc")
+  # 17 Dec: a key-creation command wrote the new API key into the CLI's own command log; keep file logging off
+  [ "$(timeout 30 gcloud config get core/disable_file_logging 2>/dev/null)" = "true" ] \
+    || p+=("Google Cloud CLI file logging is on, so commands that create keys can write them to ~/.config/gcloud/logs: run gcloud config set core/disable_file_logging true in every configuration")
 fi
 if [ -x "$HOME/.local/bin/firebase" ] && [ -s "$HOME/.config/configstore/firebase-tools.json" ] && grep -q '"refresh_token"' "$HOME/.config/configstore/firebase-tools.json"; then
   timeout 90 "$HOME/.local/bin/firebase" projects:list >/dev/null 2>&1 \
