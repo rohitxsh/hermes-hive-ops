@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 28: ordinary chat replies stay under about 150 words (longer goes in the issue/PR/doc with a short summary and link); no card ids, paths or command names in replies unless asked.
+- Rule 15: unattended read-only lookups use `terminal`, not `execute_code`.
 - `report-issue` also reads the problem text from stdin.
 - `soul-learn` drops a date the lesson brings itself (it adds its own), so entries no longer start with a doubled date.
 - A VM-local self-check scans the team account's recent GitHub comments for machine names, IP addresses and decisions credited to a person (VM-local).
