@@ -49,6 +49,8 @@ auxiliary:
       model: claude-haiku-5-5
 compression:
   threshold_tokens: 200000          # fewer compressions means fewer lost skills and less lost context
+  codex_responses_native: false     # keep Hermes's own summaries on the auxiliary model above (Terra, Sonnet fallback);
+                                    # Codex's server-side compaction would bypass that choice (11 Dec model fit)
 display:
   busy_input_mode: queue            # messages sent while an agent works wait for the next turn
   tool_progress_command: true       # /verbose toggles tool lines per chat
