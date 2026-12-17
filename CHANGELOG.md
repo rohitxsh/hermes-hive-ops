@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 18: what an owner pause means for agents (finish the step, hand off, don't work around it; chats continue).
 - New plugin `owner-controls`: owner-only keywords answered without a model call. `quota` shows account usage; `pause` / `resume` gracefully stop and restart a team's background work (scheduled jobs, new Kanban cards, new background coding runs; running work finishes its step) while chats keep working. The quota guard and `quota-status --gate` enforce the pause (`~/.hermes/owner-pause.json`).
 - README: Hermes v1.0.6 badge and tested-on line.
 - Rule 15: one-off `systemd-run` jobs use `--collect` so finished or failed jobs don't linger as failed units.
