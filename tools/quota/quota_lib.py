@@ -39,7 +39,7 @@ HOME = os.path.expanduser("~")
 HERMES_DIR = os.path.join(HOME, ".hermes")
 HERMES = os.path.join(HOME, ".local", "bin", "hermes")
 CACHE = os.path.join(HERMES_DIR, "quota-cache.json")
-OWNER_PAUSE = os.path.join(HERMES_DIR, "owner-pause.json")  # the owner's background pause (the `pause` keyword)
+OWNER_PAUSE = os.path.join(HERMES_DIR, "owner-pause.json")  # background pauses set with the `pause` keyword
 CACHE_TTL = 240          # seconds a usage reading is reused
 AUTO_CAP = 70.0          # % of the second provider's 5-hour window that auto mode may use
 WEEKLY_CAP = 80.0        # % of the second provider's weekly windows that auto mode may use
@@ -61,7 +61,7 @@ def team(profile):
 
 
 def owner_pauses():
-    """The owner's background pauses, set by the `pause` keyword (owner-controls plugin): {team: {"since", "by"}}.
+    """Background pauses set with the `pause` keyword (owner-controls plugin): {team: {"since", "by"}}.
     A paused team's scheduled jobs and Kanban dispatch stay off and its plain gate says paused; chats keep working.
     An unreadable file pauses everything (fail safe)."""
     try:
