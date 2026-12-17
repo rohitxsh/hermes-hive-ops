@@ -57,6 +57,8 @@ own context is not an independent review.
 folder (for example `round2/lens1-reaudit.md`) before triaging. Long reviews outlive context compaction only on disk;
 otherwise the text has to be dug out of session history.
 
+Persist each full reviewer report in private notes before another long tool call or context compaction; live transcripts may truncate findings and counts irreversibly. For a large report, add a report-only output path to the review request: the reviewer may write that report, but may not edit source or other files. Read the saved report before using its findings or totals; keep unavailable initial accounting explicitly unavailable.
+
 ## 2. Synthesize the report
 Merge all findings, remove duplicates, normalize scopes, group them 🔴 Blocker → 🟡 Major → 🟢 Nit, and write
 `independent-review-<doc-name>-<YYYY-MM-DD>.md` in the project's private notes folder (for example `~/work/<project>/docs/reviews/`),
