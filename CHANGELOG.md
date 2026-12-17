@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: a scheduled script passes only when it equals its source or is exactly the wrapper install.sh writes (a file merely mentioning the source path no longer passes).
+
 ## 2.2.0 — 2026-12-17
 
 - `setup/install.sh` leaves a plugin copy alone when its folder has a `LOCAL-EDITS` note (a deliberate local change to merge by hand).

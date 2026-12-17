@@ -242,6 +242,17 @@ if [ -s "$HOME/agents/supabase-ref.txt" ]; then
     done
   done
 fi
+scheduled_copy_matches() {
+  cmp -s "$1" "$2" && return 0
+  # The exact wrapper setup/install.sh writes (runs the source in place; 17 Dec), and nothing looser than that.
+  local w
+  case "$1" in
+    *.sh) w=$(printf '#!/bin/sh\n# wrapper: runs the source in place (setup/install.sh)\nexec bash %s "$@"\n' "$2") ;;
+    *) w=$(printf '#!/usr/bin/env python3\n# wrapper: runs the source in place (setup/install.sh)\nimport runpy, sys\nsys.argv[0] = %s\nrunpy.run_path(sys.argv[0], run_name="__main__")\n' "'$2'") ;;
+  esac
+  [ -x "$1" ] && [ ! -L "$1" ] && [ "$(cat "$1")" = "$w" ] && return 0
+  return 1
+}
 # scheduled copies: cron runs ~/.hermes/scripts/<name> (and a profile's own scripts/), so a tool updated only in
 # ~/agents/src leaves old code live. Matches <name> or, for <name>.py, ~/agents/src/*/<name> without the extension.
 for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
@@ -251,7 +262,7 @@ for f in "$HOME"/.hermes/scripts/* "$HOME"/.hermes/profiles/*/scripts/*; do
   for s in "$HOME"/agents/src/*/"$n" "$HOME"/agents/src/*/"${n%.py}"; do
     [ -f "$s" ] || continue
     case "$n" in *.py) ;; *) [ "$(basename "$s")" = "$n" ] || continue;; esac
-    cmp -s "$f" "$s" || grep -qF "${s#"$HOME"/}" "$f" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then replace the copy with a wrapper that runs the source in place (as setup/install.sh writes them), never a fresh copy")
+    scheduled_copy_matches "$f" "$s" || p+=("scheduled copy ~/${f#"$HOME"/} differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source and add a 'kit pending:' line to HANDOFF.md; then replace the copy with a wrapper that runs the source in place (as setup/install.sh writes them), never a fresh copy")
     break
   done
 done
