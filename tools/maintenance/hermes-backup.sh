@@ -22,6 +22,29 @@ fi
 zip -q -d "$zip" 'kanban/workspaces/*' >/dev/null 2>&1 || true
 chmod 600 "$dir"/hermes-backup-*.zip  # the zip holds .env files and logins
 [ -s "$zip" ] || { echo "Hermes backup produced no file at $zip"; exit 1; }
+# Extras outside Hermes (17 Dec: a self-hosted password vault's database had no backup): ~/agents/backup-extras.txt
+# lists one absolute path per line (# comments). SQLite databases (*.db, *.sqlite3) are copied with sqlite3's online
+# .backup (sudo -n when root owns them, as a container's data often is), other files and folders as they are; all go
+# into one private tar next to the zip, with the same retention and backup-drive copy.
+extras="$HOME/agents/backup-extras.txt"
+if [ -s "$extras" ]; then
+  stage=$(mktemp -d); tarf="$dir/extras-$(date +%F).tar.gz"; bad=""
+  while IFS= read -r src; do
+    case "$src" in ''|'#'*) continue ;; esac
+    dst="$stage${src}"; mkdir -p "$(dirname "$dst")"
+    case "$src" in
+      *.db|*.sqlite3)
+        sqlite3 "$src" ".backup '$dst'" 2>/dev/null || sudo -n sqlite3 "$src" ".backup '$dst'" 2>/dev/null \
+          || { bad="$bad $src"; continue; }
+        [ -O "$dst" ] || sudo -n chown "$(id -u):$(id -g)" "$dst" ;;
+      *) cp -a "$src" "$dst" 2>/dev/null || sudo -n cp -a "$src" "$dst" 2>/dev/null || { bad="$bad $src"; continue; }
+         sudo -n chown -R "$(id -u):$(id -g)" "$dst" 2>/dev/null || true ;;
+    esac
+  done < "$extras"
+  tar -C "$stage" -czf "$tarf" . && chmod 600 "$tarf"; rm -rf "$stage"
+  [ -z "$bad" ] || echo "Hermes backup: could not copy extras:$bad"
+  ls -1t "$dir"/extras-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f --
+fi
 # Second copy on the backup drive (a separate disk, e.g. the host's USB HDD) when one is mounted, so a restore
 # doesn't need the VM image. Same 7-day retention. Set HERMES_BACKUP_COPY_DIR to use another mount.
 ext=${HERMES_BACKUP_COPY_DIR:-/mnt/ext-backup}
@@ -29,6 +52,11 @@ if mountpoint -q "$ext" && [ -w "$ext" ]; then
   mkdir -p "$ext/hermes-backups" && chmod 700 "$ext/hermes-backups" && cp "$zip" "$ext/hermes-backups/" \
     && chmod 600 "$ext/hermes-backups/${zip##*/}" || { echo "Hermes backup: copy to $ext failed"; exit 1; }
   ls -1t "$ext"/hermes-backups/hermes-backup-*.zip | tail -n +8 | xargs -r rm -f --
+  if [ -s "${tarf:-}" ]; then
+    cp "$tarf" "$ext/hermes-backups/" && chmod 600 "$ext/hermes-backups/${tarf##*/}" || echo "Hermes backup: extras copy to $ext failed"
+    ls -1t "$ext"/hermes-backups/extras-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f --
+    ls -1t "$dir"/extras-*.tar.gz | tail -n +3 | xargs -r rm -f --
+  fi
   # the 7-day history now lives on the backup drive; keep only the newest 2 on the VM disk, so the nightly VM image
   # (which already includes this disk) doesn't carry seven more copies of the same data
   ls -1t "$dir"/hermes-backup-*.zip | tail -n +3 | xargs -r rm -f --

@@ -526,6 +526,9 @@ _RATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ WARNING \[([^\]]+)\] ag
                    r"\(attempt \d+/\d+\) error_type=RateLimitError .*?provider=(\S+)")
 _RESET = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ INFO \[([^\]]+)\] root: Rate-limit backoff .*?cooldown (\d+) s "
                     r"\([^)]*provider reset\)")
+# A model call that answered: clears an earlier rate-limit cooldown for that provider (17 Dec: a 429's cooldown kept Codex
+# marked used up for days although it answered again the same afternoon, so every agent ran on Claude).
+_OK = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ INFO .*agent\.conversation_loop: API call #\d+: model=\S+ provider=(\S+) ")
 _FAIL = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*?(?:Fallback to (\S+) failed|API call failed after \d+ retries\..*\| provider=(\S+))")
 
 
@@ -587,10 +590,14 @@ def recent_failures(home, now=None, prober=None):
     governor passes `probe`) is called at most every PROBE_EVERY per provider; others only read recorded results."""
     now = now or time.time()
     lines = _log_tail(os.path.join(home, "logs", "agent.log"))
-    out, models, billing, limited = {}, None, {}, {}
+    out, models, billing, limited, resets, answered = {}, None, {}, {}, {}, {}
     for line in lines:
         if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line \
                 and "Rate-limit backoff" not in line:
+            continue
+        m = _OK.match(line)
+        if m:
+            answered[m.group(2)] = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
             continue
         m = _RATE.match(line)
         if m:
@@ -599,9 +606,10 @@ def recent_failures(home, now=None, prober=None):
         m = _RESET.match(line)
         if m:
             p = limited.get(m.group(2))
-            end = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) + min(int(m.group(3)), 7 * 86400)
-            if p and now < end:
-                out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
+            t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            end = t + min(int(m.group(3)), 7 * 86400)
+            if p and now < end and end > resets.get(p, (0, 0))[1]:
+                resets[p] = (t, end)
             continue
         m = _BLOCKED.match(line)
         if m:  # an account-level refusal (billing), whatever model is configured: decided after the scan
@@ -627,6 +635,9 @@ def recent_failures(home, now=None, prober=None):
             if now - t < FAIL_WINDOW:
                 p = m.group(2) or m.group(3)
                 out[p] = max(out.get(p, 0.0), t)
+    for p, (t, end) in resets.items():
+        if answered.get(p, 0.0) <= t:   # nothing has answered on that provider since the cooldown began
+            out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
     probes = _billing_probes() if billing else {}
     for p, t in billing.items():
         last = probes.get(p)
@@ -800,6 +811,10 @@ def selftest():
                  f"{stamp},3 INFO [s2] root: Rate-limit backoff level 0: cooldown 10800 s (180.0 min, backoff#1, provider reset)\n")
     assert set(recent_failures(lim, time.time() + 2 * 3600)) == {"codex-q"}            # past FAIL_WINDOW, before the reset
     assert not recent_failures(lim, time.time() + 4 * 3600)                              # reset passed
+    later = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 60))
+    with open(os.path.join(lim, "logs", "agent.log"), "a") as fh:   # the provider answered again after the cooldown began
+        fh.write(f"{later},4 INFO [s3] agent.conversation_loop: API call #1: model=m provider=codex-q in=1 out=1 total=2 latency=1s id=r\n")
+    assert not recent_failures(lim, time.time() + 2 * 3600)
     two_h = time.time() + 2 * 3600                          # an entitlement refusal outlasts FAIL_WINDOW, for the configured model only
     with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
         fh.write("".join(f"{stamp},3 WARNING [x] agent.fallback_cooldown: Model entitlement rejection: this account is not entitled to "

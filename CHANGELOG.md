@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `hermes-backup.sh`: optional `~/agents/backup-extras.txt` (one path per line) backs up databases and files outside Hermes (online SQLite `.backup`) into a private `extras-<date>.tar.gz` with the same retention and backup-drive copy.
+- Self-check: private folders (backups, gcloud logs, archive) and Hermes `.db`/`.env` files must not be group/world-readable.
+- Quota: a successful model call clears an earlier rate-limit cooldown mark for that provider.
+- Rule 15: the first point no longer says to end the turn in a card run.
 - Self-check: a scheduled script passes only when it equals its source or is exactly the wrapper install.sh writes (a file merely mentioning the source path no longer passes).
 
 ## 2.2.0 — 2026-12-17
