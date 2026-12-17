@@ -127,7 +127,7 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 - `approval-notify`
 - `ask-assistant` (a locked profile can ask the admin profile)
 - `token-usage`
-- `owner-controls` (owner-only keywords with no model call: `quota` shows account usage; `pause` / `resume` stop and restart the background work of the agent's team, or of every agent when sent to the assistant; chats keep working; owner IDs in `~/agents/owner-ids`)
+- `owner-controls` (keywords anyone can send, answered with no model call: `quota` shows account usage; `pause` / `resume` stop and restart the background work of the agent's team, or of every agent when sent to the assistant; chats keep working; bots and other agents never trigger them)
 - `quota-alert` (the quota note on replies; it replaced codex-usage-alert)
 - `llm-pacer`
 - `searxng-tuned`

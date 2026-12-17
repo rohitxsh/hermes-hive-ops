@@ -24,6 +24,39 @@ NET_CODE = re.compile(r"\b(requests|urllib|httpx|aiohttp|smtplib|socket|http\.cl
 CARD = re.compile(r"(?<![\w.])(?:\d[ -]?){14,18}\d(?![\w.])")
 AADHAAR = re.compile(r"(?<![\w.])[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}(?![\w.])")
 PAN = re.compile(r"\b[A-Z]{3}[PCHABGJLFT][A-Z]\d{4}[A-Z]\b")
+PUBLIC_IDS = os.path.expanduser("~/agents/outbound-guard-public-ids.txt")
+
+
+def _public_id_patterns(path=PUBLIC_IDS):
+    """Machine-local patterns for public IDs inside URLs (job postings, listings), one regex per line, # for comments.
+    A number a pattern captures in a named group is a public ID, so only that span is skipped: the bare number, the same
+    number elsewhere and every other value in the same text are still checked. Anchor each pattern to its full URL."""
+    try:
+        with open(path) as fh:
+            lines = [ln.strip() for ln in fh]
+    except OSError:
+        return []
+    out = []
+    for ln in lines:
+        if ln and not ln.startswith("#"):
+            try:
+                out.append(re.compile(ln))
+            except re.error:
+                pass  # a broken line skips only itself
+    return out
+
+
+_PUBLIC_ID_RES = _public_id_patterns()
+
+
+def _public_spans(text, patterns=None):
+    spans = set()
+    for p in _PUBLIC_ID_RES if patterns is None else patterns:
+        for m in p.finditer(text):
+            spans.update(m.span(g) for g in p.groupindex if m.group(g))
+    return spans
+
+
 _V_D = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
         [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
         [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
@@ -71,14 +104,17 @@ def _stamp_tail(text, m):
     return bool(nxt and re.fullmatch(r"\d{8}", g[-8:]) and _date_stamp(g[-8:] + "-" + nxt.group(1)))
 
 
-def find(text):
+def find(text, public_patterns=None):
     """[(kind, masked)] for sensitive-looking values in text."""
     out = []
+    public = _public_spans(text, public_patterns)
     for m in CARD.finditer(text):
         d = re.sub(r"\D", "", m.group())
         if len(set(d)) > 1 and _card_prefix(d) and _luhn(d):
             out.append(("payment card number", f"****{d[-4:]}"))
     for m in AADHAAR.finditer(text):
+        if m.span() in public:
+            continue
         d = re.sub(r"\D", "", m.group())
         if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()) and not _stamp_tail(text, m):
             out.append(("Aadhaar number", f"********{d[-4:]}"))
@@ -200,6 +236,13 @@ if __name__ == "__main__":
     import tempfile
     _tmp = tempfile.TemporaryDirectory(prefix="outbound-guard-selftest-")
     LOG = os.path.join(_tmp.name, "masked.log")
+    pub = [re.compile(r"(?<![^\s\"'`(<\[])https://jobs\.example\.com/listing-(?:[a-z0-9]+-)*(?P<id>\d{12})(?=$|[/?&#\s\"'\\`])")]
+    url = "https://jobs.example.com/listing-backend-dev-234123412346"
+    assert find(url, pub) == [] and find(url + "?src=x", pub) == []
+    assert find("id 234123412346", pub) == [("Aadhaar number", "********2346")]           # bare: still checked
+    assert find("https://evil.example/" + url, pub)                                       # embedded: checked
+    assert find(url + "?id=234123412346", pub) == [("Aadhaar number", "********2346")]    # other values checked
+    assert find(url) == [("Aadhaar number", "********2346")] or _PUBLIC_ID_RES            # no patterns: checked
     assert find("card 4111 1111 1111 1111 exp") == [("payment card number", "****1111")]
     assert find("pay 4111111111111112") == []                       # Luhn fails
     assert find("discord:200000000000000002 thread 200000000000000003") == []   # Discord IDs
