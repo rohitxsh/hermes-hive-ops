@@ -1,4 +1,6 @@
 #!/bin/bash
+# Hermes v1.0.7+ binds a stored OAuth token to the exact server URL: every profile that shares these tokens must use the
+# same URL per server (e.g. all with ?read_only=true), or the odd ones lose their sign-in (18 Dec). The self-check warns.
 # One OAuth login per connector per machine: every profile with an OAuth MCP connector gets its mcp-tokens folder
 # linked to ~/.hermes/shared-mcp-tokens (Hermes keeps its refresh lock next to the token, so the profiles share
 # that lock too). A profile's existing complete login (token + client) is kept; leftovers go to ~/agents/retired/.

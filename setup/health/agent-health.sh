@@ -310,6 +310,29 @@ loose=$( { find "$HOME/agents/backups" "$HOME/hermes-backups" "$HOME/.config/gcl
            find "$HOME/.hermes" -maxdepth 4 \( -name '*.db' -o -name '.env' -o -name '*.env' \) -type f -perm /077 2>/dev/null
            find "$HOME/agents/src" -maxdepth 3 -name '*.env' -type f -perm /077 2>/dev/null; } | wc -l)
 [ "${loose:-0}" -gt 0 ] && p+=("$loose private files or folders (backups, gcloud logs, databases, .env files) are readable by group or others: chmod 700 those folders (~/agents/backups, ~/hermes-backups, ~/.config/gcloud, ~/archive) and chmod 600 the .db/.env files")
+# shared MCP sign-ins (18 Dec): Hermes v1.0.7 binds a stored OAuth token to the exact server URL, so profiles that share
+# ~/.hermes/shared-mcp-tokens must use the same URL for a server; a different one (e.g. without read_only) loses its tools
+mcpdiff=$(python3 - <<'PY' 2>/dev/null
+import os, yaml, glob
+H = os.path.expanduser("~/.hermes"); shared = os.path.realpath(f"{H}/shared-mcp-tokens")
+urls = {}
+for home in [H] + sorted(glob.glob(f"{H}/profiles/*")):
+    if home != H and os.path.basename(home).startswith("."):
+        continue
+    tok = os.path.join(home, "mcp-tokens")
+    if not (os.path.islink(tok) and os.path.realpath(tok) == shared):
+        continue
+    try:
+        c = yaml.safe_load(open(os.path.join(home, "config.yaml"))) or {}
+    except Exception:
+        continue
+    for name, s in (c.get("mcp_servers") or {}).items():
+        if isinstance(s, dict) and s.get("auth") == "oauth" and s.get("url") and s.get("enabled", True) is not False:
+            urls.setdefault(name, {}).setdefault(s["url"], []).append(os.path.basename(home) if home != H else "default")
+print("; ".join(f"{n}: " + " vs ".join(f"{u} ({len(p)} profiles: {', '.join(p[:3])})" for u, p in m.items()) for n, m in urls.items() if len(m) > 1))
+PY
+)
+[ -n "$mcpdiff" ] && p+=("profiles sharing ~/.hermes/shared-mcp-tokens use different URLs for an OAuth MCP server, so some of them lose their sign-in: $mcpdiff. Use one URL per server for all sharing profiles, or give the odd profile its own mcp-tokens folder and sign it in")
 # disk space
 use=$(df --output=pcent "$HOME" | tail -1 | tr -dc 0-9); [ "${use:-0}" -ge 85 ] && p+=("home filesystem is ${use}% full")
 # /tmp is a RAM tmpfs with a per-user quota on some VMs: a stale 2.3 GB SDK copy there stopped tests with errno 122 (1 Dec)
