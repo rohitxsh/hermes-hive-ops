@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+## 2.3.0 — 2026-12-18
+
+- README: Hermes v1.0.7 badge and tested-on line (all local patches applied unchanged; rehearsal 26/26 and 27/27).
 - Rule 55: with auto mode ON, agents merge PRs themselves without a human PR approval (QA on the final head, threads resolved, checks green and required security sign-offs still apply; production deploys, releases and spending keep their human approvals).
 - `hermes-restart-idle --poweroff`: the `--reboot` drain, then power the VM off so the host can apply cold-start changes (VM RAM) and start it again.
 - `independent-review` skill: lens tasks set `option: review` when a `review` delegation route exists, so reviewers use that route (and its fallback) instead of inheriting the parent's model; synced the "save raw output first" step from the VMs.
