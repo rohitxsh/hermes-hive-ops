@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `inbox`: on mornings other than Monday, the post shows only current-focus questions in full and collapses older ones into one line; Monday keeps the full list.
 - `inbox`: escalated issues go to the person the assistant's note names, with that note as the ask (not "see the issues list" in the owner's brief); a "no new ask" note drops the item; post-launch waits sink to the bottom; asks whose date has passed are marked.
 - Self-check: profiles sharing MCP sign-ins (`~/.hermes/shared-mcp-tokens`) must use one URL per OAuth server; Hermes v1.0.7 binds stored tokens to the exact URL, so a profile with a different URL silently loses its tools.
 - Rule 79: every `kanban_*` call passes `task_id`, also on your own card in a card run (Hermes has no fallback to the current card).

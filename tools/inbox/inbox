@@ -277,7 +277,23 @@ def group_same(entries, min_n=3):
     return out
 
 
-def render(person, items, guild, full, repo_url=None, people=()):
+FULL_LIST_WDAY = 0   # Monday: the morning post lists everything; other days only the current work (18 Dec)
+
+
+def render(person, items, guild, full, repo_url=None, people=(), today=None, collapse=True):
+    today = today or time.localtime()
+    if full and collapse and today.tm_wday != FULL_LIST_WDAY:
+        # Questions outside the current focus (config "focus") stay on their cards; on other mornings they are one line,
+        # so the list people read daily is what they can act on now (two people had 33 and 39 mostly older questions).
+        cur = [i for i in items if i.get("priority", 3) < 3]
+        older = [i for i in items if i.get("priority", 3) >= 3]
+        if older:
+            body = (render(person, cur, guild, True, repo_url, people, today, collapse=False) if cur
+                    else f"<@{person['discord']}> Nothing in the current work is waiting on you today.")
+            n = len(group_same(shape(older, person, people or [person], repo_url)))
+            oldest = max((i.get("hours") or 0) for i in older)
+            return (body + f"\n\n-# {n} older question{'s' if n != 1 else ''} outside the current work"
+                    + (f" (oldest {fmt_age(oldest)})" if oldest else "") + " are left out today; the full list comes on Mondays.")
     entries = group_same(shape(items, person, people or [person], repo_url))
     for e in entries:
         e["link"] = e["link"].replace("{guild}", str(guild))
@@ -579,6 +595,15 @@ def selftest():
     assert past_date_note("Can you attend on 16 December 18:00?", t0) == " (that date has passed)"
     assert past_date_note("Can you attend on 20 Dec?", t0) == "" and past_date_note("due 5 Jan", t0) == ""
     assert past_date_note("no date here", t0) == ""
+    me = {"key": "b", "name": "Bee", "discord": "9", "aliases": ["Bee"]}
+    mk = lambda i, pr, h: {"id": f"c{i}", "title": f"Item {i}", "summary": f"Waiting on Bee for answer {i}.", "hours": h,
+                           "link": None, "thread": None, "owner_missing": False, "priority": pr, "others": []}
+    fri, mon = time.localtime(t0), time.localtime(t0 + 3 * 86400)
+    txt = render(me, [mk(1, 1, 5), mk(2, 3, 200), mk(3, 3, 100)], "g", True, people=[me], today=fri)
+    assert "Item 1" in txt and "Item 2" not in txt and "2 older questions outside the current work (oldest 8 days)" in txt, txt
+    assert "Item 2" in render(me, [mk(1, 1, 5), mk(2, 3, 200)], "g", True, people=[me], today=mon)
+    only_old = render(me, [mk(2, 3, 200)], "g", True, people=[me], today=fri)
+    assert only_old.startswith("<@9> Nothing in the current work") and "1 older question outside" in only_old, only_old
     people = [{"key": "a", "name": "A", "discord": "1"}, {"key": "b", "name": "B", "discord": "2"}]
     summ = stalled_summary({"a": [], "b": [{"hours": 100}, {"hours": 10}]}, people, "a")
     assert "B: 1 item(s) waiting 3+ days, oldest 4 days" in summ, summ
@@ -612,7 +637,7 @@ def _selftest_orig():
     assert two["r"][0]["link"] == "https://github.com/o/r/issues/7"
     assert out["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000040"
     assert items_from([{"id": "t_8", "title": "q", "reason": "waiting on devops1 for x (https://discord.com/channels/9/1000000000000000060);"}], [], people, "r")["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000060"
-    txt = render(people[0], out["r"], "9", True, "https://github.com/o/r", people)
+    txt = render(people[0], out["r"], "9", True, "https://github.com/o/r", people, collapse=False)
     assert txt.startswith("<@1> Good morning: **2 questions are waiting on you**") and "Needs an owner: " in txt, txt
     assert "discord.com/channels/9/1000000000000000050" in txt
     assert render(people[0], [], "9", False) == "" and "Nothing is waiting" in render(people[0], [], "9", True)
@@ -645,7 +670,7 @@ def _selftest_orig():
     assert order == ["pr6", "t_21", "pr7", "t_20", "t_22", "t_23", "t_24"], order
     dep = dict(pr_ok, number=8, title="bump deps", url="u8")
     assert items_from([], [dep], people, "r", r"(?i)login")["r"][0]["priority"] == 2   # green but outside the focus
-    txt = render(people[0], o, "9", True, "https://github.com/o/r", people)
+    txt = render(people[0], o, "9", True, "https://github.com/o/r", people, collapse=False)
     assert "### 🔴 Do first" in txt and "### 🟡 Quick decisions" in txt and txt.index("PR #6") < txt.index("Login journey"), txt
     assert "(CI still running)" in txt and "Start with these 4." in txt
     # plain wording: no planning codes, the question itself, Why when given, one entry per issue, reviews in a grid
@@ -660,7 +685,7 @@ def _selftest_orig():
     rv += [dict(rv[0], id="t_99"), {"id": "t_50", "title": "E1: price", "summary": "Waiting on owner1 for x. Ask: Can drivers "
            "change the price? Why: Decides the posting screen. See #50.", "hours": 10, "link": None, "thread": None,
            "owner_missing": False, "priority": 3, "others": ["a"]}]
-    t2 = render(people[0], rv, "9", True, "https://github.com/o/r", people)
+    t2 = render(people[0], rv, "9", True, "https://github.com/o/r", people, collapse=False)
     assert "answers 2 open items" in t2 and "[#40](https://github.com/o/r/issues/40)" in t2 and "t_" not in t2, t2
     assert "### ⚪ Screen reviews" in t2 or "Do first" in t2
     assert "**Can drivers change the price?**" in t2 or "> **Ask:** Can drivers change the price?" in t2
