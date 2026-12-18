@@ -20,6 +20,8 @@ live the quota guard writes its own allowlist into the marker instead of the con
 marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
 --reboot reboots the whole VM instead (after a kernel oops, which leaves the VM degraded): it also waits for detached
 coding runs and in-flight script-only cron executions, stops the gateway, writes the dispatch list back, syncs, then reboots.
+--poweroff does the same but powers the VM off, for changes the hypervisor applies only on a cold start (VM RAM); the host
+starts the VM again.
 """
 import argparse
 import datetime
@@ -480,7 +482,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="restart anyway after the wait (outage recovery only)")
     ap.add_argument("--reboot", action="store_true", help="reboot the VM instead of restarting the gateway")
+    ap.add_argument("--poweroff", action="store_true",
+                    help="like --reboot, but power the VM off (the host starts it again, e.g. to apply a RAM change)")
     a = ap.parse_args()
+    a.reboot = a.reboot or a.poweroff   # same drain and checks; only the last step differs
     if not a.dry_run:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # systemctl stop: still restore dispatch below
         recover_stale()
@@ -536,8 +541,8 @@ def main():
                 drain_end()      # the gateway starts after the reboot with the normal dispatch list
                 draining = None
             os.sync()
-            log("dispatch restored and disks synced: rebooting the VM")
-            systemctl("reboot")
+            log("dispatch restored and disks synced: " + ("powering the VM off" if a.poweroff else "rebooting the VM"))
+            systemctl("poweroff" if a.poweroff else "reboot")
             return 0
         old = main_pid()
         systemctl("kill", "-s", "SIGUSR1", "--kill-whom=main", UNIT)
