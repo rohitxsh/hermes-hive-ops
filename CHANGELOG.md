@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 55: with auto mode ON, agents merge PRs themselves without a human PR approval (QA on the final head, threads resolved, checks green and required security sign-offs still apply; production deploys, releases and spending keep their human approvals).
 - `hermes-restart-idle --poweroff`: the `--reboot` drain, then power the VM off so the host can apply cold-start changes (VM RAM) and start it again.
 - `independent-review` skill: lens tasks set `option: review` when a `review` delegation route exists, so reviewers use that route (and its fallback) instead of inheriting the parent's model; synced the "save raw output first" step from the VMs.
 - Rule 28: ordinary chat replies stay under about 150 words (longer goes in the issue/PR/doc with a short summary and link); no card ids, paths or command names in replies unless asked.
