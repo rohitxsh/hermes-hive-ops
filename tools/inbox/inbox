@@ -68,6 +68,7 @@ def api(tok, method, path, body=None):
             raise
 
 
+LATER = re.compile(r"post-?launch|after (?:the )?launch|backlog prioriti[sz]ation", re.I)
 WAIT = re.compile(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", re.I)
 
 
@@ -101,13 +102,14 @@ def items_from(cards, prs, people, default, focus=None):
             hit = named(reason)
         link = re.search(r"https://(?:discord\.com/channels/\S+|github\.com/\S+/(?:pull|issues)/\d+)", reason)
         thread = re.search(r"\b(1[0-9]{17,19})\b", reason)
-        item = {"id": c["id"], "title": c.get("title") or "", "summary": the_ask(reason), "hours": c.get("waiting_hours"),
+        item = {"id": c["id"], "title": c.get("title") or "", "summary": the_ask(reason) + past_date_note(the_ask(reason)),
+                "hours": c.get("waiting_hours"),
                 "link": link.group(0).rstrip(").,;") if link else None, "thread": thread.group(1) if thread else None,
-                "owner_missing": not hit}
+                "owner_missing": not hit, "later": bool(LATER.search(reason))}
         for k in hit or [default]:
             # each person sees the wait that names them, not an earlier wait on someone else
             m = next((m for m in WAIT.finditer(reason) if k in named(m.group(1))), None)
-            mine = dict(item, summary=the_ask(reason[m.start():])) if m else dict(item)
+            mine = dict(item, summary=the_ask(reason[m.start():]) + past_date_note(the_ask(reason[m.start():]))) if m else dict(item)
             mine["others"] = [x for x in hit if x != k]
             out[k].append(mine)
     for pr in prs or []:
@@ -127,7 +129,29 @@ def items_from(cards, prs, people, default, focus=None):
         for it in items:
             if "priority" not in it:
                 it["priority"] = 1 if focus and re.search(focus, it["title"]) else 3
+            if it.get("later"):
+                it["priority"] = 4   # post-launch backlog waits never lead the morning list (18 Dec)
     return out
+
+
+MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+
+
+def past_date_note(text, now=None):
+    """" (that date has passed)" when the ask names a day-and-month that is already over (18 Dec: briefs still asked
+    people about a 16 December session two days later), else "". Dates up to 3 months ahead are taken as this year."""
+    now = now or time.time()
+    today = time.localtime(now)
+    for d, m in re.findall(r"\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b", text or ""):
+        mon = MONTHS[m.lower()]
+        year = today.tm_year + (1 if mon < today.tm_mon - 9 else 0)
+        try:
+            when = time.mktime((year, mon, int(d), 23, 59, 0, 0, 0, -1))
+        except (OverflowError, ValueError):
+            continue
+        if when < now:
+            return " (that date has passed)"
+    return ""
 
 
 def the_ask(reason):
@@ -363,14 +387,49 @@ def gather(conf):
             prs = [dict(p, _wait=ph.pr_wait(p), _ci=ph.ci_state(p)) for p in allp if ph.needs_human(p)]
     conf["_repo"] = f"https://github.com/{repo}" if repo else None
     out = items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
-    out[conf["default"]].extend(admin_requests())
+    for key, it in route_requests(admin_requests(), conf["people"], conf["default"]):
+        out.setdefault(key, []).append(it)
     return out
 
 
-def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5):
-    """Open issues the assistant marked blocked or asked about (it can't finish them alone): they need the admin."""
+def route_requests(reqs, people, default):
+    """[(key, item)]: an escalated issue goes to whoever the assistant's note says it waits on ("Waiting on Sam
+    to ..."), with that note as the ask; with no named person it stays with the default person, and the note (when
+    there is one) replaces the generic text. A note saying there is no new ask drops the item (18 Dec: two drift
+    reports that waited on someone else sat in the owner's Do first as "see the issues list")."""
+    out = []
+    for it in reqs:
+        note = it.pop("note", "") or ""
+        if re.search(r"\bno (?:new )?ask\b", note, re.I):
+            continue
+        hit = []
+        for w in waiting_scopes(note):
+            hit += [p["key"] for p in people if any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", w, re.I)
+                                                   for a in p.get("aliases", []) + [p.get("name", "")] if a)]
+        hit = list(dict.fromkeys(hit))
+        if hit:
+            ask = re.sub(r"(?i)^waiting (?:on|for) .+? to (?=\w)", "", the_ask(note), count=1)
+            ask = ask[:1].upper() + ask[1:]   # the person's own list says what to do, not "Waiting on <them> to ..."
+            for k in hit:
+                out.append((k, dict(it, summary=ask, priority=1)))
+        else:
+            out.append((default, dict(it, summary="Needs you: " + first_sentence(note)) if note else it))
+    return out
+
+
+def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5,
+                   state=f"{H}/agents/issues/assistant-handled.json"):
+    """Open issues the assistant marked blocked or asked about (it can't finish them alone), each with the assistant's
+    note from the issue state ("note") for route_requests."""
     if not os.path.exists(path):
         return []
+    notes = {}
+    try:   # the issue handler's outcomes: {"<id>": {"outcome", "note", "at"}} (issues handled; the digest never writes it)
+        for k, r in json.load(open(state, encoding="utf-8")).items():
+            if isinstance(r, dict):
+                notes[k] = (r.get("note") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        pass
     now = now or time.time()
     out, section = [], ""
     for line in open(path, encoding="utf-8"):
@@ -396,7 +455,8 @@ def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5):
         text = re.sub(r"\s*\([A-Z][A-Z0-9_-]{2,}\)", "", text)        # planning codes such as "(DRIFT)"
         out.append({"id": f"iss{cols[0]}", "title": short(text, 90),
                     "summary": "Needs you: the assistant can't finish this alone (see the issues list).",
-                    "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0})
+                    "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0,
+                    "note": notes.get(cols[0], "")})
     return out
 
 
@@ -503,8 +563,22 @@ def selftest():
                             "| abc123 | 12-04 17:00 | 12-04 17:00 | 1 | team-dev | REPORTED | report-issue | [assistant: blocked] edit the guarded file |\n"
                             "| def456 | 12-04 17:50 | 12-04 17:50 | 1 | team-dev | REPORTED | report-issue | [assistant: fixed] done |\n"
                             "## Resolved (1)\n| old999 | 12-01 10:00 | 12-01 10:00 | 1 | x | REPORTED | r | [assistant: blocked] old |\n")
-        got = admin_requests(md, now)
+        got = admin_requests(md, now, state=f"{d}/none.json")
         assert [g["id"] for g in got] == ["issabc123"] and got[0]["priority"] == 0, got
+        ppl = [{"key": "r", "name": "R", "aliases": ["Owner"]}, {"key": "am", "name": "Sam", "aliases": ["Sam"]}]
+        base = {"id": "issx", "title": "drift", "summary": "x", "hours": 1, "priority": 0}
+        routed = route_requests([dict(base, note="Waiting on Sam to add the secret name to the inventory.")], ppl, "r")
+        assert routed[0][0] == "am" and routed[0][1]["summary"].startswith("Add the secret name"), routed
+        assert route_requests([dict(base, note="Existing decision updated; no new ask.")], ppl, "r") == []
+        assert route_requests([dict(base, note="")], ppl, "r")[0] == ("r", dict(base))
+    later = items_from([{"id": "c1", "title": "HG1-B1 backlog", "status": "scheduled",
+                         "reason": "waiting on Bee for separate post-launch backlog prioritization."}],
+                       [], [{"key": "b", "name": "Bee", "discord": "9", "aliases": ["Bee"]}], "b", r"(?i)HG1")
+    assert later["b"][0]["priority"] == 4, later
+    t0 = time.mktime(time.strptime("2026-12-18 12:00", "%Y-%m-%d %H:%M"))
+    assert past_date_note("Can you attend on 16 December 18:00?", t0) == " (that date has passed)"
+    assert past_date_note("Can you attend on 20 Dec?", t0) == "" and past_date_note("due 5 Jan", t0) == ""
+    assert past_date_note("no date here", t0) == ""
     people = [{"key": "a", "name": "A", "discord": "1"}, {"key": "b", "name": "B", "discord": "2"}]
     summ = stalled_summary({"a": [], "b": [{"hours": 100}, {"hours": 10}]}, people, "a")
     assert "B: 1 item(s) waiting 3+ days, oldest 4 days" in summ, summ
