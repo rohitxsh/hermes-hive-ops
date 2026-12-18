@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 79: every `kanban_*` call passes `task_id`, also on your own card in a card run (Hermes has no fallback to the current card).
 ## 2.3.0 — 2026-12-18
 
 - README: Hermes v1.0.7 badge and tested-on line (all local patches applied unchanged; rehearsal 26/26 and 27/27).
