@@ -439,6 +439,13 @@ if [ -f "$kd" ]; then
     while IFS= read -r l; do [ -n "$l" ] && p+=("orphan wait: $l"); done <<< "$ow"
   else p+=("kanban-doctor orphan-waits failed: $(tail -1 <<< "$ow" | cut -c1-200)"); fi
 fi
+# Hermes backups are fresh (19 Dec 2026: one VM's copy to the backup drive had silently stopped for a month)
+fresh() { [ -n "$1" ] && [ $(( $(date +%s) - $(stat -c %Y "$1") )) -lt 129600 ]; }
+fresh "$(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \
+  || p+=("no Hermes backup zip from the last 36 h in ~/hermes-backups: check the 'hermes backup' cron job")
+bx=${HERMES_BACKUP_COPY_DIR:-/mnt/ext-backup}
+mountpoint -q "$bx" && ! fresh "$(ls -1t "$bx"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \
+  && p+=("no Hermes backup copy from the last 36 h on $bx: the backup job's drive copy is not running")
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi
