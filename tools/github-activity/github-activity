@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""github-activity (2026-12-19): post a compact feed of GitHub activity (issues, PRs, reviews, comments, releases)
+to one Discord thread, so people see what agents and the team posted on GitHub without opening it.
+
+  github-activity            post new activity since the last run (run every few minutes from cron)
+  github-activity --init     remember the current position without posting (first install)
+  github-activity --selftest
+
+Config ~/agents/github-activity/config.json: {"repos": ["owner/repo"], "thread": "<discord thread id>",
+"agents": ["<github login of the agents' account>"]}. Agents' comments show only their first line (people read the
+full text on GitHub); everyone else's show a short excerpt. Code pushes, labels, assignments and inline review
+comments are left out. Reads GitHub with `gh`; posts with the gateway's sealed Discord bot token (never printed),
+mentions disabled and link previews off. State (last event id per repo) is in ~/agents/github-activity/state.json.
+GitHub's events feed can lag a few minutes behind the website.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+D = os.path.expanduser("~/agents/github-activity")
+os.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", "")  # gh lives here; cron has a bare PATH
+CRED = "/etc/credstore.encrypted/discord_bot_token"
+LIMIT = 1900
+
+
+def excerpt(body, agent):
+    text = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    first = re.sub(r"[*_`>#]+", "", lines[0]).strip() if lines else ""
+    n = 140 if agent else 200
+    return first if len(first) <= n else first[: n - 1].rstrip() + "…"
+
+
+def line(ev, agents, pr=lambda n: {}):
+    """pr(n) returns the full pull request: the events feed only carries a PR's number, ids and API url."""
+    t, p, who = ev["type"], ev.get("payload", {}), ev["actor"]["login"]
+    a = p.get("action")
+    if t == "IssuesEvent" and a in ("opened", "closed", "reopened"):
+        i = p["issue"]
+        how = " (not planned)" if a == "closed" and i.get("state_reason") == "not_planned" else ""
+        icon = {"opened": "🆕", "closed": "✅", "reopened": "♻️"}[a]
+        return f"{icon} Issue [#{i['number']}](<{i['html_url']}>) {a}{how}: {i['title']} · {who}"
+    if t == "PullRequestEvent" and a in ("opened", "reopened", "closed", "ready_for_review"):
+        n = p.get("number") or p["pull_request"]["number"]
+        r = {"number": n, "title": "", "html_url": "", **p["pull_request"], **(pr(n) or {})}
+        r["html_url"] = r.get("html_url") or f"https://github.com/{ev['repo']['name']}/pull/{n}"
+        if a == "closed":
+            a, icon = ("merged", "🟣") if r.get("merged") else ("closed", "⛔")
+        else:
+            icon = {"opened": "🔀", "reopened": "♻️", "ready_for_review": "👀"}[a]
+            if a == "opened" and r.get("draft"):
+                a = "opened as draft"
+        return f"{icon} PR [#{r['number']}](<{r['html_url']}>) {a.replace('_', ' ')}: {r['title']} · {who}"
+    if t == "PullRequestReviewEvent" and a in ("created", "submitted"):
+        rv, r = p["review"], p["pull_request"]
+        rv.setdefault("html_url", f"https://github.com/{ev['repo']['name']}/pull/{r['number']}")
+        state = (rv.get("state") or "").lower()
+        if state == "approved":
+            return f"👍 PR [#{r['number']}](<{rv['html_url']}>) approved by {who}"
+        if state == "changes_requested":
+            return f"✋ PR [#{r['number']}](<{rv['html_url']}>) changes requested by {who}"
+        return None
+    if t == "IssueCommentEvent" and a == "created":
+        i, c = p["issue"], p["comment"]
+        kind = "PR" if i.get("pull_request") else "issue"
+        return f"💬 {who} on {kind} [#{i['number']}](<{c['html_url']}>): {excerpt(c.get('body'), who in agents)}"
+    if t == "ReleaseEvent" and a == "published":
+        r = p["release"]
+        return f"🏷️ Release [{r.get('name') or r['tag_name']}](<{r['html_url']}>) published · {who}"
+    return None
+
+
+def chunks(lines):
+    out, cur = [], ""
+    for l in lines:
+        l = l[:LIMIT]
+        if cur and len(cur) + 1 + len(l) > LIMIT:
+            out.append(cur)
+            cur = ""
+        cur = f"{cur}\n{l}" if cur else l
+    return out + ([cur] if cur else [])
+
+
+def events(repo):
+    evs = []
+    for page in (1, 2, 3):
+        r = subprocess.run(["gh", "api", f"repos/{repo}/events?per_page=100&page={page}"], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"github-activity: gh api failed for {repo}: {r.stderr.strip()[:200]}")
+        batch = json.loads(r.stdout or "[]")
+        evs += batch
+        if len(batch) < 100:
+            break
+    # Event ids are not one sequence (push/branch events use another range), so order by time, then id.
+    return sorted(evs, key=lambda e: (e["created_at"], int(e["id"])))
+
+
+def post(thread, text):
+    tok = subprocess.run(["sudo", "-n", "systemd-creds", "decrypt", CRED, "-"], capture_output=True, text=True).stdout.strip()
+    if not tok:
+        sys.exit("github-activity: can't read the bot token credential")
+    body = json.dumps({"content": text, "allowed_mentions": {"parse": []}, "flags": 4}).encode()
+    req = urllib.request.Request(f"https://discord.com/api/v10/channels/{thread}/messages", data=body, method="POST",
+                                 headers={"Authorization": "Bot " + tok, "Content-Type": "application/json",
+                                          "User-Agent": "DiscordBot (hermes-hive-ops, 1)"})
+    urllib.request.urlopen(req, timeout=60).read()
+
+
+def advance(evs, prev):
+    """(new events, new position). The position is every event id in the fetched window plus the window's oldest
+    time: an event is new when it wasn't in the last window and isn't older than it."""
+    seen, ts = set(prev.get("seen", [])), prev.get("ts", "")
+    new = [e for e in evs if e["id"] not in seen and e["created_at"] >= ts]
+    pos = {"ts": min(e["created_at"] for e in evs), "seen": [e["id"] for e in evs]} if evs else None
+    return new, pos
+
+
+def run(init=False):
+    cfg = json.load(open(f"{D}/config.json"))
+    sp = f"{D}/state.json"
+    state = json.load(open(sp)) if os.path.exists(sp) else {}
+    agents = set(cfg.get("agents", []))
+    for repo in cfg["repos"]:
+        evs = events(repo)
+        prev = state.get(repo) if isinstance(state.get(repo), dict) else {}
+        new, pos = advance(evs, prev)
+        if pos:
+            state[repo] = pos
+        if init or not prev:
+            continue  # first run: remember the position, don't flood the thread with old activity
+        cache = {}
+
+        def pr(n):
+            if n not in cache:
+                r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{n}"], capture_output=True, text=True)
+                cache[n] = json.loads(r.stdout) if r.returncode == 0 else {}
+            return cache[n]
+        lines = [l for l in (line(e, agents, pr) for e in new) if l]
+        for text in chunks(lines):
+            post(cfg["thread"], text)
+    tmp = sp + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, sp)
+
+
+def selftest():
+    actor = {"login": "bot1"}
+    repo = {"name": "o/r"}
+    iss = {"number": 7, "title": "Fix it", "html_url": "https://x/7", "state_reason": "completed"}
+    pr = {"number": 8, "title": "Add it", "html_url": "https://x/8", "merged": True, "draft": False}
+    cases = [
+        ({"type": "IssuesEvent", "actor": actor, "payload": {"action": "closed", "issue": iss}}, "✅ Issue [#7]"),
+        ({"type": "PullRequestEvent", "actor": actor, "payload": {"action": "closed", "number": 8, "pull_request": {"number": 8, "url": "api"}}}, "🟣 PR [#8](<https://x/8>) merged: Add it"),
+        ({"type": "PullRequestEvent", "actor": actor, "payload": {"action": "opened", "number": 9, "pull_request": {"number": 9}}}, "🔀 PR [#9](<https://github.com/o/r/pull/9>) opened"),
+        ({"type": "PullRequestReviewEvent", "actor": {"login": "p"}, "payload": {"action": "created", "pull_request": pr,
+          "review": {"state": "approved", "html_url": "https://x/8#r"}}}, "👍 PR [#8](<https://x/8#r>) approved by p"),
+        ({"type": "IssueCommentEvent", "actor": actor, "payload": {"action": "created", "issue": iss,
+          "comment": {"html_url": "https://x/7#c", "body": "<!-- k -->\n**Done.** All good\n\nDetails..."}}}, "💬 bot1 on issue [#7](<https://x/7#c>): Done. All good"),
+        ({"type": "PushEvent", "actor": actor, "payload": {}}, None),
+        ({"type": "IssuesEvent", "actor": actor, "payload": {"action": "labeled", "issue": iss}}, None),
+    ]
+    for ev, want in cases:
+        ev["repo"] = repo
+        got = line(ev, {"bot1"}, lambda n: pr if n == 8 else {})
+        assert (got is None) if want is None else (got or "").startswith(want), (ev["type"], got)
+    long = excerpt("x" * 500, True)
+    assert len(long) == 140 and long.endswith("…")
+    e = lambda i, t: {"id": i, "created_at": t}
+    new, pos = advance([e("30", "2026-01-01T10:00:00Z"), e("24", "2026-01-01T10:05:00Z")], {})
+    assert len(new) == 2 and pos["ts"] == "2026-01-01T10:00:00Z"
+    new, pos2 = advance([e("30", "2026-01-01T10:00:00Z"), e("24", "2026-01-01T10:05:00Z"), e("25", "2026-01-01T10:06:00Z")], pos)
+    assert [x["id"] for x in new] == ["25"]  # a smaller id that is newer still counts; nothing repeats
+    parts = chunks(["a" * 1000, "b" * 1000, "c" * 10])
+    assert len(parts) == 2 and all(len(p) <= LIMIT for p in parts)
+    print("github-activity selftest: ok")
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1:2]
+    if arg == ["--selftest"]:
+        selftest()
+    elif arg == ["--init"]:
+        run(init=True)
+    elif not arg:
+        run()
+    else:
+        sys.exit(__doc__)
