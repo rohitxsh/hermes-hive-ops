@@ -24,7 +24,10 @@ on the card and in GitHub, and Hermes recreates a worktree when a card reopens. 
 ~/.local/state/disk-samples; `--growth` prints one warning line when / grew by more than GROWTH_GB (default 10) in
 the last day (the self-check reports it). It then runs `hermes pm gc`, which removes the dependency environments
 of old Hermes and plugin versions once nothing has used them for a day, and removes anonymous Docker volumes (64-hex
-names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Prints one summary line when it freed space; `--dry-run` lists what it
+names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Since
+19 Dec it also removes dated backup copies (`*.bak*`, `*.orig*`, `*.pre-<date>*` files in ~/agents and ~/.hermes/scripts,
+not in config-history or backups) older than BAK_DAYS (default 7), coding-run logs in ~/.local/state/claude-runs older
+than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
@@ -54,6 +57,9 @@ WORK_TMP_DAYS = float(os.environ.get("WORKSPACE_WORK_TMP_DAYS", 2))  # ~/work/tm
 WORK_DAYS = float(os.environ.get("WORKSPACE_WORK_DAYS", 7))
 GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
 DOCKER_DAYS = float(os.environ.get("WORKSPACE_DOCKER_DAYS", 2))
+BAK_DAYS = float(os.environ.get("WORKSPACE_BAK_DAYS", 7))
+RUNLOG_DAYS = float(os.environ.get("WORKSPACE_RUNLOG_DAYS", 14))
+BAK = re.compile(r"\.(bak|orig)([-._].*)?$|\.pre-[\w.-]*20\d{6}")  # dated copies agents leave beside an edit
 TEMP = re.compile(r"^(ci-[\w.-]+|.*\.tmp[\w.-]*|[\w.-]+-\d{8}-\d{4}\.[A-Za-z0-9]{6})$")  # local-CI runs, mktemp dirs
 RUN = re.compile(r"\d{4}")  # a date, time or run number in the name marks a per-run copy
 DATED = re.compile(r"20\d{6}")
@@ -286,6 +292,40 @@ def docker_volumes(now, dry=False):
     return removed
 
 
+def plan_files(now, home=H):
+    """Old dated backup copies and coding-run logs: (path, why) for plain files only."""
+    out = []
+    for top in (f"{home}/agents", f"{home}/.hermes/scripts"):
+        for root, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if d not in ("config-history", "backups", ".git", "src")] if root == top else \
+                      ([] if root.count(os.sep) - top.count(os.sep) >= 2 else [d for d in dirs if d != ".git"])
+            for f in files:
+                p = os.path.join(root, f)
+                if BAK.search(f) and os.path.isfile(p) and not os.path.islink(p) and now - os.path.getmtime(p) > BAK_DAYS * 86400:
+                    out.append((p, f"backup copy older than {BAK_DAYS:g} days"))
+    runs = f"{home}/.local/state/claude-runs"
+    for p in glob.glob(f"{runs}/*"):
+        if os.path.isfile(p) and now - os.path.getmtime(p) > RUNLOG_DAYS * 86400:
+            out.append((p, f"coding-run log older than {RUNLOG_DAYS:g} days"))
+    return out
+
+
+def docker_cache(dry=False):
+    """Docker build cache older than 3 days and dangling images; tagged images (a local stack's) stay."""
+    if dry or not shutil.which("docker"):
+        return ""
+    freed = []
+    for cmd in (["docker", "builder", "prune", "-f", "--filter", "until=72h"], ["docker", "image", "prune", "-f"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        m = re.search(r"Total(?: reclaimed space)?:\s*([\d.]+\s*[kMGT]?B)", r)
+        if m and not m.group(1).startswith("0"):
+            freed.append(m.group(1))
+    return " + ".join(freed)
+
+
 def selftest():
     d = tempfile.mkdtemp()
     try:
@@ -358,6 +398,19 @@ def selftest():
         shutil.rmtree(d)
 
 
+def selftest_files():
+    d = tempfile.mkdtemp(); now = time.time(); old = now - 30 * 86400
+    os.makedirs(f"{d}/agents/issues"); os.makedirs(f"{d}/agents/config-history"); os.makedirs(f"{d}/.local/state/claude-runs")
+    for rel, t in [("agents/HANDOFF.md.bak-2026-12-01", old), ("agents/HANDOFF.md", old), ("agents/issues/state.json.bak-2026-12-01", old),
+                   ("agents/issues/state.json.bak-2026-12-19", now), ("agents/config-history/x.bak-2026-12-01", old),
+                   ("agents/notes.pre-edit-20261201", old), (".local/state/claude-runs/a.status", old), (".local/state/claude-runs/b.status", now)]:
+        open(f"{d}/{rel}", "w").close(); os.utime(f"{d}/{rel}", (t, t))
+    got = sorted(os.path.relpath(p, d) for p, _ in plan_files(now, d))
+    assert got == [".local/state/claude-runs/a.status", "agents/HANDOFF.md.bak-2026-12-01", "agents/issues/state.json.bak-2026-12-01",
+                   "agents/notes.pre-edit-20261201"], got
+    shutil.rmtree(d)
+
+
 def free_bytes():
     st = os.statvfs(WS)
     return st.f_bavail * st.f_frsize
@@ -382,6 +435,7 @@ def main():
     now, cwds = time.time(), live_cwds()
     work_tmp = plan_tmp(f"{H}/work/tmp", now, os.getuid(), cwds, WORK_TMP_DAYS) if os.path.isdir(f"{H}/work/tmp") else []
     items = plan(conn, WS, now, cwds) + plan_tmp("/tmp", now, os.getuid(), cwds) + work_tmp + plan_work(f"{H}/work", now, cwds)
+    files = plan_files(now)
     before, removed = free_bytes(), 0
     for p, why in items:
         if "--dry-run" in sys.argv:
@@ -391,6 +445,17 @@ def main():
         shutil.rmtree(p, ignore_errors=True)
         removed += not os.path.exists(p)
         time.sleep(2)
+    nf = 0
+    for p, why in files:
+        if "--dry-run" in sys.argv:
+            print(f"would remove {p.replace(H, '~')} ({why})")
+            continue
+        try:
+            os.remove(p); nf += 1
+        except OSError:
+            pass
+    if nf:
+        print(f"{time.strftime('%F %T')} workspace-clean removed {nf} old backup copies and coding-run logs")
     freed = free_bytes() - before
     if removed:  # removed worktrees leave stale entries in their main checkouts
         for git in glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git"):
@@ -407,6 +472,9 @@ def main():
                 print(f"{time.strftime('%F %T')} {gc.stdout.strip().splitlines()[-1]}")
         except (OSError, subprocess.TimeoutExpired):
             pass
+        dc = docker_cache()
+        if dc:
+            print(f"{time.strftime('%F %T')} workspace-clean freed Docker build cache / dangling images: {dc}")
         n = docker_volumes(time.time())
         if n:
             print(f"{time.strftime('%F %T')} workspace-clean removed {n} unused anonymous Docker volumes")
@@ -414,4 +482,4 @@ def main():
 
 
 if __name__ == "__main__":
-    selftest() if "--selftest" in sys.argv else main()
+    (selftest(), selftest_files(), print("files selftest ok")) if "--selftest" in sys.argv else main()
