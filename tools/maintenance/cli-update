@@ -1,13 +1,18 @@
 #!/bin/bash
 # Daily update of the coding CLIs (Claude Code native install, Codex CLI from npm under ~/.local), run from cron.
-# Skips the day when a coding run is active, so a version never changes under a running ticket. Logs one line per
-# change to ~/.local/state/cli-update.log; silent when nothing changed. Install: crontab line
-#   20 4 * * * $HOME/agents/src/cli-update/cli-update
+# Skips while a coding run is active, so a version never changes under a running ticket; cron tries hourly from 04:20
+# to 09:20 and the first try without a coding run does the day's update (a busy VM skipped whole days before, 19 Dec).
+# Logs one line per change to ~/.local/state/cli-update.log; silent when nothing changed. Install: crontab line
+#   20 4-9 * * * $HOME/agents/src/cli-update/cli-update
 export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 LOG=$HOME/.local/state/cli-update.log; mkdir -p "$(dirname "$LOG")"
+DAY=$HOME/.local/state/cli-update.day
+[ "$(cat "$DAY" 2>/dev/null)" = "$(date +%F)" ] && exit 0   # today's update already ran
 if pgrep -f -- '(^|/)claude .*(-p|--print)|codex (exec|review)' >/dev/null; then
-  echo "$(date '+%F %T') skipped: a coding run is active" >> "$LOG"; exit 0
+  [ "$(date +%-H)" -ge 9 ] && echo "$(date '+%F %T') skipped: a coding run was active at every try today" >> "$LOG"
+  exit 0
 fi
+date +%F > "$DAY"
 if command -v claude >/dev/null; then
   a=$(claude --version 2>/dev/null | head -1)
   timeout 600 claude update >/dev/null 2>&1
