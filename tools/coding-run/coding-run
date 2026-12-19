@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""coding-run (2026-12-19): start, check and resume a detached Claude Code or Codex CLI coding run, the same way
+for every agent (agents had written 160+ one-off launcher scripts with eight different status formats, and some
+runs died with `claude: command not found` because PATH was missing).
+
+  coding-run start NAME --cwd DIR (--prompt-file FILE | --prompt TEXT) [--codex] [--model M] [--effort LEVEL]
+                   [--resume SESSION_ID] [--max-turns N] [--heavy] [--no-gate]
+  coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
+  coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
+                             interactive chat run it as one background terminal job with notify_on_complete
+  coding-run --selftest
+
+Files in ~/.local/state/claude-runs/: NAME.prompt, NAME.status ("RUNNING <start time>", then "DONE <exit code>"),
+NAME.json (Claude Code) or NAME.jsonl (Codex), NAME.summary.txt (the result and its session id for --resume) and
+NAME.stderr. Park the card with `claude-runs/NAME` in the reason: the attention job wakes it when the status leaves
+RUNNING. The run is detached in its own session with ~/.local/bin on PATH and the caller's environment, so it
+outlives a scheduled run. Before starting it asks `quota-status --gate --claude-code` (or `--codex-cli`, with
+--model when given): paused refuses (exit 3) unless --no-gate. A NAME still running is refused (exit 4). --heavy
+runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+H = os.path.expanduser("~")
+RUNS = os.environ.get("CODING_RUN_DIR", f"{H}/.local/state/claude-runs")
+PATH = f"{H}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
+NAME = re.compile(r"^[\w.-]{1,120}$")
+
+
+def paths(name):
+    return {k: f"{RUNS}/{name}.{k}" for k in ("prompt", "status", "json", "jsonl", "stderr", "spec")} | \
+           {"summary": f"{RUNS}/{name}.summary.txt"}
+
+
+def state(name):
+    try:
+        return open(paths(name)["status"]).read().strip()
+    except OSError:
+        return ""
+
+
+def pid_alive(spec):
+    try:
+        os.kill(int(spec.get("pid", 0)), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def command(spec, p):
+    """The engine command line for a spec (the prompt text is passed as an argument, never through a shell)."""
+    prompt = open(p["prompt"]).read()
+    if spec["engine"] == "codex":
+        cmd = ["codex", "exec"] + (["resume", spec["resume"]] if spec.get("resume") else [])
+        if spec.get("model") and not spec.get("resume"):
+            cmd += ["-m", spec["model"]]
+        if spec.get("effort"):
+            cmd += ["-c", f"model_reasoning_effort={spec['effort']}"]
+        return cmd + ["--dangerously-bypass-approvals-and-sandbox", "--json", "-o", p["summary"], prompt]
+    cmd = ["claude"] + (["-r", spec["resume"]] if spec.get("resume") else []) + ["-p", prompt,
+           "--dangerously-skip-permissions", "--max-turns", str(spec.get("max_turns") or (100 if spec.get("resume") else 200)),
+           "--output-format", "json"]
+    if spec.get("model"):
+        cmd += ["--model", spec["model"]]
+    if spec.get("effort"):
+        cmd += ["--effort", spec["effort"]]
+    return cmd
+
+
+def summarize(spec, p, rc):
+    """Write NAME.summary.txt for Claude runs (Codex writes its own with -o) and add the session id for --resume."""
+    sid, text = "", ""
+    if spec["engine"] == "claude":
+        try:
+            r = json.loads(open(p["json"]).read().strip().splitlines()[-1])
+            sid, text = r.get("session_id", ""), str(r.get("result", ""))
+            if r.get("is_error"):
+                text = "ERROR: " + text
+        except (OSError, ValueError, IndexError):
+            text = "no result JSON (see .stderr)"
+    else:
+        try:
+            for line in open(p["jsonl"]):
+                ev = json.loads(line)
+                sid = sid or ev.get("thread_id") or ev.get("session_id") or ""
+        except (OSError, ValueError):
+            pass
+        text = open(p["summary"]).read() if os.path.exists(p["summary"]) else "no summary (see .stderr)"
+    with open(p["summary"], "w") as fh:
+        fh.write(f"engine: {spec['engine']}  exit: {rc}  session_id: {sid or '?'}\n\n{text.strip()[:20000]}\n")
+
+
+def execute(name):
+    """Runs in the detached child: the engine, then the summary and DONE status."""
+    p = paths(name)
+    spec = json.load(open(p["spec"]))
+    cmd = command(spec, p)
+    if spec.get("heavy") and shutil.which("heavy-slot", path=PATH):
+        cmd = ["heavy-slot", "--"] + cmd
+    out = p["jsonl"] if spec["engine"] == "codex" else p["json"]
+    env = dict(os.environ, PATH=PATH)
+    try:
+        with open(out, "w") as o, open(p["stderr"], "w") as e:
+            rc = subprocess.run(cmd, cwd=spec["cwd"], stdout=o, stderr=e, stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError as err:
+        open(p["stderr"], "a").write(f"coding-run: could not start {cmd[0]}: {err}\n")
+        rc = 127
+    summarize(spec, p, rc)
+    with open(p["status"], "w") as fh:
+        fh.write(f"DONE {rc}\n")
+
+
+def gate(spec):
+    if spec["no_gate"] or not shutil.which("quota-status", path=PATH):
+        return
+    flag = "--codex-cli" if spec["engine"] == "codex" else "--claude-code"
+    cmd = ["quota-status", "--gate", flag] + (["--model", spec["model"]] if spec.get("model") and flag == "--claude-code" else [])
+    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=PATH))
+    if r.returncode == 1:
+        sys.exit(print(f"coding-run: not started, quota gate says {r.stdout.strip()}", file=sys.stderr) or 3)
+    if r.returncode == 2:
+        print(f"coding-run: note, quota gate says {r.stdout.strip()}", file=sys.stderr)
+
+
+def start(a):
+    if not NAME.match(a.name):
+        sys.exit("coding-run: NAME may hold only letters, digits, dot, dash and underscore")
+    if not os.path.isdir(a.cwd):
+        sys.exit(f"coding-run: --cwd {a.cwd} is not a directory")
+    if (a.prompt is None) == (a.prompt_file is None):
+        sys.exit("coding-run: give exactly one of --prompt or --prompt-file")
+    os.makedirs(RUNS, exist_ok=True)
+    p = paths(a.name)
+    if state(a.name).startswith("RUNNING"):
+        try:
+            old = json.load(open(p["spec"]))
+        except (OSError, ValueError):
+            old = {}
+        if pid_alive(old):
+            sys.exit(print(f"coding-run: {a.name} is still running (pid {old.get('pid')})", file=sys.stderr) or 4)
+    spec = {"engine": "codex" if a.codex else "claude", "cwd": os.path.abspath(a.cwd), "model": a.model, "effort": a.effort,
+            "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
+    gate(spec)
+    text = a.prompt if a.prompt is not None else open(a.prompt_file).read()
+    if os.path.abspath(a.prompt_file or "") != p["prompt"]:
+        with open(p["prompt"], "w") as fh:
+            fh.write(text)
+    for k in ("json", "jsonl", "summary", "stderr"):
+        if os.path.exists(p[k]):
+            os.remove(p[k])
+    with open(p["status"], "w") as fh:
+        fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    with open(p["spec"], "w") as fh:
+        json.dump(spec, fh)
+    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_exec", a.name], cwd=spec["cwd"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, env=dict(os.environ, PATH=PATH))
+    spec["pid"] = child.pid
+    with open(p["spec"], "w") as fh:
+        json.dump(spec, fh)
+    print(f"started {a.name} ({spec['engine']}, pid {child.pid}); park with claude-runs/{a.name}; "
+          f"check: coding-run status {a.name}")
+
+
+def status(name):
+    s, p = state(name), paths(name)
+    if not s:
+        print(f"{name}: unknown (no {p['status']})")
+        return 3
+    print(s)
+    if os.path.exists(p["summary"]):
+        print(open(p["summary"]).read()[:3000])
+    if s.startswith("RUNNING"):
+        return 2
+    m = re.match(r"DONE (-?\d+)", s)
+    return 0 if m and m.group(1) == "0" else 1
+
+
+def wait(name, timeout):
+    import time
+    end = time.time() + timeout
+    while state(name).startswith("RUNNING") and time.time() < end:
+        time.sleep(15)
+    return status(name)
+
+
+def selftest():
+    global RUNS, PATH
+    d = tempfile.mkdtemp()
+    RUNS, bin_ = f"{d}/runs", f"{d}/bin"
+    os.makedirs(bin_)
+    with open(f"{bin_}/claude", "w") as fh:  # fake engine: echoes a Claude-style JSON result
+        fh.write('#!/bin/sh\necho \'{"result": "made PR #7", "session_id": "s-123", "is_error": false}\'\n')
+    os.chmod(f"{bin_}/claude", 0o755)
+    PATH = f"{bin_}:{PATH}"
+    os.environ["PATH"] = PATH
+    os.environ["CODING_RUN_DIR"] = RUNS
+    a = argparse.Namespace(name="t1", cwd=d, prompt="do it", prompt_file=None, codex=False, model="m", effort="high",
+                           resume=None, max_turns=None, heavy=False, no_gate=True)
+    os.makedirs(RUNS)
+    p = paths("t1")
+    spec = {"engine": "claude", "cwd": d, "model": "m", "effort": "high", "resume": None, "max_turns": None,
+            "heavy": False, "no_gate": True}
+    open(p["prompt"], "w").write("do it")
+    cmd = command(spec, p)
+    assert cmd[:3] == ["claude", "-p", "do it"] and "--model" in cmd and cmd[cmd.index("--max-turns") + 1] == "200", cmd
+    assert command(dict(spec, resume="s-1"), p)[:3] == ["claude", "-r", "s-1"]
+    cx = command(dict(spec, engine="codex", resume="t-9"), p)
+    assert cx[:4] == ["codex", "exec", "resume", "t-9"] and "-m" not in cx, cx
+    json.dump(spec, open(p["spec"], "w"))
+    open(p["status"], "w").write("RUNNING x\n")
+    execute("t1")  # run the child step in-process
+    assert state("t1") == "DONE 0", state("t1")
+    assert "session_id: s-123" in open(p["summary"]).read() and status("t1") == 0
+    assert wait("t1", 1) == 0
+    assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
+    shutil.rmtree(d)
+    print("coding-run selftest: ok")
+
+
+def main():
+    if sys.argv[1:2] == ["--selftest"]:
+        return selftest()
+    if sys.argv[1:2] == ["_exec"] and len(sys.argv) == 3:
+        return execute(sys.argv[2])
+    ap = argparse.ArgumentParser(prog="coding-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("name")
+    s.add_argument("--cwd", required=True)
+    s.add_argument("--prompt")
+    s.add_argument("--prompt-file")
+    s.add_argument("--codex", action="store_true")
+    s.add_argument("--model")
+    s.add_argument("--effort")
+    s.add_argument("--resume")
+    s.add_argument("--max-turns", type=int)
+    s.add_argument("--heavy", action="store_true")
+    s.add_argument("--no-gate", action="store_true")
+    t = sub.add_parser("status")
+    t.add_argument("name")
+    w = sub.add_parser("wait")
+    w.add_argument("name")
+    w.add_argument("--timeout", type=int, default=6 * 3600)
+    a = ap.parse_args()
+    if a.cmd == "start":
+        start(a)
+    elif a.cmd == "wait":
+        sys.exit(wait(a.name, a.timeout))
+    else:
+        sys.exit(status(a.name))
+
+
+if __name__ == "__main__":
+    main()
