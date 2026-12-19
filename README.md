@@ -150,6 +150,7 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 - `soul-learn` (the one part of its own SOUL an agent may edit: a capped `## Learned` block of at most 12 one-line lessons and 1,500 characters, kept in `learned.md` beside the SOUL, logged to `learned.log`, put back after SOUL rebuilds with `soul-learn sync --all`; when it is full the agent merges or drops lessons; rule `27-soul-learn.md`)
 - `memory-export`
 - `kanban-feed`
+- `coding-run` (`start|status|wait`: the one launcher for detached Claude Code and Codex runs, with the quota gate, ~/.local/bin on PATH, one status format the attention job reads (`RUNNING`, then `DONE <exit code>`) and a summary carrying the session id for `--resume`; the coding skill and rules 15/53 use it)
 - `heavy-slot` (one heavy test run at a time per VM, in priority-then-arrival order; `--priority` for release-relevant checks; plain `flock` waiters jump the queue, so route every heavy run through it; a command still running after `--max-run` seconds, default 90 minutes, is stopped so a hung build can't hold the slot)
 - `restart-idle` (while it waits for an idle moment it pauses new Kanban claims so running work drains, and restores them after the restart, on give-up and after a crash)
 - `consult`

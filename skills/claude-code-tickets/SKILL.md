@@ -43,12 +43,12 @@ Take the lowest-numbered `ready` issue whose `Depends on` issues are all closed.
    - "PR description: write and keep it in the format of ~/agents/shared-skills-team/software-development/pr-body/SKILL.md (summary with a small visual, before/after evidence, merge danger). It replaces any other description format in this prompt."
    - "Commit with clear messages and push the branch. Its draft pull request already exists: don't open another one and don't mark it ready. Keep its description current with `gh pr edit --body-file`: two or three plain sentences first (what this changes for the people using the product, and anything someone needs to do), then the full technical description (what changed and why, how it was tested, risks and open points), ending with `Closes #N`."
    - "Finish with a short summary: what changed, which checks ran and their results, anything left undone."
-4. Start Claude Code **in the background**. A coding run outlasts the foreground tool time limit:
-   `terminal(command="cd <worktree> && claude -p \"$(cat ~/.local/state/claude-runs/<repo>-issue-N.prompt)\" --dangerously-skip-permissions --model <model> --effort <level> --max-turns 200 --output-format json > ~/.local/state/claude-runs/<repo>-issue-N.json 2>&1", background=true, notify_on_complete=true)`
-   Codex CLI (fallback): `terminal(command="cd <worktree> && codex exec -m <model> -c model_reasoning_effort=<level> --dangerously-bypass-approvals-and-sandbox --json -o ~/.local/state/claude-runs/<repo>-issue-N.summary.txt - < ~/.local/state/claude-runs/<repo>-issue-N.prompt > ~/.local/state/claude-runs/<repo>-issue-N.jsonl 2>&1", background=true, notify_on_complete=true)` (full access, like Claude Code's skip-permissions)
+4. Start the run with `coding-run` (one detached launcher for every agent: PATH, quota gate, one status format, summary with the session id). Its NAME is `<repo>-issue-N` and it reads the prompt file from step 3:
+   `terminal(command="coding-run start <repo>-issue-N --cwd <worktree> --prompt-file ~/.local/state/claude-runs/<repo>-issue-N.prompt --model <model> --effort <level> && coding-run wait <repo>-issue-N", background=true, notify_on_complete=true)`
+   Codex CLI (fallback): the same with `--codex` added. `coding-run start` refuses when the quota gate says paused (exit 3) or the same NAME is still running (exit 4); never write your own launcher script instead.
    Pick `<model>` and `<level>` from the coding-run table in your Shared rules (small / standard / complex / review) and name the size in the prompt file's first line.
 5. Tell the user in one line: "Handed #N to <Claude Code|Codex>: <title>."
-6. Wait for the completion notice. Don't poll in a loop, and don't start anything else in the repo meanwhile.
+6. Wait for the completion notice (the `coding-run wait` job ending). Don't poll in a loop, and don't start anything else in the repo meanwhile.
 
 ## Requesting the owner's review
 
@@ -62,14 +62,13 @@ When a PR needs the owner (your SOUL says so, for example a `human-signoff` PR, 
 
 ## 3. Review, then merge or send back
 
-When the run finishes, read the JSON: `is_error`, `result` (Claude Code's summary), `session_id`, `num_turns`, `total_cost_usd`. Codex: the summary file, and the `thread.started` event in the .jsonl for its session id; a run that ended with an `error` or `turn.failed` event failed.
+When the run finishes, `coding-run status <name>` prints `DONE <exit code>` and `<name>.summary.txt`: the result text and the `session_id` to resume. The full output stays in `<name>.json` (Claude Code: `is_error`, `num_turns`, `total_cost_usd`) or `<name>.jsonl` (Codex: an `error` or `turn.failed` event means it failed).
 
 1. Find the PR: `gh pr list --head issue-N-<slug> --json number,url`. Read `gh pr view`, skim `gh pr diff`, and check `gh pr checks` if CI exists.
 2. Run the ticket's checks yourself in the worktree.
 3. **If it meets every acceptance criterion and the checks pass:** label `review` → `gh pr ready <pr>` (when your SOUL hands PRs to QA first, QA does this) → merge with `gh pr merge <pr> --squash --delete-branch` (the issue closes through `Closes #N`), then `git -C <repo> worktree remove <worktree>` and `git -C <repo> pull -q`. Post one line: "#N merged: <one-sentence summary> (<PR link>)".
-4. **If not:** send concrete feedback to the same Claude Code session, again in the background with `notify_on_complete`:
-   `cd <worktree> && claude -r <session_id> -p "<what is wrong and what to change>" --dangerously-skip-permissions --max-turns 100 --output-format json > ~/.local/state/claude-runs/<repo>-issue-N-r<k>.json 2>&1`
-   Codex: `cd <worktree> && codex exec resume <session_id> --dangerously-bypass-approvals-and-sandbox --json -o ~/.local/state/claude-runs/<repo>-issue-N-r<k>.summary.txt "<what is wrong and what to change>" > ~/.local/state/claude-runs/<repo>-issue-N-r<k>.jsonl 2>&1`
+4. **If not:** send concrete feedback to the same session as a new run named `<repo>-issue-N-r<k>`:
+   `terminal(command="coding-run start <repo>-issue-N-r<k> --cwd <worktree> --resume <session_id> --prompt '<what is wrong and what to change>' && coding-run wait <repo>-issue-N-r<k>", background=true, notify_on_complete=true)` (add `--codex` for a Codex session).
    Rework rounds follow your SOUL's review-rounds rule: up to 5; after that, comment on the issue with what is still wrong and why it took that many rounds, ask the person who owns the work whether to continue, split or stop, and move on to the next ticket.
 
 Merging follows your SOUL. **If your SOUL defines a review pipeline** (for example qa and the user's sign-off before any merge), stop at step 2 instead: hand the PR on as your SOUL says, and merge only when it allows. Anything that would deploy, publish or reach outside the repo still needs the user's OK.
@@ -82,9 +81,9 @@ Continue with the next `ready` ticket until none is left, then post a short summ
 
 A scheduled run ends after its turn, and its background processes end with it, so no completion notice would ever come. In a scheduled run:
 
-- Start Claude Code **detached** so it outlives the run: `setsid -f bash -c 'cd <worktree> && claude -p "$(cat <prompt-file>)" --dangerously-skip-permissions --model <model> --effort <level> --max-turns 200 --output-format json > ~/.local/state/claude-runs/<repo>-issue-N.json 2>&1'`. Codex runs the same way with its step-4 command. Don't wait for it. Send it with `background=true`: Hermes refuses `setsid` in a foreground command (the resend costs a turn), and `setsid` keeps the run alive after you park the card.
-- Then park the card with `kanban_schedule`, putting the run's status path (`~/.local/state/claude-runs/<name>.status`) in the reason plus `SCHEDULED_UNTIL` at least 4 h later as a fallback; the attention job wakes the card when the run finishes. Don't hold the worker slot while the run is queued.
-- At the start of each scheduled run, review what earlier runs started. A non-empty result JSON (or Codex's summary file) plus a PR means it's ready for step 3. An empty JSON with `pgrep -f "claude -p|codex exec"` still showing it means it's still working: leave it and don't start another.
+- Start it with `coding-run start <name> ...` alone (no `wait`): the run is detached in its own session, so it outlives your turn. Don't write a `setsid`, `nohup` or `systemd-run` wrapper of your own.
+- Then park the card with `kanban_schedule`, putting `claude-runs/<name>` in the reason plus `SCHEDULED_UNTIL` at least 4 h later as a fallback; the attention job wakes the card when the run's status leaves RUNNING. Don't hold the worker slot while the run is queued.
+- When woken, `coding-run status <name>`: exit 0 done and ok, 1 done but failed (read `<name>.stderr`), 2 still running (park again with the same reason; don't start another).
 
 ## When things go wrong
 
