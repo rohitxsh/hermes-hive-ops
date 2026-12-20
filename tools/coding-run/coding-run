@@ -11,6 +11,7 @@ runs died with `claude: command not found` because PATH was missing).
   coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
   coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
                              interactive chat run it as one background terminal job with notify_on_complete
+  coding-run reap            mark RUNNING runs whose process is gone as DONE 125 so their cards wake (cron every 10 min)
   coding-run --selftest
 
 Files in ~/.local/state/claude-runs/: NAME.prompt, NAME.status ("RUNNING <start time>", then "DONE <exit code>"),
@@ -23,6 +24,7 @@ runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits,
 """
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 import re
@@ -188,9 +190,7 @@ def start(a):
         fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
     with open(p["spec"], "w") as fh:
         json.dump(spec, fh)
-    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_exec", a.name], cwd=spec["cwd"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True, env=dict(os.environ, PATH=PATH))
+    child = launch([sys.executable, os.path.abspath(__file__), "_exec", a.name], spec["cwd"], a.name)
     spec["pid"] = child.pid
     with open(p["spec"], "w") as fh:
         json.dump(spec, fh)
@@ -198,7 +198,47 @@ def start(a):
           f"check: coding-run status {a.name}")
 
 
+def launch(argv, cwd, name):
+    """Start the detached child in its own systemd user scope when possible, so restarting the gateway (whose
+    cgroup the caller lives in) doesn't kill the run (21 Dec: a restart left a precheck "RUNNING" forever).
+    Falls back to a plain new session when systemd-run --user isn't usable."""
+    import time
+    env = dict(os.environ, PATH=PATH)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    unit = "coding-run-" + re.sub(r"[^A-Za-z0-9_.-]", "-", name)[:80] + f"-{int(time.time())}"
+    kw = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if shutil.which("systemd-run", path=PATH) and not os.environ.get("CODING_RUN_NO_SCOPE"):
+        child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit] + argv, env=env, **kw)
+        time.sleep(1)
+        if child.poll() is None or child.returncode == 0:
+            return child
+    return subprocess.Popen(argv, env=env, **kw)
+
+
+def reap(names=None):
+    """Mark RUNNING runs whose process is gone as finished (DONE 125), so the attention job wakes their cards."""
+    done = []
+    for st in sorted(glob.glob(os.path.join(RUNS, "*.status"))):
+        name = os.path.basename(st)[:-len(".status")]
+        if names and name not in names:
+            continue
+        p = paths(name)
+        try:
+            spec = json.load(open(p["spec"]))
+        except (OSError, ValueError):
+            continue
+        if state(name).startswith("RUNNING") and spec.get("pid") and not pid_alive(spec):
+            with open(p["summary"], "w") as fh:
+                fh.write(f"engine: {spec.get('engine')}  exit: 125  session_id: ?\n\nLost: the run's process ended without "
+                         "writing its result (for example a gateway restart killed it). See the .log; start it again.\n")
+            with open(p["status"], "w") as fh:
+                fh.write("DONE 125\n")
+            done.append(name)
+    return done
+
+
 def status(name):
+    reap([name])
     s, p = state(name), paths(name)
     if not s:
         print(f"{name}: unknown (no {p['status']})")
@@ -218,6 +258,13 @@ def wait(name, timeout):
     while state(name).startswith("RUNNING") and time.time() < end:
         time.sleep(15)
     return status(name)
+
+
+def selftest_reap(d):
+    q = paths("lost1")
+    open(q["status"], "w").write("RUNNING 2026-12-21T00:00:00+05:30\n")
+    json.dump({"engine": "cmd", "pid": 2 ** 22 + 12345}, open(q["spec"], "w"))
+    assert reap() == ["lost1"] and state("lost1").startswith("DONE 125"), state("lost1")
 
 
 def selftest():
@@ -256,6 +303,7 @@ def selftest():
     execute("t2")
     assert state("t2") == "DONE 3" and "line2" in open(paths("t2")["summary"]).read() and status("t2") == 1
     assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
+    selftest_reap(d)
     shutil.rmtree(d)
     print("coding-run selftest: ok")
 
@@ -265,6 +313,10 @@ def main():
         return selftest()
     if sys.argv[1:2] == ["_exec"] and len(sys.argv) == 3:
         return execute(sys.argv[2])
+    if sys.argv[1:2] == ["reap"]:
+        for n in reap():
+            print(f"reaped {n}: its process was gone; marked DONE 125")
+        return 0
     ap = argparse.ArgumentParser(prog="coding-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
