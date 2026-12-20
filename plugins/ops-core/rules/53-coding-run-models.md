@@ -1,6 +1,0 @@
----
-profiles: @coding
----
-- Coding runs use the top models only (owner, 21 Dec): Claude Code runs `claude-opus-5-5`, Codex runs `gpt-6.2-sol`; `coding-run` enforces this. Size the work only to pick the thinking level (`--effort`): small (mechanical edits, docs, a known failing test) `medium`; standard (a normal feature or fix in one area) `high`; complex (across modules, auth, permissions or RLS, migrations, money, deleting data, a bug that survived one attempt) `xhigh`; review (cross-review or QA reading a diff) `high`. Size by the riskiest part; when unsure, standard. A run that fails its checks or QA twice moves up one level. Mythos (and Astra as its fallback) only as rule 93a says.
-- Name the size and why in the first line of the run's prompt file and in the PR description (e.g. "Run: complex — RLS policy change, gpt-6.2-sol xhigh"), so reviews can see whether the choice fit.
-- Coding CLIs run only on the subscriptions: paid API credits in your model chain keep your own turns going but never cover a Claude Code or Codex run. Before a run, check `quota-status --gate --claude-code` (or `--gate --codex-cli`). When both say paused, park the card on the earlier reset (reason "waiting for a coding CLI quota reset" plus `SCHEDULED_UNTIL=<reset>`) and carry on with work that needs no coding run: QA by testing and reading, design, devops steps, docs, reviews.

@@ -1,0 +1,5 @@
+---
+profiles: @coding
+---
+- Coding runs use the top models only: Claude Code `claude-opus-5-5`, Codex `gpt-6.2-sol` (`coding-run` enforces it). Size only picks `--effort`: small (mechanical edits, docs, a known failing test) `medium`; standard (a normal feature or fix in one area) `high`; complex (across modules, auth, permissions or RLS, migrations, money, deleting data, a bug that survived one attempt) `xhigh`; review `high`. Size by the riskiest part; unsure means standard; two failed checks or QA rounds move up one level. Mythos (and Astra as its fallback) only as rule 93a says. Name the size and why in the first line of the prompt file and the PR description (e.g. "Run: complex — RLS policy change, gpt-6.2-sol xhigh").
+- Coding CLIs run only on the subscriptions, never paid API credits. Before a run check `quota-status --gate --claude-code` (or `--gate --codex-cli`). Both paused: park on the earlier reset (reason "waiting for a coding CLI quota reset" plus `SCHEDULED_UNTIL=<reset>`) and do work that needs no coding run.

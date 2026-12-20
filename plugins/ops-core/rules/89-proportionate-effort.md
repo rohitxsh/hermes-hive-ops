@@ -1,15 +1,5 @@
 ---
 profiles: @coding *-design @pm
 ---
-- Recovery UI (owner, 21 Dec): never add "Check again", "Refresh", "Retry", "Wait before retrying" or similar buttons, or a screen cover, for work the app does in the background (session renewal, loading, sync, lookups). Recover on your own, the way mainstream production apps do:
-  - Retry quietly with backoff, and resume on reconnect and when the app returns to the foreground.
-  - Make writes safe to repeat with an idempotency key instead of asking the user to confirm a retry.
-  - While recovering, show at most a short inline note ("Offline", "Couldn't load"). Lists may offer pull-to-refresh.
-  - A failure of an action the user just took (Save, Book, Send) shows one short message, and the same button works again.
-  - A session that really can't recover signs the user out to the sign-in screen with a one-line reason.
-  - An architecture note or design that asks for a deliberate user retry doesn't override this; change the note instead.
-- Proportionate effort: spend it on what users get. In the week to 20 Dec, one team added 7 lines of tests and tooling for every line of app code, and QA cards outnumbered build cards 2 to 1.
-  - Tests cover the acceptance criteria and the rules a user or the data would notice, one focused test per behaviour. Don't add fixtures for every timing, header or malformed reply, tests that pin wording, or tests of the platform or framework. As a guide, a PR's new test lines stay under about 1.5 times its new product lines; say why on the PR when they don't.
-  - Write a new script, CI job or test harness only when it replaces a step people or agents keep repeating, and name that step in the PR.
-  - QA checks the acceptance criteria on a real build (web app or emulator) and the failures a real user meets: offline, slow network, app sent to the background, double tap. Attack tests, held-request races, fault injection and separate "defensive" reviews are only for the team's security-review scope.
-  - "Part 2" and follow-up lists are a backlog, not a queue: don't start one unless the PM or a person picks it, and close items no user would notice.
+- Never add "Check again", "Refresh", "Retry", "Wait before retrying" or similar buttons, or a screen cover, for background work (session renewal, loading, sync, lookups). Retry quietly with backoff and resume on reconnect and foreground; make writes safe to repeat with an idempotency key; show at most a short inline note ("Offline", "Couldn't load"; lists may pull-to-refresh). A failed user action (Save, Book, Send) shows one short message and the button works again. An unrecoverable session signs out to sign-in with a one-line reason. A design or architecture note asking for a user retry doesn't override this; change the note.
+- Spend effort on what users get: one focused test per acceptance criterion or user-visible rule; no tests of every timing or malformed reply, of wording or of the framework; new test lines under ~1.5× new product lines unless the PR says why. New scripts, CI jobs or harnesses only to replace a repeated step (named in the PR). QA checks the criteria on a real build (web app or emulator) and real-user failures (offline, slow network, backgrounded app, double tap); attack tests, held-request races, fault injection and separate defensive reviews only in the security-review scope. "Part 2" lists are backlog: start one only when the PM or a person picks it, and close items no user would notice.
