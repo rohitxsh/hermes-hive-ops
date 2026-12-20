@@ -5,6 +5,9 @@ runs died with `claude: command not found` because PATH was missing).
 
   coding-run start NAME --cwd DIR (--prompt-file FILE | --prompt TEXT) [--codex] [--model M] [--effort LEVEL]
                    [--resume SESSION_ID] [--max-turns N] [--heavy] [--no-gate]
+  coding-run exec NAME --cwd DIR [--heavy] -- COMMAND [ARG ...]
+                             any other long command (local precheck, build, test suite) the same way: detached, NAME.log,
+                             RUNNING then DONE <exit code>, last log lines as the summary, same wake and status
   coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
   coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
                              interactive chat run it as one background terminal job with notify_on_complete
@@ -35,7 +38,7 @@ NAME = re.compile(r"^[\w.-]{1,120}$")
 
 
 def paths(name):
-    return {k: f"{RUNS}/{name}.{k}" for k in ("prompt", "status", "json", "jsonl", "stderr", "spec")} | \
+    return {k: f"{RUNS}/{name}.{k}" for k in ("prompt", "status", "json", "jsonl", "stderr", "spec", "log")} | \
            {"summary": f"{RUNS}/{name}.summary.txt"}
 
 
@@ -56,6 +59,8 @@ def pid_alive(spec):
 
 def command(spec, p):
     """The engine command line for a spec (the prompt text is passed as an argument, never through a shell)."""
+    if spec["engine"] == "cmd":
+        return list(spec["argv"])
     prompt = open(p["prompt"]).read()
     if spec["engine"] == "codex":
         cmd = ["codex", "exec"] + (["resume", spec["resume"]] if spec.get("resume") else [])
@@ -77,6 +82,14 @@ def command(spec, p):
 def summarize(spec, p, rc):
     """Write NAME.summary.txt for Claude runs (Codex writes its own with -o) and add the session id for --resume."""
     sid, text = "", ""
+    if spec["engine"] == "cmd":
+        try:
+            text = "".join(open(p["log"]).readlines()[-40:])
+        except OSError:
+            text = "no log"
+        with open(p["summary"], "w") as fh:
+            fh.write(f"command: {' '.join(spec['argv'])[:300]}  exit: {rc}\n\n{text}")
+        return
     if spec["engine"] == "claude":
         try:
             r = json.loads(open(p["json"]).read().strip().splitlines()[-1])
@@ -104,11 +117,12 @@ def execute(name):
     cmd = command(spec, p)
     if spec.get("heavy") and shutil.which("heavy-slot", path=PATH):
         cmd = ["heavy-slot", "--"] + cmd
-    out = p["jsonl"] if spec["engine"] == "codex" else p["json"]
+    out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
     env = dict(os.environ, PATH=PATH)
     try:
         with open(out, "w") as o, open(p["stderr"], "w") as e:
-            rc = subprocess.run(cmd, cwd=spec["cwd"], stdout=o, stderr=e, stdin=subprocess.DEVNULL, env=env).returncode
+            rc = subprocess.run(cmd, cwd=spec["cwd"], stdout=o, stderr=subprocess.STDOUT if spec["engine"] == "cmd" else e,
+                                stdin=subprocess.DEVNULL, env=env).returncode
     except OSError as err:
         open(p["stderr"], "a").write(f"coding-run: could not start {cmd[0]}: {err}\n")
         rc = 127
@@ -134,7 +148,7 @@ def start(a):
         sys.exit("coding-run: NAME may hold only letters, digits, dot, dash and underscore")
     if not os.path.isdir(a.cwd):
         sys.exit(f"coding-run: --cwd {a.cwd} is not a directory")
-    if (a.prompt is None) == (a.prompt_file is None):
+    if getattr(a, "argv", None) is None and (a.prompt is None) == (a.prompt_file is None):
         sys.exit("coding-run: give exactly one of --prompt or --prompt-file")
     os.makedirs(RUNS, exist_ok=True)
     p = paths(a.name)
@@ -145,14 +159,17 @@ def start(a):
             old = {}
         if pid_alive(old):
             sys.exit(print(f"coding-run: {a.name} is still running (pid {old.get('pid')})", file=sys.stderr) or 4)
-    spec = {"engine": "codex" if a.codex else "claude", "cwd": os.path.abspath(a.cwd), "model": a.model, "effort": a.effort,
-            "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
-    gate(spec)
-    text = a.prompt if a.prompt is not None else open(a.prompt_file).read()
-    if os.path.abspath(a.prompt_file or "") != p["prompt"]:
-        with open(p["prompt"], "w") as fh:
-            fh.write(text)
-    for k in ("json", "jsonl", "summary", "stderr"):
+    if getattr(a, "argv", None) is not None:
+        spec = {"engine": "cmd", "argv": a.argv, "cwd": os.path.abspath(a.cwd), "heavy": a.heavy, "no_gate": True}
+    else:
+        spec = {"engine": "codex" if a.codex else "claude", "cwd": os.path.abspath(a.cwd), "model": a.model, "effort": a.effort,
+                "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
+        gate(spec)
+        text = a.prompt if a.prompt is not None else open(a.prompt_file).read()
+        if os.path.abspath(a.prompt_file or "") != p["prompt"]:
+            with open(p["prompt"], "w") as fh:
+                fh.write(text)
+    for k in ("json", "jsonl", "summary", "stderr", "log"):
         if os.path.exists(p[k]):
             os.remove(p[k])
     with open(p["status"], "w") as fh:
@@ -165,7 +182,7 @@ def start(a):
     spec["pid"] = child.pid
     with open(p["spec"], "w") as fh:
         json.dump(spec, fh)
-    print(f"started {a.name} ({spec['engine']}, pid {child.pid}); park with claude-runs/{a.name}; "
+    print(f"started {a.name} ({'command' if spec['engine'] == 'cmd' else spec['engine']}, pid {child.pid}); park with claude-runs/{a.name}; "
           f"check: coding-run status {a.name}")
 
 
@@ -220,6 +237,10 @@ def selftest():
     assert state("t1") == "DONE 0", state("t1")
     assert "session_id: s-123" in open(p["summary"]).read() and status("t1") == 0
     assert wait("t1", 1) == 0
+    json.dump({"engine": "cmd", "argv": ["sh", "-c", "echo line1; echo line2; exit 3"], "cwd": d, "heavy": False}, open(paths("t2")["spec"], "w"))
+    open(paths("t2")["status"], "w").write("RUNNING x\n")
+    execute("t2")
+    assert state("t2") == "DONE 3" and "line2" in open(paths("t2")["summary"]).read() and status("t2") == 1
     assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
     shutil.rmtree(d)
     print("coding-run selftest: ok")
@@ -244,13 +265,26 @@ def main():
     s.add_argument("--max-turns", type=int)
     s.add_argument("--heavy", action="store_true")
     s.add_argument("--no-gate", action="store_true")
+    x = sub.add_parser("exec")
+    x.add_argument("name")
+    x.add_argument("--cwd", required=True)
+    x.add_argument("--heavy", action="store_true")
     t = sub.add_parser("status")
     t.add_argument("name")
     w = sub.add_parser("wait")
     w.add_argument("name")
     w.add_argument("--timeout", type=int, default=6 * 3600)
-    a = ap.parse_args()
-    if a.cmd == "start":
+    args, cmdv = sys.argv[1:], None
+    if args[:1] == ["exec"]:
+        if "--" not in args or args.index("--") == len(args) - 1:
+            sys.exit("coding-run exec: give the command after --")
+        cmdv, args = args[args.index("--") + 1:], args[:args.index("--")]
+    a = ap.parse_args(args)
+    if a.cmd == "exec":
+        a.argv = cmdv
+        start(a)
+    elif a.cmd == "start":
+        a.argv = None
         start(a)
     elif a.cmd == "wait":
         sys.exit(wait(a.name, a.timeout))
