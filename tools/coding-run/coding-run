@@ -57,6 +57,17 @@ def pid_alive(spec):
         return False
 
 
+# Owner, 21 Dec: coding runs use the top models only. Claude Code runs Opus (Mythos stays allowed for security review),
+# Codex runs gpt-6.2-sol (astra stays allowed as the security-review fallback). Any other or missing model becomes the default.
+PINNED = {"claude": ("claude-opus-5-5", {"claude-opus-5-5", "claude-mythos-5-2"}),
+          "codex": ("gpt-6.2-sol", {"gpt-6.2-sol", "gpt-6.2-astra"})}
+
+
+def pinned_model(engine, model):
+    default, allowed = PINNED[engine]
+    return model if model in allowed else default
+
+
 def command(spec, p):
     """The engine command line for a spec (the prompt text is passed as an argument, never through a shell)."""
     if spec["engine"] == "cmd":
@@ -162,7 +173,8 @@ def start(a):
     if getattr(a, "argv", None) is not None:
         spec = {"engine": "cmd", "argv": a.argv, "cwd": os.path.abspath(a.cwd), "heavy": a.heavy, "no_gate": True}
     else:
-        spec = {"engine": "codex" if a.codex else "claude", "cwd": os.path.abspath(a.cwd), "model": a.model, "effort": a.effort,
+        engine = "codex" if a.codex else "claude"
+        spec = {"engine": engine, "cwd": os.path.abspath(a.cwd), "model": pinned_model(engine, a.model), "effort": a.effort,
                 "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
         gate(spec)
         text = a.prompt if a.prompt is not None else open(a.prompt_file).read()
@@ -227,6 +239,8 @@ def selftest():
             "heavy": False, "no_gate": True}
     open(p["prompt"], "w").write("do it")
     cmd = command(spec, p)
+    assert pinned_model("claude", "claude-sonnet-5-5") == "claude-opus-5-5" and pinned_model("claude", None) == "claude-opus-5-5"
+    assert pinned_model("claude", "claude-mythos-5-2") == "claude-mythos-5-2" and pinned_model("codex", "gpt-6.1-terra") == "gpt-6.2-sol"
     assert cmd[:3] == ["claude", "-p", "do it"] and "--model" in cmd and cmd[cmd.index("--max-turns") + 1] == "200", cmd
     assert command(dict(spec, resume="s-1"), p)[:3] == ["claude", "-r", "s-1"]
     cx = command(dict(spec, engine="codex", resume="t-9"), p)
