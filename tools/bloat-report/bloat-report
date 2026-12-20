@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""bloat-report (2026-12-21): weekly check that a project stays lean. Prints one line per budget it breaks and nothing
+when all are within budget (so a no-agent cron job only posts when something needs attention).
+
+  bloat-report --repo DIR --product PATH [--tests PATH ...] [--tooling PATH ...] [--docs PATH] [--banned REGEX --banned-in PATH]
+               [--precheck-glob GLOB] [--days 7] [--ratio 1.5] [--docs-mb 4] [--precheck-min 20] [--soul-kb 80]
+  bloat-report --selftest
+
+Budgets (each optional): test+tooling lines added in the last N days vs product lines added (--ratio); total size of
+--docs (--docs-mb); median duration of finished local checks whose status files match --precheck-glob in
+~/.local/state/claude-runs (--precheck-min); any agent SOUL.md over --soul-kb; any match of --banned in --banned-in
+(for UI patterns the team has ruled out). Paths are relative to --repo. The repo is fetched and read at origin's
+default branch; the working tree is never changed.
+"""
+import argparse
+import glob
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+H = os.path.expanduser("~")
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True).stdout
+
+
+def ref(repo):
+    for r in ("origin/HEAD", "origin/main", "origin/master", "HEAD"):
+        if git(repo, "rev-parse", "--verify", "-q", r).strip():
+            return r
+    return "HEAD"
+
+
+def under(path, roots):
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def added_lines(repo, r, days, roots):
+    out = git(repo, "log", r, f"--since={days} days ago", "--numstat", "--format=")
+    total = 0
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].isdigit() and under(parts[2], roots):
+            total += int(parts[0])
+    return total
+
+
+def tree_bytes(repo, r, root):
+    out = git(repo, "ls-tree", "-r", "-l", r, "--", root)
+    return sum(int(l.split()[3]) for l in out.splitlines() if len(l.split()) >= 5 and l.split()[3].isdigit())
+
+
+def banned_hits(repo, r, pattern, root):
+    out = git(repo, "grep", "-c", "-E", pattern, r, "--", root)
+    return sum(int(l.rsplit(":", 1)[1]) for l in out.splitlines() if l.rsplit(":", 1)[-1].isdigit())
+
+
+def precheck_minutes(pattern, days, runs=os.path.join(H, ".local/state/claude-runs")):
+    import time
+    mins = []
+    for st in glob.glob(os.path.join(runs, pattern + ".status")):
+        try:
+            if time.time() - os.path.getmtime(st) > days * 86400 or not open(st).read().startswith("DONE"):
+                continue
+            log = st[:-len(".status")] + ".log"
+            start = os.path.getctime(log) if os.path.exists(log) else None
+            if start:
+                mins.append((os.path.getmtime(st) - start) / 60)
+        except OSError:
+            continue
+    return statistics.median(mins) if mins else None
+
+
+def soul_sizes(base=os.path.join(H, ".hermes")):
+    out = {}
+    for p in [os.path.join(base, "SOUL.md")] + glob.glob(os.path.join(base, "profiles", "*", "SOUL.md")):
+        if os.path.isfile(p):
+            out["default" if os.path.dirname(p) == base else os.path.basename(os.path.dirname(p))] = os.path.getsize(p)
+    return out
+
+
+def report(a):
+    lines, repo = [], os.path.realpath(a.repo)
+    if not a.no_fetch:
+        git(repo, "fetch", "-q", "origin")
+    r = ref(repo)
+    product = added_lines(repo, r, a.days, [a.product])
+    extra = added_lines(repo, r, a.days, (a.tests or []) + (a.tooling or []))
+    if product and extra / product > a.ratio:
+        lines.append(f"Tests and tooling grew {extra} lines vs {product} product lines in {a.days} days "
+                     f"({extra / product:.1f}x, budget {a.ratio}x): trim tests or tooling (rule 89).")
+    elif not product and extra > 500:
+        lines.append(f"{extra} test/tooling lines added in {a.days} days with no product code: check for over-testing (rule 89).")
+    if a.docs:
+        mb = tree_bytes(repo, r, a.docs) / 1e6
+        if mb > a.docs_mb:
+            lines.append(f"{a.docs} is {mb:.1f} MB (budget {a.docs_mb} MB): one current note per feature; remove superseded docs.")
+    if a.banned and a.banned_in:
+        n = banned_hits(repo, r, a.banned, a.banned_in)
+        if n:
+            lines.append(f"{n} line(s) in {a.banned_in} match the banned UI pattern /{a.banned}/ (rule 89: recover quietly, no recheck buttons).")
+    if a.precheck_glob:
+        m = precheck_minutes(a.precheck_glob, a.days)
+        if m is not None and m > a.precheck_min:
+            lines.append(f"Median local check took {m:.0f} min over {a.days} days (budget {a.precheck_min}): scope it to the change.")
+    big = {k: v for k, v in soul_sizes().items() if v > a.soul_kb * 1000}
+    if big:
+        lines.append("Agent instructions over budget (" + f"{a.soul_kb} KB): "
+                     + ", ".join(f"{k} {v // 1000} KB" for k, v in sorted(big.items(), key=lambda x: -x[1])) + ". Condense rules and SOULs.")
+    if lines:
+        print(f"**Lean check ({os.path.basename(repo)}, last {a.days} days):**")
+        for l in lines:
+            print(f"- {l}")
+
+
+def selftest():
+    d = tempfile.mkdtemp()
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    os.makedirs(f"{d}/app/lib"); os.makedirs(f"{d}/app/test"); os.makedirs(f"{d}/docs")
+    open(f"{d}/app/lib/a.dart", "w").write("x\n" * 10 + "Text('Check again')\n")
+    open(f"{d}/app/test/a_test.dart", "w").write("y\n" * 100)
+    open(f"{d}/docs/n.md", "w").write("z" * 2000)
+    subprocess.run(["git", "init", "-q", d], check=True)
+    subprocess.run(["git", "-C", d, "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", d, "commit", "-qm", "x"], check=True, env=env)
+    me = os.path.realpath(__file__)
+    out = subprocess.run([sys.executable, me, "--repo", d, "--no-fetch", "--product", "app/lib", "--tests", "app/test",
+                          "--docs", "docs", "--docs-mb", "0.001", "--banned", "Check again", "--banned-in", "app/lib",
+                          "--soul-kb", "100000"], capture_output=True, text=True).stdout
+    assert "grew 100 lines vs 11" in out and "docs is" in out and "banned UI pattern" in out, out
+    quiet = subprocess.run([sys.executable, me, "--repo", d, "--no-fetch", "--product", "app/lib", "--tests", "app/test",
+                            "--ratio", "50", "--soul-kb", "100000"], capture_output=True, text=True).stdout
+    assert quiet == "", quiet
+    print("selftest ok")
+
+
+def main():
+    if sys.argv[1:] == ["--selftest"]:
+        return selftest()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo", required=True); p.add_argument("--product", required=True)
+    p.add_argument("--tests", nargs="*"); p.add_argument("--tooling", nargs="*"); p.add_argument("--docs")
+    p.add_argument("--banned"); p.add_argument("--banned-in"); p.add_argument("--precheck-glob")
+    p.add_argument("--days", type=int, default=7); p.add_argument("--ratio", type=float, default=1.5)
+    p.add_argument("--docs-mb", type=float, default=4); p.add_argument("--precheck-min", type=float, default=20)
+    p.add_argument("--soul-kb", type=int, default=80); p.add_argument("--no-fetch", action="store_true")
+    report(p.parse_args())
+
+
+if __name__ == "__main__":
+    main()
