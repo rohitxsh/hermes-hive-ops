@@ -4,6 +4,7 @@ when all are within budget (so a no-agent cron job only posts when something nee
 
   bloat-report --repo DIR --product PATH [--tests PATH ...] [--tooling PATH ...] [--docs PATH] [--banned REGEX --banned-in PATH]
                [--precheck-glob GLOB] [--days 7] [--ratio 1.5] [--docs-mb 4] [--precheck-min 20] [--soul-kb 80]
+  bloat-report --board [--runs-per-card 5] [--days 7]     agent run churn only (no repo)
   bloat-report --selftest
 
 Budgets (each optional): test+tooling lines added in the last N days vs product lines added (--ratio); total size of
@@ -83,7 +84,33 @@ def soul_sizes(base=os.path.join(H, ".hermes")):
     return out
 
 
+def board_churn(days, db=os.path.join(H, ".hermes", "kanban.db")):
+    """(runs, completed cards, top churn cards) from the kanban event log over the last N days."""
+    import sqlite3
+    if not os.path.exists(db):
+        return None
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    rows = c.execute("select task_id, kind from task_events where created_at > strftime('%s','now',?) and kind in ('spawned','completed')",
+                     (f"-{days} days",)).fetchall()
+    runs = {}
+    for t, k in rows:
+        if k == "spawned":
+            runs[t] = runs.get(t, 0) + 1
+    done = {t for t, k in rows if k == "completed"}
+    top = sorted(runs.items(), key=lambda x: -x[1])[:3]
+    named = [(n, (c.execute("select substr(title,1,50) from tasks where id=?", (t,)).fetchone() or ("?",))[0]) for t, n in top]
+    return sum(runs.values()), len(done), named
+
+
 def report(a):
+    if a.board:
+        r = board_churn(a.days)
+        if r and r[1] and r[0] / r[1] > a.runs_per_card:
+            print(f"**Agent run churn (last {a.days} days):**")
+            print(f"- {r[0]} card runs for {r[1]} completed cards ({r[0] / r[1]:.1f} per card, budget {a.runs_per_card}). "
+                  "Most runs: " + "; ".join(f"{t} ({n})" for n, t in r[2]) + ". One coding run per outcome (rule 15).")
+        if not a.repo:
+            return
     lines, repo = [], os.path.realpath(a.repo)
     if not a.no_fetch:
         git(repo, "fetch", "-q", "origin")
@@ -142,13 +169,17 @@ def main():
     if sys.argv[1:] == ["--selftest"]:
         return selftest()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--repo", required=True); p.add_argument("--product", required=True)
+    p.add_argument("--repo"); p.add_argument("--product"); p.add_argument("--board", action="store_true")
+    p.add_argument("--runs-per-card", type=float, default=5)
     p.add_argument("--tests", nargs="*"); p.add_argument("--tooling", nargs="*"); p.add_argument("--docs")
     p.add_argument("--banned"); p.add_argument("--banned-in"); p.add_argument("--precheck-glob")
     p.add_argument("--days", type=int, default=7); p.add_argument("--ratio", type=float, default=1.5)
     p.add_argument("--docs-mb", type=float, default=4); p.add_argument("--precheck-min", type=float, default=20)
     p.add_argument("--soul-kb", type=int, default=80); p.add_argument("--no-fetch", action="store_true")
-    report(p.parse_args())
+    a = p.parse_args()
+    if not a.board and not (a.repo and a.product):
+        p.error("--repo and --product are required unless --board")
+    report(a)
 
 
 if __name__ == "__main__":
