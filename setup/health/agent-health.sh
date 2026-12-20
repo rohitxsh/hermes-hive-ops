@@ -446,6 +446,12 @@ fresh "$(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1
 bx=${HERMES_BACKUP_COPY_DIR:-/mnt/ext-backup}
 mountpoint -q "$bx" && ! fresh "$(ls -1t "$bx"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \
   && p+=("no Hermes backup copy from the last 36 h on $bx: the backup job's drive copy is not running")
+# A backup much smaller than the one before usually means a step silently dropped content (21 Dec)
+bz=( $(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -2) )
+if [ ${#bz[@]} -eq 2 ]; then
+  n0=$(stat -c %s "${bz[0]}"); n1=$(stat -c %s "${bz[1]}")
+  [ "$n1" -gt 0 ] && [ $((n0 * 100 / n1)) -lt 60 ] && p+=("newest Hermes backup is under 60% of the size of the one before ($((n0/1048576)) MB vs $((n1/1048576)) MB): check what the backup job skipped")
+fi
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi
