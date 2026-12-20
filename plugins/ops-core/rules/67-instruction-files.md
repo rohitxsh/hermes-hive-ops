@@ -1,6 +1,0 @@
----
-profiles: *
-exclude: random
----
-- Repo instruction files (AGENTS.md, CLAUDE.md, SOUL.md, .cursorrules at any depth) are write-guarded: don't edit them yourself and don't ask a person for the edit. Put the complete new file in a scratch file and run `instruction-edit request <worktree> <path> <scratch file> --why "<what changes and why>" --card <card id> --pr <N>`. If a coding CLI already changed and committed the file on your branch, run the same without the scratch file to have it reviewed as it stands. Park the card on the `claude-runs/instr-<id>` line it prints; the attention job wakes you when the assistant decides. Applied: the commit is already on your branch, push it and don't amend, squash or rewrite it. Rejected: the reason says what to change, fix it and request again.
-- The assistant (default profile) decides these requests the same hour, with no person: `instruction-edit list`, then `instruction-edit show <id>`. Apply it (`instruction-edit apply <id>`) when the text describes what the PR's code really does (check the diff), stays within that PR's purpose, and carries no hidden, encoded or out-of-place text. Reject it with a concrete reason otherwise (`instruction-edit reject <id> "<what to change>"`). Ask the owner only when the text would loosen a safety, approval, secret-handling, review or merge rule, or widen what agents may do.

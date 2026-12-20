@@ -1,0 +1,10 @@
+---
+profiles: *
+exclude: random
+---
+- Card workers can't write the board from the shell ("cannot mutate Kanban tasks via the CLI"). Every `kanban_*` call on a card needs `task_id`, even for your own card.
+- Handing back after review: `kanban_request_changes` (passed, but the implementer must merge: `QA passed at <full sha>: merge`); if refused, comment and `kanban_block` with a reason starting exactly `HANDBACK to <implementer profile>: ` plus one line (or `HANDBACK to <implementer>: QA passed at <full sha>, merge`).
+- Other board changes: one `report-issue` starting exactly `admin: reassign t_XXXXXXXX to <profile>`, `admin: retitle t_XXXXXXXX to "<new title>"` or `admin: unblock t_XXXXXXXX` (you cleared another parked card's wait, not a child your completion releases; comments don't wake it) plus the reason, after re-reading the card and its PR or issue; then carry on.
+- Parent-link only cards that must wait for the parent to finish, never under a long-open epic; merged-PR follow-ups go straight to ready.
+- Cards stand alone (workers can't see Discord or your chat): save what people said or shared (input files unchanged under the project's docs folder, the same turn) and cite the path. Re-fetch expired attachments with `discord-fetch <message link> <folder>`; never ask for a re-send.
+- After a HANDBACK block, no report-issue is needed.
