@@ -8,7 +8,8 @@
 Plain `flock` wakes waiters in no particular order, so a short release-relevant check (QA's real-backend journey)
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. The default
-wait is 6 hours (a full precheck takes 40-60 min and queues reach five deep; 3 h dropped the tail). Tickets of
+wait is 6 hours (a full precheck takes 40-60 min and queues reach five deep; 3 h dropped the tail). Runs inside the
+kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
 dead processes are removed. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
 A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
 exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
@@ -53,6 +54,20 @@ def tickets():
             except FileNotFoundError:
                 pass
     return live
+
+
+FIRST = os.environ.get("HEAVY_SLOT_FIRST") or os.path.expanduser("~/agents/heavy-slot-first")
+
+
+def first_card(cwd, path=FIRST):
+    """True when cwd is inside a kanban workspace of a card listed in ~/agents/heavy-slot-first (one card id per
+    line, # comments): the owner's current focus goes ahead of other normal runs (20 Dec)."""
+    try:
+        ids = [l.split("#")[0].strip() for l in open(path)]
+    except OSError:
+        return False
+    cwd = cwd.rstrip("/") + "/"
+    return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
 
 
 def acquire(priority, wait, pid=None, poll=2.0):
@@ -108,6 +123,7 @@ def main(argv):
     cmd = argv[1:]
     if not cmd:
         sys.exit(usage)
+    priority = priority or first_card(os.getcwd())
     fd = acquire(priority, wait)
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
@@ -144,6 +160,11 @@ def selftest():
     global STATE, LOCK, QUEUE
     with tempfile.TemporaryDirectory() as d:
         STATE, LOCK, QUEUE = d, os.path.join(d, "heavy-tests.lock"), os.path.join(d, "q")
+        open(os.path.join(d, "first"), "w").write("t_aaaa1111  # focus\n")
+        assert first_card("/h/.hermes/kanban/workspaces/t_aaaa1111/src", os.path.join(d, "first"))
+        assert not first_card("/h/.hermes/kanban/workspaces/t_bbbb2222/src", os.path.join(d, "first"))
+        assert not first_card("/h/.hermes/kanban/workspaces/t_aaaa1111x/src", os.path.join(d, "first"))
+        assert not first_card("/anything", os.path.join(d, "missing"))
         holder = acquire(False, 5)
         assert holder is not None
         order = []
