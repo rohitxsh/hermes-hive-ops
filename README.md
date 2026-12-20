@@ -151,6 +151,7 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 - `memory-export`
 - `kanban-feed`
 - `coding-run` (`start|exec|status|wait`: the one launcher for detached Claude Code and Codex runs and, with `exec`, any long command such as a local precheck or build, with the quota gate, ~/.local/bin on PATH, one status format the attention job reads (`RUNNING`, then `DONE <exit code>`) and a summary carrying the session id for `--resume`; the coding skill and rules 15/53 use it)
+- `ghx` (`thread|comment|checks`: compact GitHub reading with nothing hidden: a thread prints its body, the last 3 comments in full and an index of older ones, each fetchable in full; about 87% smaller on an 80-comment thread; rule 71 recommends it)
 - `heavy-slot` (one heavy test run at a time per VM, in priority-then-arrival order; `--priority` for release-relevant checks; plain `flock` waiters jump the queue, so route every heavy run through it; a command still running after `--max-run` seconds, default 90 minutes, is stopped so a hung build can't hold the slot)
 - `restart-idle` (while it waits for an idle moment it pauses new Kanban claims so running work drains, and restores them after the restart, on give-up and after a crash)
 - `consult`

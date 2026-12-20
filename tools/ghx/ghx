@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""ghx (2026-12-20): read long GitHub threads and CI status compactly without losing anything. Agents read single
+comments, whole issue threads and check runs hundreds of times a week; a 78-comment thread dumped in full costs a lot
+of context. Nothing here is lost: every shortened item is marked and names the exact command that prints it in full.
+
+  ghx thread N|URL [--last K] [--since ISO] [--body] [-R owner/repo]
+        title, state, labels; the issue/PR body (first 1,500 characters unless --body); an index of older comments
+        (id, time, author, first line) and the last K comments in full (default 3). --since prints every comment
+        after that time in full instead of the last K.
+  ghx comment ID|URL [-R owner/repo]      one comment in full, with author, time and link
+  ghx checks PR|SHA [-R owner/repo]       head commit and each check's result, failing and pending first
+  ghx --selftest
+
+The repo defaults to the current directory's GitHub remote (gh's own rule) or GH_REPO.
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+
+BODY_CHARS = 1500
+
+
+def gh(*args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"ghx: gh {' '.join(args[:3])} failed: {r.stderr.strip()[:300]}")
+    return r.stdout
+
+
+def gh_json(*args):
+    return json.loads(gh(*args) or "null")
+
+
+def repo_of(a):
+    if a.repo:
+        return a.repo
+    m = re.search(r"github\.com/([^/]+/[^/]+)/", a.target)
+    if m:
+        return m.group(1)
+    return gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+
+
+def first_line(body):
+    for line in (body or "").splitlines():
+        line = re.sub(r"[*_`>#]+", "", line).strip()
+        if line:
+            return line if len(line) <= 160 else line[:159] + "…"
+    return "(empty)"
+
+
+def render_thread(issue, comments, last=3, since=None, full_body=False):
+    out = [f"#{issue['number']} {issue['title']} [{issue['state']}] "
+           f"labels: {', '.join(l['name'] for l in issue.get('labels', [])) or '-'}",
+           issue["html_url"], f"{len(comments)} comments", ""]
+    body = issue.get("body") or ""
+    if full_body or len(body) <= BODY_CHARS:
+        out += ["BODY:", body.strip(), ""]
+    else:
+        out += ["BODY (first %d of %d characters; `ghx thread %d --body` prints all):" % (BODY_CHARS, len(body), issue["number"]),
+                body[:BODY_CHARS].rstrip(), ""]
+    if since:
+        full = [c for c in comments if c["created_at"] >= since]
+    else:
+        full = comments[-last:] if last > 0 else []
+    older = [c for c in comments if c not in full]
+    if older:
+        out.append(f"OLDER COMMENTS ({len(older)}; `ghx comment <id>` prints one in full):")
+        out += [f"  {c['id']}  {c['created_at'][:16]}Z  {c['user']['login']}: {first_line(c.get('body'))}" for c in older]
+        out.append("")
+    for c in full:
+        out += [f"--- comment {c['id']}  {c['created_at'][:16]}Z  {c['user']['login']}  {c['html_url']}", (c.get("body") or "").strip(), ""]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def render_checks(head, runs):
+    order = {"failure": 0, "timed_out": 0, "cancelled": 1, "action_required": 1, None: 2, "neutral": 3, "skipped": 4, "success": 5}
+    runs = sorted(runs, key=lambda r: (order.get(r.get("conclusion"), 2), r["name"]))
+    bad = [r for r in runs if r.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required")]
+    pending = [r for r in runs if r.get("status") != "completed"]
+    summary = "all green" if runs and not bad and not pending else f"{len(bad)} failing, {len(pending)} pending, {len(runs)} total"
+    lines = [f"head {head[:12]}: {summary}"]
+    for r in runs:
+        state = r.get("conclusion") or r.get("status")
+        lines.append(f"  {state:15} {r['name']}  {r.get('html_url') or r.get('details_url') or ''}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_thread(a):
+    repo = repo_of(a)
+    n = re.search(r"(\d+)\s*$", a.target.rstrip("/")) or re.search(r"/(?:issues|pull)/(\d+)", a.target)
+    num = n.group(1)
+    issue = gh_json("api", f"repos/{repo}/issues/{num}")
+    comments = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{num}/comments?per_page=100")
+    comments = [c for page in comments for c in page] if comments and isinstance(comments[0], list) else (comments or [])
+    sys.stdout.write(render_thread(issue, comments, a.last, a.since, a.body))
+
+
+def cmd_comment(a):
+    repo = repo_of(a)
+    cid = re.search(r"(\d+)\s*$", a.target).group(1)
+    c = gh_json("api", f"repos/{repo}/issues/comments/{cid}")
+    sys.stdout.write(f"comment {c['id']}  {c['created_at'][:16]}Z  {c['user']['login']}  {c['html_url']}\n\n{(c.get('body') or '').strip()}\n")
+
+
+def cmd_checks(a):
+    repo = repo_of(a)
+    t = a.target.strip()
+    if re.fullmatch(r"[0-9a-f]{7,40}", t):
+        head = gh_json("api", f"repos/{repo}/commits/{t}")["sha"]
+    else:
+        num = re.search(r"(\d+)\s*$", t).group(1)
+        head = gh_json("api", f"repos/{repo}/pulls/{num}")["head"]["sha"]
+    runs = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+    runs = [r for page in runs for r in page.get("check_runs", [])]
+    statuses = gh_json("api", f"repos/{repo}/commits/{head}/status").get("statuses", [])
+    runs += [{"name": s["context"], "status": "completed" if s["state"] != "pending" else "in_progress",
+              "conclusion": {"success": "success", "failure": "failure", "error": "failure"}.get(s["state"]),
+              "html_url": s.get("target_url")} for s in statuses]
+    sys.stdout.write(render_checks(head, runs))
+
+
+def selftest():
+    issue = {"number": 7, "title": "T", "state": "open", "labels": [{"name": "x"}], "html_url": "u", "body": "b" * 2000}
+    cs = [{"id": i, "created_at": f"2026-12-0{i}T10:00:00Z", "user": {"login": "a"}, "html_url": f"c{i}",
+           "body": f"**Line {i}** detail\nmore"} for i in range(1, 6)]
+    t = render_thread(issue, cs, last=2)
+    assert "first 1500 of 2000" in t and "ghx thread 7 --body" in t
+    assert "OLDER COMMENTS (3;" in t and "  1  2026-12-01T10:00Z  a: Line 1 detail" in t
+    assert "--- comment 5" in t and "Line 5** detail\nmore" in t and "--- comment 3" not in t
+    t2 = render_thread(issue, cs, since="2026-12-04", full_body=True)
+    assert "--- comment 4" in t2 and "--- comment 3" not in t2 and "b" * 2000 in t2
+    c = render_checks("abc1234def567", [{"name": "ok", "status": "completed", "conclusion": "success"},
+                                        {"name": "bad", "status": "completed", "conclusion": "failure"},
+                                        {"name": "wait", "status": "in_progress", "conclusion": None}])
+    assert c.splitlines()[0] == "head abc1234def56: 1 failing, 1 pending, 3 total" and c.splitlines()[1].strip().startswith("failure")
+    assert render_checks("f" * 40, [{"name": "a", "status": "completed", "conclusion": "success"}]).startswith("head ffffffffffff: all green")
+    print("ghx selftest: ok")
+
+
+def main():
+    if sys.argv[1:2] == ["--selftest"]:
+        return selftest()
+    ap = argparse.ArgumentParser(prog="ghx", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("thread", "comment", "checks"):
+        s = sub.add_parser(name)
+        s.add_argument("target")
+        s.add_argument("-R", "--repo")
+        if name == "thread":
+            s.add_argument("--last", type=int, default=3)
+            s.add_argument("--since")
+            s.add_argument("--body", action="store_true")
+    a = ap.parse_args()
+    {"thread": cmd_thread, "comment": cmd_comment, "checks": cmd_checks}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
