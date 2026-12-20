@@ -14,6 +14,11 @@ file tools from writing these files; the assistant reviews the exact change and 
         the trailers `Instruction-file-review: approved instr-<id>` and `Instruction-file-sha256: <path> <sha256>`;
         for an as-is request, an empty commit with the same trailers approving the content already there
   instruction-edit reject ID REASON        (assistant) decline, saying what to change; the card wakes
+  instruction-edit audit REPO [--days N] [--ref REF] [--no-fetch] [--report]
+        every `Instruction-file-sha256` trailer on the default branch in the last N days (default 3) must match an
+        approval this machine's assistant recorded (same id, path and content hash); prints mismatches and exits 1,
+        `--report` also files them with report-issue. Run daily from cron. The trailer can be forged by anything
+        that can commit as the agent account; the audit makes a forged or stray approval visible, it can't stop one.
   instruction-edit --selftest
 
 apply/reject run only as the machine's assistant (default profile); agents' runs are refused. apply refuses when
@@ -26,6 +31,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -182,7 +188,7 @@ def cmd_apply(a):
         git(m["worktree"], "add", "--", m["path"])
         git(m["worktree"], "commit", "-q", "-m", msg, "--", m["path"])
     commit = git(m["worktree"], "rev-parse", "HEAD")
-    m.update(state="applied", decided_at=now(), commit=commit, note=a.note)
+    m.update(state="applied", decided_at=now(), commit=commit, note=a.note, sha256=sha(new))
     save(d, m)
     status(rid, "DONE 0", f"instr-{rid} applied by the assistant: {m['path']} committed as {commit[:12]} on {m['branch']}. "
                           f"Push your branch; do not amend or rewrite this commit." + (f" Note: {a.note}" if a.note else ""))
@@ -199,6 +205,40 @@ def cmd_reject(a):
     save(d, m)
     status(rid, "DONE 1", f"instr-{rid} rejected by the assistant: {a.reason}")
     print(f"instr-{rid} rejected")
+
+
+def cmd_audit(a):
+    repo = os.path.realpath(a.repo)
+    if not a.no_fetch:
+        git(repo, "fetch", "-q", "origin", check=False)
+    ref = a.ref or next((r for r in ("origin/HEAD", "origin/main", "origin/master")
+                         if git(repo, "rev-parse", "--verify", "-q", r, check=False)), None)
+    if not ref:
+        sys.exit(f"no default branch ref in {repo}")
+    out = git(repo, "log", ref, f"--since={a.days} days ago", "--format=%H%x1f%B%x1e")
+    records = {}
+    if os.path.isdir(STORE):
+        for rid in os.listdir(STORE):
+            p = os.path.join(STORE, rid, "meta.json")
+            if os.path.isfile(p):
+                records[rid] = json.load(open(p))
+    checked, bad = 0, []
+    for entry in filter(None, (e.strip() for e in out.split("\x1e"))):
+        commit, _, body = entry.partition("\x1f")
+        ids = re.findall(r"^Instruction-file-review: approved instr-([0-9a-f]+)\s*$", body, re.M)
+        for path, digest in re.findall(r"^Instruction-file-sha256: (\S+) ([0-9a-f]{64})\s*$", body, re.M):
+            checked += 1
+            ok = [i for i in ids if records.get(i, {}).get("state") == "applied" and records[i]["path"] == path
+                  and (records[i].get("sha256") or sha(open(os.path.join(STORE, i, "new"), "rb").read())) == digest]
+            if not ok:
+                bad.append(f"{commit[:12]} {path} {digest[:12]} (ids {', '.join(ids) or 'none'}): no matching approval recorded by this machine's assistant")
+    for b in bad:
+        print("UNRECORDED", b)
+    if bad and a.report and shutil.which("report-issue"):
+        subprocess.run([shutil.which("report-issue"), f"instruction-file audit: {len(bad)} approval trailer(s) on {ref} with no matching "
+                        f"assistant record; check who made them: " + "; ".join(bad)[:900]], capture_output=True)
+    print(f"audit {'FAILED' if bad else 'ok'}: {checked} approval trailer(s) on {ref} in {a.days} days, {len(bad)} unrecorded")
+    sys.exit(1 if bad else 0)
 
 
 def selftest():
@@ -252,6 +292,13 @@ def selftest():
         capture_output=True, text=True).stdout.strip() == "", "as-is approval is an empty commit"
     assert "staged.txt" in subprocess.run(["git", "-C", wt, "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout, \
         "staged work stays staged"
+    r = run("audit", wt, "--ref", "HEAD", "--no-fetch", "--days", "1")
+    assert r.returncode == 0 and "2 approval trailer(s)" in r.stdout, r.stdout + r.stderr
+    subprocess.run(["git", "-C", wt, "commit", "-q", "--allow-empty", "-m",
+                    f"forged\n\nInstruction-file-review: approved instr-{rid}\nInstruction-file-sha256: .github/AGENTS.md {'0' * 64}"],
+                   check=True, env=env)
+    r = run("audit", wt, "--ref", "HEAD", "--no-fetch", "--days", "1")
+    assert r.returncode == 1 and "UNRECORDED" in r.stdout, r.stdout
     shutil.rmtree(tmp)
     print("selftest ok")
 
@@ -269,6 +316,8 @@ def main():
     q = s.add_parser("show"); q.add_argument("id"); q.set_defaults(f=cmd_show)
     q = s.add_parser("apply"); q.add_argument("id"); q.add_argument("--note"); q.set_defaults(f=cmd_apply)
     q = s.add_parser("reject"); q.add_argument("id"); q.add_argument("reason"); q.set_defaults(f=cmd_reject)
+    q = s.add_parser("audit"); q.add_argument("repo"); q.add_argument("--days", type=int, default=3); q.add_argument("--ref")
+    q.add_argument("--no-fetch", action="store_true"); q.add_argument("--report", action="store_true"); q.set_defaults(f=cmd_audit)
     a = p.parse_args()
     a.f(a)
 
