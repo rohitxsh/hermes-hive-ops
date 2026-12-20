@@ -63,7 +63,7 @@ def events(cursor, prefix):
                 p = {}
             text = line(kind, p if isinstance(p, dict) else {}, title, assignee, creator, tid)
             if text:
-                out.append(text)
+                out.append((kind, tid, text))
         return out, top
     finally:
         c.close()
@@ -91,7 +91,19 @@ def main():
     cfg = json.load(open(f"{DIR}/config.json"))
     state_path = f"{DIR}/state.json"
     state = json.load(open(state_path)) if os.path.exists(state_path) else {}
-    lines, top = events(state.get("cursor"), cfg.get("prefix") or "")
+    found, top = events(state.get("cursor"), cfg.get("prefix") or "")
+    # one "started"/"unblocked" line per card per day (21 Dec: the same card's line was posted up to 33 times a week)
+    import datetime
+    today, seen = datetime.date.today().isoformat(), state.get("seen_day", {})
+    seen = {k: v for k, v in seen.items() if v == today}
+    lines = []
+    for kind, tid, text in found:
+        if kind in ("claimed", "unblocked"):
+            if seen.get(f"{tid}:{kind}") == today:
+                continue
+            seen[f"{tid}:{kind}"] = today
+        lines.append(text)
+    state["seen_day"] = seen
     if len(lines) > MAX_LINES:
         lines = lines[:MAX_LINES] + [f"…and {len(lines) - MAX_LINES} more (`hermes kanban list`)"]
     if "--dry-run" in sys.argv:

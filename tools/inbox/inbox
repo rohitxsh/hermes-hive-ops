@@ -557,9 +557,16 @@ def main(args):
         text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"])
         if cmd == "digest" and p["key"] == conf["default"]:
             text += stalled_summary(items, conf["people"], conf["default"])
+        # "new" notes: at most one per person every 6 h; deferred items stay new and go in the next note (21 Dec)
+        last = state.setdefault("_last_new", {})
+        wait = cmd == "new" and fresh and time.time() - last.get(p["key"], 0) < 6 * 3600
+        if wait and p.get("post") and p["key"] in state:
+            continue
         if text and p.get("post") and (cmd == "digest" or (fresh and seen is not None and p["key"] in state)):
             tok = tok or token()
             post(tok, p, text)
+            if cmd == "new":
+                last[p["key"]] = time.time()
         state[p["key"]] = sorted(i["id"] for i in mine)
     json.dump(state, open(STATE, "w"))
 
