@@ -28,6 +28,7 @@ import datetime as dt
 import glob
 import json
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -251,8 +252,11 @@ def reap(names=None):
         try:
             spec = json.load(open(p["spec"]))
         except (OSError, ValueError):
-            continue
-        if state(name).startswith("RUNNING") and spec.get("pid") and not pid_alive(spec):
+            # a RUNNING status with no run record (written by hand or another tool) can never finish by itself
+            if not (state(name).startswith("RUNNING") and time.time() - os.path.getmtime(st) > 86400):
+                continue
+            spec = {"pid": -1}
+        if state(name).startswith("RUNNING") and spec.get("pid") and (spec["pid"] == -1 or not pid_alive(spec)):
             with open(p["summary"], "w") as fh:
                 fh.write(f"engine: {spec.get('engine')}  exit: 125  session_id: ?\n\nLost: the run's process ended without "
                          "writing its result (for example a gateway restart killed it). See the .log; start it again.\n")
@@ -290,6 +294,11 @@ def selftest_reap(d):
     open(q["status"], "w").write("RUNNING 2026-12-21T00:00:00+05:30\n")
     json.dump({"engine": "cmd", "pid": 2 ** 22 + 12345}, open(q["spec"], "w"))
     assert reap() == ["lost1"] and state("lost1").startswith("DONE 125"), state("lost1")
+    o, f = paths("orphan1"), paths("fresh1")  # RUNNING status with no run record: closed only after 24 h
+    for x in (o, f):
+        open(x["status"], "w").write("RUNNING\n")
+    os.utime(o["status"], (time.time() - 90000,) * 2)
+    assert reap() == ["orphan1"] and state("fresh1").startswith("RUNNING"), state("fresh1")
 
 
 def selftest():
