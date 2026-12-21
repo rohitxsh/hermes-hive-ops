@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Last-24h model calls per profile/model from Hermes agent logs: calls, input, cached share, output, context size."""
+"""Model calls per profile/model from current and rotated Hermes agent logs."""
+import argparse
 import collections
 import glob
 import os
@@ -9,25 +10,39 @@ import time
 pat = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*API call #\d+: model=(\S+) provider=(\S+) in=(\d+) out=(\d+) "
                  r"total=\d+ .*?cache=(\d+)/(\d+)")
 aux = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*Auxiliary (\w+): using")
-since = time.time() - 86400
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--days", type=int, default=1, help="lookback in days (default: 1)")
+args = parser.parse_args()
+if args.days < 1:
+    parser.error("--days must be positive")
+since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - args.days * 86400))
 agg = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
 auxc = collections.Counter()
-for f in [os.path.expanduser("~/.hermes/logs/agent.log")] + glob.glob(os.path.expanduser("~/.hermes/profiles/*/logs/agent.log")):
-    prof = "default" if "/profiles/" not in f else f.split("/profiles/")[1].split("/")[0]
+base = os.path.expanduser("~/.hermes")
+homes = [("default", base)] + [(os.path.basename(p), p) for p in glob.glob(os.path.join(base, "profiles", "*"))]
+logs = []
+for prof, home in homes:
+    current = os.path.join(home, "logs", "agent.log")
+    logs.extend((prof, f) for f in [current] + glob.glob(current + ".*")
+                if f == current or f.rsplit(".", 1)[-1].isdigit())
+for prof, f in logs:
     try:
-        for line in open(f, errors="replace"):
-            m = pat.match(line)
-            if m and time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")) >= since:
-                a = agg[(prof, m[2], m[3])]
-                a[0] += 1
-                a[1] += int(m[4])
-                a[2] += int(m[6])
-                a[3] += int(m[5])
-                a[4] = max(a[4], int(m[4]))
-                continue
-            m = aux.match(line)
-            if m and time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")) >= since:
-                auxc[m[2]] += 1
+        with open(f, errors="replace") as log:
+            for line in log:
+                if line[:19] < since:
+                    continue
+                m = pat.match(line)
+                if m:
+                    a = agg[(prof, m[2], m[3])]
+                    a[0] += 1
+                    a[1] += int(m[4])
+                    a[2] += int(m[6])
+                    a[3] += int(m[5])
+                    a[4] = max(a[4], int(m[4]))
+                    continue
+                m = aux.match(line)
+                if m:
+                    auxc[m[2]] += 1
     except OSError:
         pass
 tot = [0, 0, 0, 0]
