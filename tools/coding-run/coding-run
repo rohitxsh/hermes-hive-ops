@@ -11,6 +11,7 @@ runs died with `claude: command not found` because PATH was missing).
   coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
   coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
                              interactive chat run it as one background terminal job with notify_on_complete
+  coding-run stop NAME       stop your own run (queued or running) and mark it DONE 143
   coding-run reap            mark RUNNING runs whose process is gone as DONE 125 so their cards wake (cron every 10 min)
   coding-run --selftest
 
@@ -215,6 +216,30 @@ def launch(argv, cwd, name):
     return subprocess.Popen(argv, env=env, **kw)
 
 
+def stop(name):
+    """Stop a run you started (its whole process group, queued or running) and mark it DONE 143."""
+    import signal
+    p = paths(name)
+    try:
+        spec = json.load(open(p["spec"]))
+    except (OSError, ValueError):
+        print(f"{name}: unknown"); return 3
+    if not state(name).startswith("RUNNING"):
+        print(f"{name}: not running ({state(name)})"); return 0
+    pid = int(spec.get("pid") or 0)
+    if pid and pid_alive(spec):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    with open(p["summary"], "w") as fh:
+        fh.write(f"engine: {spec.get('engine')}  exit: 143  session_id: ?\n\nStopped on request (coding-run stop).\n")
+    with open(p["status"], "w") as fh:
+        fh.write("DONE 143\n")
+    print(f"stopped {name}")
+    return 0
+
+
 def reap(names=None):
     """Mark RUNNING runs whose process is gone as finished (DONE 125), so the attention job wakes their cards."""
     done = []
@@ -313,6 +338,8 @@ def main():
         return selftest()
     if sys.argv[1:2] == ["_exec"] and len(sys.argv) == 3:
         return execute(sys.argv[2])
+    if sys.argv[1:2] == ["stop"] and len(sys.argv) == 3:
+        sys.exit(stop(sys.argv[2]))
     if sys.argv[1:2] == ["reap"]:
         for n in reap():
             print(f"reaped {n}: its process was gone; marked DONE 125")
