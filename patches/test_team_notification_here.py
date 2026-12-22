@@ -205,6 +205,11 @@ class NoHereTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a._team_notification_payload('@nohere waiting for team input:\n- x', enabled=True, notify=True),
                          ('waiting for team input:\n- x', {}))
 
+    def test_nohere_after_fallback_notice(self):
+        notice = '⚠️ Provider fallback: a/b unavailable; using c/d[1m] for this response.\n\n'
+        self.assertEqual(a._team_notification_payload(notice + '@nohere **Done.** x', enabled=True, notify=True),
+                         (notice + '**Done.** x', {}))
+
     async def test_nohere_cron_send(self):
         adapter, channel = make_adapter()
         result = await adapter.send('99', '@nohere waiting for team input:\n- card', metadata={'job_id': 'approval'})

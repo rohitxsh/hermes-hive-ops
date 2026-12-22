@@ -1,8 +1,8 @@
 diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
-index 358a43c505..b75962b704 100644
+index 895a237..22e0890 100644
 --- a/plugins/platforms/discord/adapter.py
 +++ b/plugins/platforms/discord/adapter.py
-@@ -644,6 +644,30 @@ def _build_allowed_mentions(extra: Optional[dict] = None):
+@@ -644,6 +644,34 @@ def _build_allowed_mentions(extra: Optional[dict] = None):
      )
  
  
@@ -12,6 +12,10 @@ index 358a43c505..b75962b704 100644
 +    A leading @silent (Discord's own convention) wins: the token is dropped, no @here is added, and where
 +    the caller sends a new message it goes out without a push or sound. Cron output must keep text on the
 +    same line ("@silent **Report**"): the scheduler reads a first line of only "@silent" as [SILENT]."""
++    notice = re.match(r"^\s*\S*\s*Provider fallback: [^\n]*\n\s*(?=@(?:silent|nohere)\b)", content)
++    if notice:  # Hermes puts this line above the reply, so the token is no longer first (22 Dec)
++        body, kwargs = _team_notification_payload(content[notice.end():], enabled=enabled, notify=notify, can_silence=can_silence)
++        return notice.group(0) + body, kwargs
 +    silent = re.match(r"^\s*@silent(?:[ \t]+|[ \t]*(?:\n|$))", content)
 +    if silent:
 +        return content[silent.end():], ({"silent": True} if can_silence else {})
@@ -33,7 +37,7 @@ index 358a43c505..b75962b704 100644
  def _discord_ready_timeout_seconds() -> float:
      """Return the Discord ready wait timeout during gateway startup."""
      raw = os.getenv("HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT", "").strip()
-@@ -3171,9 +3195,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2552,9 +2580,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                      return SendResult(success=False, error=f"Channel {chat_id} not found")
              # Forum channels reject channel.send() — create a thread post instead.
              if self._is_forum_parent(channel):
@@ -50,7 +54,7 @@ index 358a43c505..b75962b704 100644
              chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
              message_ids = []
              reference = self._reply_reference_for_send(reply_to, channel)
-@@ -3183,7 +3212,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2564,7 +2597,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                  else:  # "first" (default) or "off"
                      chunk_reference = reference if i == 0 else None
                  try:
@@ -59,7 +63,7 @@ index 358a43c505..b75962b704 100644
                  except Exception as e:
                      if chunk_reference is not None and self._is_reply_reference_rejected(e):
                          logger.warning(
-@@ -3191,7 +3220,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2572,7 +2605,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                              self.name, reply_to,
                          )
                          reference = None
@@ -68,7 +72,7 @@ index 358a43c505..b75962b704 100644
                      else:
                          raise
                  message_ids.append(str(msg.id))
-@@ -3230,15 +3259,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2611,15 +2644,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          message_id = str(getattr(starter_msg, "id", thread_id)) if starter_msg else thread_id
          return thread_channel, thread_id, starter_msg, message_id
  
@@ -92,7 +96,7 @@ index 358a43c505..b75962b704 100644
          except Exception as e:
              logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
              return SendResult(success=False, error=f"Forum thread creation failed: {e}")
-@@ -3247,7 +3281,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2628,7 +2666,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          warnings: list[str] = []
          for chunk in chunks[1:]:
              try:
@@ -101,7 +105,7 @@ index 358a43c505..b75962b704 100644
                  message_ids.append(str(msg.id))
              except Exception as e:
                  warning = f"Failed to send follow-up chunk to forum thread {thread_id}: {e}"
-@@ -3329,7 +3363,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2710,7 +2748,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          try:
              channel = await self._resolve_channel(chat_id)
              msg = channel.get_partial_message(int(message_id))
@@ -113,7 +117,7 @@ index 358a43c505..b75962b704 100644
              _preview_key = (str(chat_id), str(message_id))
              _saturated_preview = False
              if finalize:
-@@ -3350,7 +3387,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2731,7 +2772,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                  # Content shrank under the cap: clear saturation state so dedup can't mask a real edit.
                  self._last_overflow_preview.pop(_preview_key, None)
              try:
@@ -122,7 +126,7 @@ index 358a43c505..b75962b704 100644
                  if _saturated_preview:
                      self._last_overflow_preview[_preview_key] = formatted
              except Exception as edit_err:
-@@ -3362,7 +3399,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2743,7 +2784,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                      if self._last_overflow_preview.get(_preview_key) == truncated:
                          # Saturated-preview dedup (see pre-flight path above).
                          return SendResult(success=True, message_id=message_id)
@@ -131,7 +135,7 @@ index 358a43c505..b75962b704 100644
                      self._last_overflow_preview[_preview_key] = truncated
                  else:
                      raise
-@@ -3398,14 +3435,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2779,14 +2820,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          replies to the previous. Returns ``message_id=<last-id>`` + ``continuation_message_ids``.
          A continuation failure still reports success plus ``partial_overflow`` so the consumer
          delivers the tail; only a first-chunk edit failure returns ``success=False``."""
@@ -152,7 +156,7 @@ index 358a43c505..b75962b704 100644
          except Exception as e:
              logger.error(
                  "[%s] Overflow split: first-chunk edit failed: %s", self.name, e, exc_info=True,
-@@ -3425,7 +3465,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2806,7 +2850,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                  # Prior message without to_reference (duck-typed): build the reference from ids.
                  reference = self._message_reference_from_ids(prev_msg.id, channel)
              try:
@@ -161,7 +165,7 @@ index 358a43c505..b75962b704 100644
              except Exception as send_err:
                  # Drop the reply anchor and retry once: deleted anchor (10008) / system message (50035).
                  logger.warning(
-@@ -3433,7 +3473,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -2814,7 +2858,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                      self.name, send_err,
                  )
                  try:
@@ -170,7 +174,7 @@ index 358a43c505..b75962b704 100644
                  except Exception as retry_err:
                      logger.warning(
                          "[%s] Overflow split: stopped at %d/%d chunks delivered: %s",
-@@ -5503,7 +5543,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -4926,7 +4970,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
              prefix = f"{header}\n\n"
              suffix = tail
          truncated_suffix = "\n" + t("platform.discord.prompt.truncated_marker")
@@ -180,7 +184,7 @@ index 358a43c505..b75962b704 100644
          if len(body) > budget:
              body = body[: max(0, budget - len(truncated_suffix))] + truncated_suffix
          return f"{prefix}{body}{suffix}"
-@@ -5511,6 +5552,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -4934,6 +4979,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
      def _approval_mention_content(self) -> Optional[str]:
          """User mentions for approval prompts, gated on ``discord.approval_mentions``
          (``DISCORD_APPROVAL_MENTIONS``). Only numeric allowlist entries; default off."""
@@ -189,7 +193,7 @@ index 358a43c505..b75962b704 100644
          if not self._extra_or_env_flag("approval_mentions", "DISCORD_APPROVAL_MENTIONS", "false", truthy=True):
              return None
          user_ids = sorted(uid for uid in self._allowed_user_ids if str(uid).isdigit())
-@@ -5520,6 +5563,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -4943,6 +4990,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
  
      async def _send_prompt(
          self, chat_id: str, metadata: Optional[dict], build, *, fail_log: Optional[str] = None,
@@ -197,7 +201,7 @@ index 358a43c505..b75962b704 100644
      ) -> SendResult:
          """Shared tail for interactive prompts: resolve target channel, call ``build(channel) ->
          (send_kwargs, view)``, send, remember the message on the view. ``fail_log`` labels failures."""
-@@ -5528,6 +5572,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -4951,6 +4999,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
          try:
              channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
              send_kwargs, view = build(channel)
@@ -212,7 +216,7 @@ index 358a43c505..b75962b704 100644
              if view is not None:
                  view.live_auth, view.answer_extra = self._component_live_auth, getattr(self.config, "extra", None) or {}
                  view.current_gates = self._current_gate_sets
-@@ -5603,7 +5655,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -5026,7 +5082,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                          users=True, roles=False, everyone=False, replied_user=False,
                      )
              return send_kwargs, view
@@ -221,7 +225,7 @@ index 358a43c505..b75962b704 100644
          if result.success and view.pending_retire:
              await view.retire(view.pending_retire)
          return result
-@@ -5642,7 +5694,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -5065,7 +5121,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                  allowed_user_ids=self._allowed_user_ids, allowed_role_ids=self._allowed_role_ids,
              )
              return {"content": content, "embed": embed, "view": view}, view
@@ -230,7 +234,7 @@ index 358a43c505..b75962b704 100644
  
      async def send_clarify(
          self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
-@@ -5700,7 +5752,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -5123,7 +5179,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
              if view:
                  send_kwargs["view"] = view
              return send_kwargs, view
@@ -239,7 +243,7 @@ index 358a43c505..b75962b704 100644
  
      async def send_update_prompt(
          self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
-@@ -5720,7 +5772,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
+@@ -5143,7 +5199,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
              )
              content = self._self_contained_prompt_content(f"☤ **{update_title}**", f"{prompt}{default_hint}")
              return {"content": content, "embed": embed, "view": view}, view
