@@ -14,7 +14,7 @@ echo "#### $(hostname) $(date '+%F %T') hermes update"
 BEFORE=$(hermes --version 2>&1 | head -1 | grep -o "v[0-9.]*" | head -1); echo "  before: $(hermes --version 2>&1 | head -1)"
 
 busy() {
-  cw=$(grep -ls RUNNING $H/.local/state/claude-runs/*.status 2>/dev/null | wc -l)
+  cw=$(grep -ls RUNNING $H/.local/state/claude-runs/*.status 2>/dev/null | grep -v '/instr-' | wc -l)
   kr=$(python3 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~/.hermes/kanban.db')+'?mode=ro',uri=True);print(c.execute(\"select count(*) from tasks where status='running'\").fetchone()[0])" 2>/dev/null || echo 0)
   rq=$(systemctl list-units --no-legend 'hermes-restart-idle*' 'hermes-reboot-idle*' | wc -l)
   [ "$cw" != 0 ] || [ "$kr" != 0 ] || [ "$rq" != 0 ]

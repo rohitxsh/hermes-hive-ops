@@ -107,6 +107,15 @@ def background_procs(home=None):
     return n
 
 
+def spec_alive(status):
+    """The process coding-run recorded for this status file still exists (a heavy run can queue for hours)."""
+    try:
+        pid = json.load(open(status[:-len(".status")] + ".spec")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(pid, int) and pid > 1 and os.path.exists(f"/proc/{pid}")
+
+
 def coding_runs(now, d=None, procs=None):
     """Detached Claude Code / Codex runs still going: a reboot kills them, a gateway restart does not. Counts RUNNING
     status files and live `claude -p` / `codex exec` process trees and takes the larger: on 9 Dec a run started from a
@@ -115,7 +124,9 @@ def coding_runs(now, d=None, procs=None):
     n = 0
     for f in runs:
         try:
-            if now - os.path.getmtime(f) < CLAIM_STALE and open(f).read(16).startswith("RUNNING"):
+            if os.path.basename(f).startswith("instr-"):   # an instruction-file request waiting for review, no process
+                continue
+            if open(f).read(16).startswith("RUNNING") and (now - os.path.getmtime(f) < CLAIM_STALE or spec_alive(f)):
                 n += 1
         except OSError:
             pass

@@ -104,8 +104,12 @@ def edit_toml(text, moves):
                   lambda m: m[1] + moves.get("codex", {}).get(m[2], m[2]) + m[3], text)
 
 
-def edit_text(text, mapping):
+def edit_text(text, mapping, prose=False):
+    """Old names to new; with prose also the spelled-out Claude name ("Opus 5.5"), for files that state current policy."""
     for old, new in mapping.items():
+        a, b = CLAUDE.fullmatch(old), CLAUDE.fullmatch(new)
+        if prose and a and b:
+            text = re.sub(rf"\b{a[1].capitalize()} {a[2]}\.{a[3]}(?![\w-]|\.\d)", f"{b[1].capitalize()} {b[2]}.{b[3]}", text)
         text = re.sub(rf"(?<![\w.-]){re.escape(old)}(?![\w-]|\.\d)", new, text)
     return text
 
@@ -271,7 +275,7 @@ def plan(moves):
                 out[p] = f(t)
     for p in rule_files() + pinned_files():  # rules talk about Codex runs and Claude models; API-only moves don't touch them
         t = open(p).read()
-        n = edit_text(t, {**moves.get("codex", {}), **claude})
+        n = edit_text(t, {**moves.get("codex", {}), **claude}, prose=p.endswith("SOUL.md") or "souls/" in p or "/rules/" in p)
         if n != t:
             out[p] = n
     return out
@@ -322,6 +326,9 @@ def selftest():
     assert "default: gpt-6.1-sol" in t2 and "  model: gpt-6.2-sol\n  key_env" in t2, t2
     c = edit_text(y, {"claude-opus-5-5": "claude-opus-5-6"})
     assert "model: claude-opus-5-6[1m]" in c, c
+    up = {"claude-opus-5-5": "claude-opus-5-6"}
+    assert edit_text("Claude Opus 5.5 fallback, Opus 5.55", up, prose=True) == "Claude Opus 5.6 fallback, Opus 5.55"
+    assert edit_text("29 Oct ran on Opus 5.5", up) == "29 Oct ran on Opus 5.5"
     assert edit_text("gpt-6.1-sol-mini gpt-6.1-sol.", {"gpt-6.1-sol": "X"}) == "gpt-6.1-sol-mini X."
     assert edit_toml('model = "gpt-6.1-sol"\nx = 1\n', m).startswith('model = "gpt-6.2-sol"')
     assert cver("claude-opus-5-5") < cver("claude-opus-5-10")

@@ -5,6 +5,13 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Review of the last week's changes. `coding-run stop` and a stopped `heavy-slot` now end everything the run started (a heavy build could outlive its stop and share the slot with the next one); `reap` leaves instruction-file requests alone and closes runs whose launcher died.
+- `instruction-edit show` prints the full difference from the default branch, which is what `apply` approves; symlinked instruction files are refused.
+- `hermes-backup.sh`: a missing extras database or a failed archive is reported instead of saved as an empty copy; the self-check warns when the backup drive is configured but not mounted. `workspace-clean` keeps fresh backups of old files (`cp -p`).
+- `quota_lib`: a new short cooldown counts even after an older, longer one was cleared. `github-activity`: one repo's failure no longer makes the others post twice.
+- `inbox`: `show` always lists everything; new questions the short digest leaves out still get their own note.
+- `hermes-restart-idle` and `update-hermes.sh` count long-queued runs and ignore pending instruction-file requests. `model-follow` also updates spelled-out model names ("Opus 5.5") in SOULs and rules. `install.sh` links `coding-run`, `heavy-slot`, `instruction-edit` and `ghx`.
+- Rules: don't park a draft PR on CI; leave messages meant for someone else; cross-reviews run through `coding-run exec`; clearer wording for high-risk merges, `@here`, releases and separate QA cards.
 - `issue-digest`: marking a cron self-check "transient" keeps it open until a clean check or a new failed run, instead of reopening the same old failure again and again.
 - `attention`: marking a draft PR ready no longer counts its old skipped GitHub Actions jobs as finished CI; a run counts only when GitHub shows it really ran on the current head, and a cancelled run is reported as failed.
 - `interactive-visuals` 1.3.0: `templates/blocks.html` with ready-made number tiles, comparison table, labelled bars, flow and timeline; repeat reports reuse the last page and change only the data.

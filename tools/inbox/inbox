@@ -546,7 +546,7 @@ def main(args):
         for p in conf["people"]:
             if not args[1:] or p["key"] in args[1:]:
                 extra = stalled_summary(items, conf["people"], conf["default"]) if p["key"] == conf["default"] else ""
-                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True, conf.get('_repo'), conf['people'])}{extra}\n")
+                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True, conf.get('_repo'), conf['people'], collapse=False)}{extra}\n")
         return
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     tok = None
@@ -554,7 +554,8 @@ def main(args):
         mine = items[p["key"]]
         seen = set(state.get(p["key"], []))
         fresh = [i for i in mine if i["id"] not in seen]
-        text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"])
+        collapse = cmd == "digest" and bool(conf.get("focus"))   # without a focus nothing counts as "older"
+        text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"], collapse=collapse)
         if cmd == "digest" and p["key"] == conf["default"]:
             text += stalled_summary(items, conf["people"], conf["default"])
         # "new" notes: at most one per person every 6 h; deferred items stay new and go in the next note (21 Dec)
@@ -567,7 +568,9 @@ def main(args):
             post(tok, p, text)
             if cmd == "new":
                 last[p["key"]] = time.time()
-        state[p["key"]] = sorted(i["id"] for i in mine)
+        # a new question the digest left out as "older" was not shown yet: keep it new, so the next note carries it
+        hidden = {i["id"] for i in fresh if i.get("priority", 3) >= 3} if collapse and time.localtime().tm_wday != FULL_LIST_WDAY else set()
+        state[p["key"]] = sorted(i["id"] for i in mine if i["id"] not in hidden)
     json.dump(state, open(STATE, "w"))
 
 

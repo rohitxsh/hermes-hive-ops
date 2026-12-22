@@ -45,6 +45,7 @@ step_tools() {  # tools into ~/agents/src, commands linked into ~/.local/bin, sc
   link issues/issue-digest.py issues; link token-stats/token-stats token-stats; link token-stats/tool-output-stats tool-output-stats
   link outbox/outbox outbox; link config-track/config-track config-track; link local-supabase/local-supabase local-supabase
   link docling-convert/docling-convert docling-convert
+  link coding-run/coding-run coding-run; link heavy-slot/heavy-slot heavy-slot; link instruction-edit/instruction-edit instruction-edit; link ghx/ghx ghx
   run ln -sf "$SRC/maintenance/venv-extras-restore.sh" "$SRC/venv-extras-restore.sh"   # update-hermes.sh and restart-idle call it here
   for s in memory-learn/memory-learn:memory-learn.py memory-export/memory-export:memory-export.py kanban-feed/kanban-feed:kanban-feed.py \
            issues/issue-digest.py:issue-digest.py issues/issue-pending.sh:issue-pending.sh approval-notify/approval-notify.py:approval-notify.py \

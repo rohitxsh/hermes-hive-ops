@@ -7,7 +7,7 @@ profiles: @team @coding
 - Park only with `kanban_schedule` and a reason (no reason, nothing wakes it: file `admin: re-park <card> with reason "<reason>"`):
   - Person: ask once, then "waiting on <person> for <what>. Ask: <one plain question> Why: <one plain sentence> See #<issue>." (shown verbatim in their inbox; no card ids; same question, same issue). Never `kanban_block` for a person; woken without an answer, schedule again with the same reason.
   - Time: `SCHEDULED_UNTIL=<ISO time with offset>` (e.g. `SCHEDULED_UNTIL=2026-11-18T15:05:00+05:30`).
-  - PR CI: "Waiting for the automatic GitHub Actions checks for PR #<n>"; never poll it with short `SCHEDULED_UNTIL`.
+  - PR CI: "Waiting for the automatic GitHub Actions checks for PR #<n>"; never poll it with short `SCHEDULED_UNTIL`. Only for a ready PR: a draft runs no CI, so the card would never wake; hand a draft to QA instead.
   - Detached run: `~/.local/state/claude-runs/<name>.status` plus `SCHEDULED_UNTIL` at least 4 h later.
   - Woken by anything but your event: re-park in the same turn. Never `sleep` over ~30 s.
 - Asked what is waiting on someone (their tasks, to-do list, "what's pending on me"): answer from the live list (`inbox show <key>`, else `pending-human`) and link their inbox post; never from memory, briefs or an earlier reply (21 Dec: a founder got a 6-week-old list).

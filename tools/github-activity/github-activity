@@ -123,28 +123,41 @@ def run(init=False):
     sp = f"{D}/state.json"
     state = json.load(open(sp)) if os.path.exists(sp) else {}
     agents = set(cfg.get("agents", []))
+    failed = []
     for repo in cfg["repos"]:
-        evs = events(repo)
-        prev = state.get(repo) if isinstance(state.get(repo), dict) else {}
-        new, pos = advance(evs, prev)
+        try:
+            run_repo(repo, cfg, state, agents, init)
+        except (SystemExit, OSError) as e:   # one repo's failure must not hold back or repeat the others' posts
+            failed.append(str(e))
+            continue
+        tmp = sp + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, sp)
+    if failed:
+        sys.exit("\n".join(failed))
+
+
+def run_repo(repo, cfg, state, agents, init):
+    evs = events(repo)
+    prev = state.get(repo) if isinstance(state.get(repo), dict) else {}
+    new, pos = advance(evs, prev)
+    if init or not prev:
         if pos:
             state[repo] = pos
-        if init or not prev:
-            continue  # first run: remember the position, don't flood the thread with old activity
-        cache = {}
+        return  # first run: remember the position, don't flood the thread with old activity
+    cache = {}
 
-        def pr(n):
-            if n not in cache:
-                r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{n}"], capture_output=True, text=True)
-                cache[n] = json.loads(r.stdout) if r.returncode == 0 else {}
-            return cache[n]
-        lines = [l for l in (line(e, agents, pr) for e in new) if l]
-        for text in chunks(lines):
-            post(cfg["thread"], text)
-    tmp = sp + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, sp)
+    def pr(n):
+        if n not in cache:
+            r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{n}"], capture_output=True, text=True)
+            cache[n] = json.loads(r.stdout) if r.returncode == 0 else {}
+        return cache[n]
+    lines = [l for l in (line(e, agents, pr) for e in new) if l]
+    for text in chunks(lines):
+        post(cfg["thread"], text)
+    if pos:
+        state[repo] = pos
 
 
 def selftest():

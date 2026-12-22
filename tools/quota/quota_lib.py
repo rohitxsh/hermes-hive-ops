@@ -590,14 +590,14 @@ def recent_failures(home, now=None, prober=None):
     governor passes `probe`) is called at most every PROBE_EVERY per provider; others only read recorded results."""
     now = now or time.time()
     lines = _log_tail(os.path.join(home, "logs", "agent.log"))
-    out, models, billing, limited, resets, answered = {}, None, {}, {}, {}, {}
+    out, models, billing, limited, resets = {}, None, {}, {}, {}
     for line in lines:
         if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line \
                 and "Rate-limit backoff" not in line:
             continue
         m = _OK.match(line)
         if m:
-            answered[m.group(2)] = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            resets.pop(m.group(2), None)   # it answered: a cooldown logged before this is over, a later one counts again
             continue
         m = _RATE.match(line)
         if m:
@@ -636,8 +636,7 @@ def recent_failures(home, now=None, prober=None):
                 p = m.group(2) or m.group(3)
                 out[p] = max(out.get(p, 0.0), t)
     for p, (t, end) in resets.items():
-        if answered.get(p, 0.0) <= t:   # nothing has answered on that provider since the cooldown began
-            out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
+        out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
     probes = _billing_probes() if billing else {}
     for p, t in billing.items():
         last = probes.get(p)
@@ -815,6 +814,11 @@ def selftest():
     with open(os.path.join(lim, "logs", "agent.log"), "a") as fh:   # the provider answered again after the cooldown began
         fh.write(f"{later},4 INFO [s3] agent.conversation_loop: API call #1: model=m provider=codex-q in=1 out=1 total=2 latency=1s id=r\n")
     assert not recent_failures(lim, time.time() + 2 * 3600)
+    with open(os.path.join(lim, "logs", "agent.log"), "a") as fh:   # limited again, for less time than the first cooldown
+        fh.write(f"{later},5 WARNING [s4] agent.conversation_loop: API call failed (attempt 1/3) error_type=RateLimitError "
+                 "thread=T provider=codex-q base_url=u model=m\n"
+                 f"{later},6 INFO [s4] root: Rate-limit backoff level 0: cooldown 7200 s (120.0 min, backoff#1, provider reset)\n")
+    assert set(recent_failures(lim, time.time() + 3600)) == {"codex-q"}, "a new shorter cooldown must count"
     two_h = time.time() + 2 * 3600                          # an entitlement refusal outlasts FAIL_WINDOW, for the configured model only
     with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
         fh.write("".join(f"{stamp},3 WARNING [x] agent.fallback_cooldown: Model entitlement rejection: this account is not entitled to "

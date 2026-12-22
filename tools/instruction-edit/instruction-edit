@@ -9,7 +9,7 @@ file tools from writing these files; the assistant reviews the exact change and 
         the branch's merge base with origin's default branch. Prints the id and the park line: park the card with
         `claude-runs/instr-<id>` and the attention job wakes it when decided.
   instruction-edit list                    pending requests
-  instruction-edit show ID                 the request and its diff against the file as it is now
+  instruction-edit show ID                 the request and the full diff against the default branch that apply approves
   instruction-edit apply ID [--note TEXT]  (assistant) write the file and commit only that path on the branch with
         the trailers `Instruction-file-review: approved instr-<id>` and `Instruction-file-sha256: <path> <sha256>`;
         for an as-is request, an empty commit with the same trailers approving the content already there
@@ -19,6 +19,7 @@ file tools from writing these files; the assistant reviews the exact change and 
         approval this machine's assistant recorded (same id, path and content hash); prints mismatches and exits 1,
         `--report` also files them with report-issue. Run daily from cron. The trailer can be forged by anything
         that can commit as the agent account; the audit makes a forged or stray approval visible, it can't stop one.
+        All profiles share one Unix user, so a profile check is a guard rail against mistakes, not a security boundary.
   instruction-edit --selftest
 
 apply/reject run only as the machine's assistant (default profile); agents' runs are refused. apply refuses when
@@ -97,10 +98,11 @@ def merge_base(wt):
 
 
 def diff(meta, d):
-    if meta.get("mode") == "as-is":
-        mb = merge_base(meta["worktree"])
-        return git(meta["worktree"], "diff", mb, "--", meta["path"], check=False) if mb else "(no merge base with origin found)"
-    cur = read(os.path.join(meta["worktree"], meta["path"])) or b""
+    # Everything the approval covers: the stored content against the default branch, not against the working tree, which
+    # may hold changes nobody reviewed (or hide committed ones).
+    mb = merge_base(meta["worktree"])
+    r = subprocess.run(["git", "-C", meta["worktree"], "show", f"{mb or 'HEAD'}:{meta['path']}"], capture_output=True)
+    cur = r.stdout if r.returncode == 0 else b""
     new = open(os.path.join(d, "new"), "rb").read()
     return "".join(difflib.unified_diff(cur.decode(errors="replace").splitlines(True), new.decode(errors="replace").splitlines(True),
                                         f"a/{meta['path']}", f"b/{meta['path']}"))
@@ -124,6 +126,8 @@ def cmd_request(a):
         sys.exit("PATH must be relative to the worktree and inside it")
     if os.path.basename(rel).lower() not in PROTECTED:
         sys.exit(f"{rel} is not an instruction file; edit it yourself")
+    if os.path.islink(os.path.join(wt, rel)):
+        sys.exit(f"{rel} is a symlink; request the change on the file it points to")
     mode = "as-is" if a.newfile is None else "new"
     cur = committed(wt, rel) if mode == "as-is" else read(os.path.join(wt, rel))
     new = cur if mode == "as-is" else read(a.newfile)
@@ -162,7 +166,7 @@ def cmd_list(a):
 def cmd_show(a):
     d, m = load(a.id.removeprefix("instr-"))
     print(json.dumps({k: m[k] for k in m if k != "worktree"} | {"worktree": m["worktree"]}, indent=1))
-    print(diff(m, d) or "(no difference from the current file)")
+    print(diff(m, d) or "(no difference from the default branch)")
 
 
 def cmd_apply(a):
@@ -266,6 +270,9 @@ def selftest():
     assert open(f"{tmp}/runs/instr-{rid}.status").read().startswith("RUNNING")
     assert "+new line" in run("show", rid).stdout
     assert run("apply", rid, home=agent).returncode != 0, "agents must not apply"
+    os.symlink(".github/AGENTS.md", f"{wt}/CLAUDE.md")
+    assert "symlink" in run("request", wt, "CLAUDE.md", f"{tmp}/new.md", "--why", "x", home=agent).stderr
+    os.unlink(f"{wt}/CLAUDE.md")
     assert run("request", wt, "README.md", f"{tmp}/new.md", "--why", "x").returncode != 0, "only instruction files"
     r = run("apply", rid)
     assert r.returncode == 0, r.stderr
@@ -283,7 +290,11 @@ def selftest():
     subprocess.run(["git", "-C", wt, "commit", "-qam", "coding CLI wrote it"], check=True, env=env)
     open(f"{wt}/staged.txt", "w").write("unrelated\n")
     subprocess.run(["git", "-C", wt, "add", "staged.txt"], check=True)
+    subprocess.run(["git", "-C", wt, "update-ref", "refs/remotes/origin/main", "HEAD~1"], check=True)
     rid3 = run("request", wt, ".github/AGENTS.md", "--why", "coding CLI edit", home=agent).stdout.split()[0].removeprefix("instr-")
+    open(f"{wt}/.github/AGENTS.md", "w").write("new line\n")   # an uncommitted revert must not hide the committed change
+    assert "+changed meanwhile" in run("show", rid3).stdout, "show must print what apply approves"
+    open(f"{wt}/.github/AGENTS.md", "w").write("changed meanwhile\n")
     before = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
     r = run("apply", rid3)
     assert r.returncode == 0, r.stderr

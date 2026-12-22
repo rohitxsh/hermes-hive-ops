@@ -29,11 +29,13 @@ chmod 600 "$dir"/hermes-backup-*.zip  # the zip holds .env files and logins
 extras="$HOME/agents/backup-extras.txt"
 if [ -s "$extras" ]; then
   stage=$(mktemp -d); tarf="$dir/extras-$(date +%F).tar.gz"; bad=""
-  while IFS= read -r src; do
+  while IFS= read -r src || [ -n "$src" ]; do
     case "$src" in ''|'#'*) continue ;; esac
     dst="$stage${src}"; mkdir -p "$(dirname "$dst")"
     case "$src" in
       *.db|*.sqlite3)
+        # sqlite3 creates a missing source as an empty database and calls that a success
+        [ -s "$src" ] || sudo -n test -s "$src" 2>/dev/null || { bad="$bad $src"; continue; }
         sqlite3 "$src" ".backup '$dst'" 2>/dev/null || sudo -n sqlite3 "$src" ".backup '$dst'" 2>/dev/null \
           || { bad="$bad $src"; continue; }
         [ -O "$dst" ] || sudo -n chown "$(id -u):$(id -g)" "$dst" ;;
@@ -41,7 +43,8 @@ if [ -s "$extras" ]; then
          sudo -n chown -R "$(id -u):$(id -g)" "$dst" 2>/dev/null || true ;;
     esac
   done < "$extras"
-  tar -C "$stage" -czf "$tarf" . && chmod 600 "$tarf"; rm -rf "$stage"
+  if tar -C "$stage" -czf "$tarf.tmp" . && chmod 600 "$tarf.tmp" && mv "$tarf.tmp" "$tarf"; then rm -rf "$stage"
+  else rm -rf "$stage" "$tarf.tmp"; echo "Hermes backup: writing the extras archive failed"; exit 1; fi
   [ -z "$bad" ] || echo "Hermes backup: could not copy extras:$bad"
   ls -1t "$dir"/extras-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f --
 fi
