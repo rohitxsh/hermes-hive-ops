@@ -12,7 +12,7 @@ the old name everywhere it is configured. Families nobody uses are never adopted
 Rewritten: provider-scoped `model:`/`default:` values in ~/.hermes/config.yaml and every profile config, `model = `
 lines in ~/.codex/config.toml, Claude names in those configs and ~/.claude/settings.json, and old names in the
 ops-core rule files (shared and per-profile copies) and ~/agents/rules (then `hermes ops-rules apply`), every SOUL.md
-(and SOUL sources in ~/agents/src/*souls), and coding-run's pinned models.
+(and SOUL sources in ~/agents/src/*souls), the agents' own skill files, and coding-run's pinned models.
 A model that does not answer (plan, rollout, no credit, used-up window) leaves its family unchanged until a later run.
 Backups go to ~/agents/backups; switches are logged to ~/.local/state/cli-update.log and ~/agents/ADMIN-CHANGES.md,
 then the gateway restarts when idle. Runs from cli-update. --dry-run lists what is in use and what is newest, without
@@ -124,7 +124,18 @@ def pinned_files():
     """Other places that name the coding models: SOULs, their sources and coding-run (22 Dec: these stayed behind)."""
     return [p for p in [f"{H}/.hermes/SOUL.md", f"{H}/agents/src/coding-run/coding-run"]
             + sorted(glob.glob(f"{H}/.hermes/profiles/*/SOUL.md") + glob.glob(f"{H}/agents/src/*souls/*.md")
-                     + glob.glob(f"{H}/agents/src/*souls/.installed/.*.md")) if os.path.exists(p)]
+                     + glob.glob(f"{H}/agents/src/*souls/.installed/.*.md")) + own_skills() if os.path.exists(p)]
+
+
+def own_skills():
+    """Skill files the agents wrote or changed; a file identical to Hermes' bundled copy is left to Hermes updates."""
+    out = []
+    for root in [f"{H}/.hermes/skills"] + sorted(glob.glob(f"{H}/.hermes/profiles/*/skills")):
+        for p in sorted(glob.glob(f"{root}/**/*.md", recursive=True)):
+            b = f"{H}/.hermes/hermes-agent/skills/{os.path.relpath(p, root)}"
+            if not (os.path.exists(b) and open(b, "rb").read() == open(p, "rb").read()):
+                out.append(p)
+    return out
 
 
 def in_use():
