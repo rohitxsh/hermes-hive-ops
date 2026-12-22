@@ -9,6 +9,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 - Hermes v1.0.8. `smart-unattended` is ported to the new script gate (it also covers `browser_exec`) and gained `--check`, so `update-hermes.sh` no longer restarts without it. `kanban-approval-wait` lost its worker part, which v1.0.8 does itself.
 - `update-hermes.sh`: a restart scheduled for later (a timer) no longer counts as busy.
+- `kanban-github`: a finished card that only names an open issue no longer closes it or marks it Done; the issue goes back to Backlog once.
 - `android-emulator`: Vulkan off, 3 GB and 4 cores, and waits for first-boot work; Flutter apps crashed the emulator before.
 - `attention`: a card waiting for a named person's yes on a PR no longer wakes on the `qa-passed` label alone. `quota-status`: instruction-file requests and Hermes's own Claude transport don't count as coding runs.
 - `private-docs-sync`: `--help` and unknown arguments print the usage instead of starting a sync; public SSH key fingerprints no longer hold a file back.

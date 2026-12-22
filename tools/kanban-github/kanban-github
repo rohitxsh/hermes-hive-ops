@@ -32,7 +32,8 @@ mapping lives in ~/agents/kanban-github/map.json; GitHub never sees card ids or 
 (todo Backlog, ready Ready, running In Progress, review In Review, waiting on a person Awaiting Human Approval, parked
 Paused, blocked Blocked, needs_input Needs Clarification) except while the issue has a linked PR (board-sync owns those).
 A done card closes the issue it created only if no other known card on the same issue is unfinished; such linked work
-(even a card the title filter excludes) vetoes both the close and the project Done. This never reopens a closed issue."""
+(even a card the title filter excludes) vetoes both the close and the project Done. An issue the card only names, not
+created, is never closed or marked Done while open: it returns to Backlog once. This never reopens a closed issue."""
 import collections
 import datetime
 import json
@@ -615,6 +616,8 @@ def main(args):
                     d["status"] = "Held (manual completion)"
                 elif unfinished_issue_work(c, every, mp):
                     d["status"] = "Held (unfinished work)"
+                elif not mp.get(f"created:{c['id']}"):
+                    d["status"] = "Done only if closed"
             tag = ("CHECK" if c["id"] in holds else
                    f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else
                    f"ADOPT #{same[c['id']][0]}" if len(same[c["id"]]) == 1 else
@@ -754,6 +757,14 @@ def main(args):
                 changed += 1
             if check_done and (iss["state"] != "OPEN" or created):
                 mp[f"closed:{c['id']}"] = True
+            elif check_done:
+                # The card only names this issue (a design or contract card for a build ticket) and it is still open, so the
+                # ticket is not built: board automation closes whatever is marked Done (2026-12-22). It goes back to
+                # Backlog once; after that, lanes set by people or other cards stay. A merged PR or a person closes it.
+                d["status"], d["waiting"] = "Backlog", ""
+                if mp.get(f"state:{c['id']}") == ["Backlog", ""]:
+                    save_sync_map(mp)
+                    continue
         if not mp.get(f"noted:{c['id']}"):  # tell the card's agents once where its GitHub issue is
             r = subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", c["id"],
                                 f"GitHub issue for this card: #{n} https://github.com/{repo}/issues/{n} . Post deliverables there "
@@ -923,7 +934,8 @@ def sync_selftest():
         if a[:2] == ("issue", "view"):
             return json.dumps({"title": "x", "state": "OPEN" if a[2] == "3" else "CLOSED", "assignees": [], "labels": [], "milestone": None})
         if a[:2] == ("project", "field-list"):
-            return json.dumps({"fields": [{"name": "Status", "id": "S", "options": [{"name": "Done", "id": "d"}, {"name": "Ready", "id": "r"}]},
+            return json.dumps({"fields": [{"name": "Status", "id": "S", "options": [{"name": "Done", "id": "d"}, {"name": "Ready", "id": "r"},
+                                                                                         {"name": "Backlog", "id": "r2"}]},
                                           {"name": "Waiting on", "id": "W"}]})
         if a[:2] == ("api", "graphql"):
             if a[-1] in fail:
@@ -1013,6 +1025,18 @@ def sync_selftest():
             assert (m["t_7"], m["t_8"], m["t_9"], m["t_10"]) == (77, 5, 3, 10), m
             assert "created:t_9" not in m and m["created:t_7"] and "created:t_10" not in m, m
             assert not [a for a in calls if a[:2] == ("issue", "edit") and a[2] == "9"], calls   # the old issue is left as it is
+            # a done card that only names open #3 (a design card for a build ticket) neither closes it nor marks it Done:
+            # Backlog once, then hands off, even when a refresh is due; a closed named issue (#5) still gets Done
+            for issue, want in ((3, "r2"), (5, "d")):
+                board[:] = [dict(board[0], id="t_11", status="done", title=f"Design for ticket (LF5 #{issue})", body="")]
+                json.dump({"back_since": "2026-12-01T00:00:00Z", "t_11": issue, "init:t_11": True, "noted:t_11": True,
+                           "state:t_11": ["Ready", ""]}, open(f"{D}/map.json", "w"))
+                m, views, closes, adds = run()
+                lanes = [a[-1] for a in calls if a[:2] == ("project", "item-edit") and "--single-select-option-id" in a]
+                assert (closes, lanes) == ([], [want]), (issue, closes, lanes)
+                m["refreshed:t_11"] = 0
+                json.dump(m, open(f"{D}/map.json", "w"))
+                assert run()[2:] == ([], 0 if issue == 3 else 1), (issue, calls)
         finally:
             D, cards, gh, REFRESH_BATCH = saved
 
