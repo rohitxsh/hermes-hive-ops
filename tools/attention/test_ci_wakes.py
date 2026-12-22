@@ -41,6 +41,7 @@ class CheckWakes(unittest.TestCase):
         self.passed = None
         self.holder = 'dev'
         self.fetches = 0
+        self.attempt_runs = {}
         self.outcome = 0
         self.approval = (False, 'waiting')
         self.reason = 'waiting on current hosted checks for PR #49'
@@ -77,6 +78,10 @@ class CheckWakes(unittest.TestCase):
             return 0, ''
         if cmd[1] == 'api' and cmd[-1].endswith('/reviews?per_page=100'):
             return 0, '[[]]'
+        if cmd[2].startswith(f'repos/{REPO}/actions/runs/'):
+            run, _, attempt = cmd[2].split('/')[-3:]
+            record = self.attempt_runs.get((int(run), int(attempt)))
+            return (0, json.dumps(record)) if record else (1, '')
         if '/compare/' in cmd[-1]:
             diff = self.diffs.get(cmd[-1].rsplit('...', 1)[1])
             return (0, diff) if diff else (1, '')
@@ -324,6 +329,57 @@ class CheckWakes(unittest.TestCase):
                 self.assertEqual(len(self.wakes), 1, self.wakes)
                 self.assertNotIn('QA carries', self.wakes[0])
                 self.assertIn('step that waited for these checks', self.wakes[0])
+
+    def test_marking_ready_does_not_make_old_skipped_actions_a_completion(self):
+        self.holder = 'team-qa'
+        self.reason = 'Waiting for the automatic GitHub Actions checks for PR #49'
+        self.check('49', 499, 1, 491, conclusion='SKIPPED')
+        self.check('49', 500, 1, 492, label='Secret scan', conclusion='SKIPPED', append=True)
+        self.views['49']['statusCheckRollup'].append(dict(
+            __typename='CheckRun', name='Proof', workflowName='', status='COMPLETED',
+            conclusion='SKIPPED', detailsUrl=f'https://github.com/{REPO}/pull/49/checks'))
+        for run in (499, 500):
+            self.attempt_runs[run, 1] = dict(id=run, run_attempt=1, head_sha=HEAD,
+                                            status='completed', conclusion='skipped')
+        self.views['49']['isDraft'] = True
+        self.tick()
+        self.views['49']['isDraft'] = False
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.assertNotIn('pr-ci-resumed.json', self.state)
+        self.check('49', 501, 1, 493, head=OTHER_HEAD, conclusion='SUCCESS')
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn('1 passed', self.wakes[0])
+
+    def test_zero_pass_actions_needs_a_verified_non_skipped_attempt(self):
+        self.check('49', 499, 2, 491, conclusion='SKIPPED')
+        self.views['49']['isDraft'] = False
+        record = dict(id=499, run_attempt=2, head_sha=HEAD, status='completed', conclusion='success')
+        self.tick()  # missing response
+        for field, invalid in [('head_sha', OTHER_HEAD), ('run_attempt', 1), ('id', 500),
+                               ('status', 'in_progress'), ('conclusion', None)]:
+            self.attempt_runs[499, 2] = dict(record, **{field: invalid})
+            self.tick()
+        self.assertEqual(self.attempts, [])
+        self.attempt_runs[499, 2] = record
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn('0 passed', self.wakes[0])
+        self.check('49', 500, 1, 492, conclusion='SKIPPED', append=True)
+        self.attempt_runs[500, 1] = dict(record, id=500, run_attempt=1, conclusion='skipped')
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, 'a late skipped suite is not new completion evidence')
+
+    def test_cancelled_workflow_with_skipped_jobs_is_reported_as_failed(self):
+        self.check('49', 499, 1, 491, conclusion='SKIPPED')
+        self.attempt_runs[499, 1] = dict(id=499, run_attempt=1, head_sha=HEAD,
+                                        status='completed', conclusion='cancelled')
+        self.tick()
+        self.assertEqual(len(self.wakes), 1)
+        self.assertIn('FAILED run 499 (cancelled)', self.wakes[0])
 
     def mergeable(self, number='49', head=HEAD, run=499, job=491, **overrides):
         """PR approved by a person, every check green, GitHub mergeStateStatus CLEAN."""

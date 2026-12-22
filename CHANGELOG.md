@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `issue-digest`: marking a cron self-check "transient" keeps it open until a clean check or a new failed run, instead of reopening the same old failure again and again.
+- `attention`: marking a draft PR ready no longer counts its old skipped GitHub Actions jobs as finished CI; a run counts only when GitHub shows it really ran on the current head, and a cancelled run is reported as failed.
 - `interactive-visuals` 1.3.0: `templates/blocks.html` with ready-made number tiles, comparison table, labelled bars, flow and timeline; repeat reports reuse the last page and change only the data.
 - `publish-artifact`: every published page gets a network block (Content Security Policy). Page code can't fetch, post or load images from the internet; scripts and styles load only from the chart library sites. The self-test checks it.
 - `inbox`: on mornings other than Monday, the post shows only current-focus questions in full and collapses older ones into one line; Monday keeps the full list.

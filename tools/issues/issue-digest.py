@@ -18,7 +18,8 @@ issue that comes back reopens and alerts again. Closed issues stay listed for KE
 
 The assistant's "issue handler" job works the alerts: `issues pending` lists the ones it hasn't handled since they
 (re)opened (stable text, so the job's monitor only wakes it for new ones), `issues show <id>` prints one in full, and
-`issues handled <id> fixed|transient|asked|blocked "note"` records the outcome (fixed and transient also resolve it).
+`issues handled <id> fixed|transient|asked|blocked "note"` records the outcome. Fixed and transient resolve it,
+except that an acknowledged, still-current cron self-check waits for a successful check or a new failed run.
 Handled outcomes live in assistant-handled.json, a file this digest never writes, so the two can't overwrite each other.
 """
 import datetime
@@ -264,7 +265,45 @@ def auto_resolve(issues, state, now, jobs):
         elif r["level"] != "REPORTED" and now - r["last"] > QUIET:
             why = f"quiet for {QUIET // 3600} h (not verified fixed)"   # silence is not proof of a repair
         if why:
+            r.pop("transient_cron_run", None)
             r.update(resolved_at=now, resolved_how=why)
+
+
+CRON_CHECK = re.compile(
+    r"^([\w.-]+): scheduled job '.+' \(([^() ]+)\) "
+    r"(?:failing: ([\w-]+), (\d+) in a row|last run (delivery_failed|blocked_config):)"
+)
+
+
+def cron_check_occurrence(message, jobs, observed_at):
+    match = CRON_CHECK.match(message)
+    if not match:
+        return None
+    profile, job_id, failed_status, streak, other_status = match.groups()
+    job = jobs.get((profile, job_id), {})
+    status = failed_status or other_status
+    run = job.get("last_run_at")
+    if not run or job.get("last_status") != status or (streak and job.get("failure_streak") != int(streak)):
+        return None
+    try:
+        timestamp = datetime.datetime.fromisoformat(run)
+        if timestamp.tzinfo is None or timestamp.timestamp() > observed_at:
+            return None  # don't acknowledge a newer occurrence this check did not see
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return [profile, job_id, status, run]
+
+
+def apply_handled_resolution(rec, outcome, note, jobs, now):
+    if outcome not in ("fixed", "transient"):
+        return
+    run = (cron_check_occurrence(rec["sample"], jobs, rec["last"])
+           if outcome == "transient" and rec["level"] == "CHECK" and not rec.get("resolved_at") else None)
+    if run:
+        rec["transient_cron_run"] = run
+        return  # still visible as open; only this occurrence was acknowledged
+    rec.pop("transient_cron_run", None)
+    rec.update(resolved_at=now, resolved_how=f"assistant ({outcome}): " + (note or outcome))
 
 
 def update(state, items, known, now, first_run, jobs=None):
@@ -274,6 +313,12 @@ def update(state, items, known, now, first_run, jobs=None):
     for key, level, source, profile, msg, when in items:
         rec = issues.get(key)
         reopened = bool(rec and rec.get("resolved_at") and when > rec["resolved_at"])
+        ack = rec.get("transient_cron_run") if rec else None
+        if ack and when > rec["last"]:
+            current = cron_check_occurrence(msg, jobs or {}, when)
+            if current != ack:
+                reopened = True  # new occurrence or insufficient evidence to treat it as the old one
+                rec.pop("transient_cron_run", None)
         if (rec is None or reopened or when - rec["last"] > REPOST_AFTER) and level in ALERT and not first_run:
             candidates.append(key)
         if rec is None:
@@ -472,7 +517,8 @@ issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
                             "reopened": r.get("reopened", 0)}
         write_atomic(HANDLED, json.dumps(handled, indent=1))
         if args[2] in ("fixed", "transient"):
-            r.update(resolved_at=time.time(), resolved_how=f"assistant ({args[2]}): " + (" ".join(args[3:]) or args[2]))
+            jobs = load_jobs() if args[2] == "transient" and r["level"] == "CHECK" else {}
+            apply_handled_resolution(r, args[2], " ".join(args[3:]), jobs, time.time())
             write_atomic(STATE, json.dumps(state))
         write_atomic(OPEN, render(state, time.time()))
         print(f"handled {r['id']} ({args[2]}): {r['sample'][:120]}")
@@ -488,6 +534,7 @@ issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
         if not match:
             sys.exit(f"no issue with id {args[1]} (see `issues list`)")
         r = match[0]
+        r.pop("transient_cron_run", None)
         if args[0] == "resolve":
             r.update(resolved_at=time.time(), resolved_how="by hand: " + (" ".join(args[2:]) or "fixed"))
         else:
@@ -567,6 +614,36 @@ def selftest():
     s["health_at"], s["health_keys"] = now + 3600, []
     update(s, [], known, now + 3600, False)
     assert s["issues"]["CHECK|disk"]["resolved_how"] == "self-check passes"
+    # Acknowledging an older cron failure must not keep reopening that same occurrence.
+    for status, suffix, fields in (
+        ("error", "failing: error, 2 in a row", {"failure_streak": 2}),
+        ("delivery_failed", "last run delivery_failed: DNS lookup failed", {}),
+    ):
+        msg = f"jobs: scheduled job 'demo' (j1) {suffix}"
+        key = f"CHECK|{normalize(msg)}"
+        item = (key, "CHECK", "self-check", "jobs", msg, now)
+        snapshot = {("jobs", "j1"): {"last_status": status, "last_run_at": "2026-12-22T10:00:00+05:30", **fields}}
+        state = {"health_at": now, "health_keys": [key]}
+        update(state, [item], known, now, False, snapshot)
+        rec = state["issues"][key]
+        apply_handled_resolution(rec, "transient", "network recovered", snapshot, now + 1)
+        assert not rec.get("resolved_at")
+        handled = {rec["id"]: {"outcome": "transient", "reopened": 0}}
+        state["health_at"] = now + 3600
+        assert not update(state, [item[:5] + (now + 3600,)], known, now + 3600, False, snapshot)
+        assert not pending(state, handled)
+        snapshot[("jobs", "j1")]["last_run_at"] = "2026-12-22T11:00:00+05:30"
+        assert cron_check_occurrence(msg, snapshot, 0) is None  # check predates the snapshot's run
+        state["health_at"] = now + 7200
+        assert update(state, [item[:5] + (now + 7200,)], known, now + 7200, False, snapshot)
+        assert pending(state, handled)
+        state.update(health_at=now + 10800, health_keys=[])
+        update(state, [], known, now + 10800, False, snapshot)
+        assert rec["resolved_how"] == "self-check passes"
+    for outcome in ("fixed", "transient"):
+        other = {"level": "CHECK", "sample": "disk / is 90% full", "last": now}
+        apply_handled_resolution(other, outcome, "verified", {}, now + 1)
+        assert other["resolved_at"] == now + 1
     rep = ("REPORTED|tools|x", "REPORTED", "report-issue", "tools", "search broken", now)
     update(s, [rep], known, now, False)
     update(s, [], known, now + 3 * 86400, False)
