@@ -1,7 +1,7 @@
 ---
 name: interactive-visuals
 description: "Use when comparing multi-variable data, showing trends, explaining architecture/flows, building calculators/simulators or prototyping UI. Build one self-contained dark HTML file, run publish-artifact, paste the printed paths as plain text: Discord shows the PNG inline and attaches the interactive HTML."
-version: 1.2.0
+version: 1.3.0
 metadata:
   hermes:
     tags: [visualization, html, artifacts, charts, diagrams, discord]
@@ -37,8 +37,9 @@ Two kinds of output:
 5. Deliver screens directly in the conversation: start with small, readable contact-sheet groups and provide full-size images or a complete archive for detail. A ZIP is supplementary, not a substitute for requested inline screens. Mark proposals and source references accurately; report preparation, attachment emission, confirmed access and human approval as separate states.
 
 ## How to build
-Write ONE standalone HTML5 file at `~/.hermes/cache/scratch/<descriptive-name>.html`. Start from `templates/base.html` in this skill when it fits (dark theme, Chart.js, two sliders).
-- **Self-contained:** inline CSS, JS and data (put data in a `<script>` as JSON). No local relative assets (`./data.json`, `img/x.png`): they are not copied. CDN libraries are fine; use these pinned versions:
+Write ONE standalone HTML5 file at `~/.hermes/cache/scratch/<descriptive-name>.html`. Start from a template in this skill: `templates/blocks.html` (number tiles, comparison table, labelled bars, flow, timeline: keep what you need, delete the rest) or `templates/base.html` (Chart.js chart with two sliders). They already look right, so spend the effort on the content and change the styling only when the content needs it.
+- **Repeat visual (same report, new numbers):** copy the newest page for it from `~/artifacts/` and change only the data, dates and takeaway, then check no old value is left. Use the same `--slug` each time, without a date (the saved file name gets one).
+- **Self-contained:** inline CSS, JS and data (put data in a `<script>` as JSON). No local relative assets (`./data.json`, `img/x.png`): they are not copied. `publish-artifact` blocks all other internet access from the page: no `fetch`, remote images or web fonts (embed images as `data:`). CDN libraries are fine; use these pinned versions:
   - Chart.js `https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js`
   - Plotly.js `https://cdn.plot.ly/plotly-2.35.2.min.js`
   - Mermaid `https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js`

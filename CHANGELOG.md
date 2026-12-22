@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `interactive-visuals` 1.3.0: `templates/blocks.html` with ready-made number tiles, comparison table, labelled bars, flow and timeline; repeat reports reuse the last page and change only the data.
+- `publish-artifact`: every published page gets a network block (Content Security Policy). Page code can't fetch, post or load images from the internet; scripts and styles load only from the chart library sites. The self-test checks it.
 - `inbox`: on mornings other than Monday, the post shows only current-focus questions in full and collapses older ones into one line; Monday keeps the full list.
 - `inbox`: escalated issues go to the person the assistant's note names, with that note as the ask (not "see the issues list" in the owner's brief); a "no new ask" note drops the item; post-launch waits sink to the bottom; asks whose date has passed are marked.
 - Self-check: profiles sharing MCP sign-ins (`~/.hermes/shared-mcp-tokens`) must use one URL per OAuth server; Hermes v1.0.7 binds stored tokens to the exact URL, so a profile with a different URL silently loses its tools.
