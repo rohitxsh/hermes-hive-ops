@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention`: a QA verdict that asks for changes wakes the waiting card also when QA edits its earlier comment instead of posting a new one.
+
 ## 2.4.0 — 2026-12-23
 
 - Hermes v1.0.8. `smart-unattended` is ported to the new script gate (it also covers `browser_exec`) and gained `--check`, so `update-hermes.sh` no longer restarts without it. `kanban-approval-wait` lost its worker part, which v1.0.8 does itself.

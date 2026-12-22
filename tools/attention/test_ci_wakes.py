@@ -54,6 +54,8 @@ class CheckWakes(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    rounds = ()
+
     def load(self, name, default):
         return {'default_repo': REPO} if name == 'config.json' else self.state.get(name, default)
 
@@ -78,6 +80,8 @@ class CheckWakes(unittest.TestCase):
             return 0, ''
         if cmd[1] == 'api' and cmd[-1].endswith('/reviews?per_page=100'):
             return 0, '[[]]'
+        if cmd[1] == 'api' and cmd[2].startswith(f'repos/{REPO}/issues/') and '/comments?' in cmd[2]:
+            return 0, json.dumps(self.rounds)
         if cmd[2].startswith(f'repos/{REPO}/actions/runs/'):
             run, _, attempt = cmd[2].split('/')[-3:]
             record = self.attempt_runs.get((int(run), int(attempt)))
@@ -509,8 +513,10 @@ class CheckWakes(unittest.TestCase):
             p = patch.dict(G, owns_pr=lambda *a: self.owner)
             p.start()
             self.addCleanup(p.stop)
-        self.views.setdefault('49', {'state': 'OPEN'}).setdefault('comments', []).append(
-            {'id': cid, 'url': f'https://github.com/{REPO}/pull/49#issuecomment-{cid}', 'createdAt': when, 'body': body})
+        self.views.setdefault('49', {'state': 'OPEN'})
+        self.rounds = [*self.rounds]
+        self.rounds.append({'node_id': cid, 'html_url': f'https://github.com/{REPO}/pull/49#issuecomment-{cid}',
+                            'created_at': when, 'updated_at': when, 'body': body})
 
     def test_qa_changes_requested_round_wakes_implementer_once(self):
         self.qa_round('### QA round 1 — changes requested\n\nThe dialog buttons are too small.')
@@ -522,6 +528,9 @@ class CheckWakes(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.wakes), 2, self.wakes)
         self.assertIn('IC_2', self.wakes[1])
+        self.rounds[0]['updated_at'] = '2099-01-02T00:00:00Z'  # QA edits its round 1 comment (23 Dec): that wakes too
+        self.tick()
+        self.assertEqual(len(self.wakes), 3, self.wakes)
 
     def test_qa_pass_round_older_round_and_qa_card_do_not_wake(self):
         self.qa_round('## QA round 2 — passed\n\nThe changes requested in round 1 are fixed.')
