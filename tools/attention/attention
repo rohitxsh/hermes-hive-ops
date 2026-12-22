@@ -465,6 +465,14 @@ PERSON_YES = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Architect|Gro
                         r"[A-Z][a-z]+\b(?=[^.;]*\b(?:approv(?:e|al)|go-ahead|sign-?off|yes|review)\b)[^.;]*")
 
 
+def waits_for_qa(reason, num):
+    """True when the park's first sentence waits for QA on this PR: its QA round is this card's to answer, even when the
+    card never linked the PR (23 Dec: "Waiting for independent source QA on draft PR #N" slept through the verdict)."""
+    first = re.split(r"\.(?:\s|$)", reason or "", maxsplit=1)[0]
+    return bool(re.match(r"\s*waiting (?:for|on)\b.*\bQA\b", first, re.I | re.S)
+                and re.search(rf"(?:#|/pull/){num}(?!\d)", first))
+
+
 def waits_for_yes(reason, num):
     """True when the park waits for a named person's yes on this PR. QA's qa-passed label is no answer to that (22 Dec:
     a card asking the owner to merge with auto mode off woke on the label it already had). A wait sentence that names
@@ -1377,7 +1385,8 @@ def pr_resume():
         if not prs:
             continue
         if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
-            rounds = [(cid, url) for slug, num in prs if owns_pr(c, t["id"], t["who"], slug, num, repo)
+            rounds = [(cid, url) for slug, num in prs
+                      if owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num)
                       for cid, url in qa_change_rounds(slug, num, t["since"]) if f"{t['id']}:{cid}" not in qa_woken]
             if rounds:
                 links = ", ".join(url for _, url in rounds)
@@ -1731,6 +1740,9 @@ def selftest():
                        "labels": [{"name": "qa-passed"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
                        "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=True) == (True, "qa passed")
+    assert waits_for_qa("Waiting for independent source QA on draft PR #12 (linked QA parent). Wake on its verdict", "12")
+    for w in ("Waiting for PR #12 to merge. QA then checks the build", "Waiting for QA on PR #123", "Blocked: QA on PR #12 failed"):
+        assert not waits_for_qa(w, "12"), w
     for w in ("waiting on Rohit for approval of PR #235. Ask: Can I merge PR #235?", "waiting on Sam for the go-ahead to merge PR #235 (QA is checking it)",
               "Waiting for the Claude Code run: x.status. Also waiting on Sam for approval of seller publishing, PR #235."):
         assert waits_for_yes(w, "235") and not waits_for_yes(w, "236"), w

@@ -11,7 +11,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `update-hermes.sh`: a restart scheduled for later (a timer) no longer counts as busy.
 - `kanban-github`: a finished card that only names an open issue no longer closes it or marks it Done; the issue goes back to Backlog once.
 - `android-emulator`: Vulkan off, 3 GB and 4 cores, and waits for first-boot work; Flutter apps crashed the emulator before.
-- `attention`: a card waiting for a named person's yes on a PR no longer wakes on the `qa-passed` label alone. `quota-status`: instruction-file requests and Hermes's own Claude transport don't count as coding runs.
+- `attention`: a card waiting for a named person's yes on a PR no longer wakes on the `qa-passed` label alone. A card waiting for QA on a PR now wakes on QA's changes even when it never linked that PR. `quota-status`: instruction-file requests and Hermes's own Claude transport don't count as coding runs.
 - `private-docs-sync`: `--help` and unknown arguments print the usage instead of starting a sync; public SSH key fingerprints no longer hold a file back.
 - `team-notification-here.patch`: a leading `@nohere` or `@silent` still works when Hermes puts its "Provider fallback" line above the reply (the word showed up in the message, and the team setting added an @here).
 - `quota_lib`: a scheduled job's "quota exhausted (429)" line counts as a used-up limit. `kanban-github`: "after / blocked by / depends on / waiting for #N" in a card title no longer links the card to issue N.
