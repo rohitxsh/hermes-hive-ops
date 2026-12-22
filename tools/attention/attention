@@ -517,9 +517,10 @@ def ci_finished(prs):
                    (c.get("status") or "COMPLETED").upper()) for c in checks]
         if any(status != "COMPLETED" or concl in ("", "PENDING", "EXPECTED") for _, concl, status in states):
             continue
-        if d.get("isDraft") is True and all(concl in ("SKIPPED", "NEUTRAL") for _, concl, _ in states):
+        only_noop = all(concl in ("SKIPPED", "NEUTRAL") for _, concl, _ in states)
+        if d.get("isDraft") is True and only_noop:
             continue  # draft PR: nothing ran, so there is no result to act on (a ready docs-only PR still wakes)
-        evidence, times = set(), []
+        evidence, times, action_attempts = set(), [], {}
         for check, (name, conclusion, _) in zip(checks, states):
             url = check.get("detailsUrl") or check.get("targetUrl") or ""
             completed = check.get("completedAt")
@@ -539,6 +540,7 @@ def ci_finished(prs):
                     break  # don't assign an unverified or changing job to an attempt
                 identity = ("actions", run_id, attempt)
                 completed = job.get("completed_at")
+                action_attempts.setdefault((run_id, attempt), []).append(ci_timestamp(completed))
             else:
                 # Other providers needn't expose an Actions identity. Keep a check-level fallback.
                 identity = ("check", str(num), check.get("__typename"), name, url,
@@ -546,6 +548,36 @@ def ci_finished(prs):
             evidence.add(json.dumps((slug.lower(), head, *identity), separators=(",", ":")))
             times.append(ci_timestamp(completed))
         else:
+            workflow_failures = set()
+            # Marking a PR ready can expose the same skipped draft jobs before
+            # replacement CI appears. A terminal job row alone is not proof
+            # that any workflow actually ran. Leave non-Actions checks alone.
+            if action_attempts and only_noop:
+                ran = {}
+                for run_id, attempt in sorted(action_attempts):
+                    rc, js = run([gh, "api", f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}"], timeout=15)
+                    try:
+                        workflow = json.loads(js) if rc == 0 else None
+                    except ValueError:
+                        workflow = None
+                    if (not isinstance(workflow, dict) or workflow.get("id") != run_id
+                            or type(workflow.get("run_attempt")) is not int or workflow["run_attempt"] != attempt
+                            or workflow.get("head_sha") != head or workflow.get("status") != "completed"
+                            or workflow.get("conclusion") not in ("success", "failure", "cancelled", "timed_out",
+                                                                 "action_required", "startup_failure", "stale",
+                                                                 "skipped", "neutral")):
+                        ran.clear()
+                        break  # incomplete or changing workflow evidence
+                    conclusion = workflow["conclusion"]
+                    if conclusion not in ("skipped", "neutral"):
+                        ran[run_id, attempt] = action_attempts[run_id, attempt]
+                        if conclusion != "success":
+                            workflow_failures.add(f"run {run_id} ({conclusion})")
+                if not ran:
+                    continue
+                evidence = {json.dumps((slug.lower(), head, "actions", run_id, attempt), separators=(",", ":"))
+                            for run_id, attempt in ran}
+                times = [stamp for stamps in ran.values() for stamp in stamps]
             rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json", "headRefOid,state"], timeout=15)
             try:
                 current = json.loads(js) if rc == 0 else None
@@ -553,7 +585,7 @@ def ci_finished(prs):
                 current = None
             if not isinstance(current, dict) or current.get("headRefOid") != head or current.get("state") != "OPEN":
                 continue
-            failed = sorted({n for n, concl, _ in states if concl not in ("SUCCESS", "SKIPPED", "NEUTRAL")})
+            failed = sorted(workflow_failures | {n for n, concl, _ in states if concl not in ("SUCCESS", "SKIPPED", "NEUTRAL")})
             passed = sum(1 for _, concl, _ in states if concl == "SUCCESS")
             display = (f"{slug}#{num} hosted checks finished at {head[:7]}: "
                        + (f"FAILED {', '.join(failed)}" if failed else f"{passed} passed"))
