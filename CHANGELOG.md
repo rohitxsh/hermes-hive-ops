@@ -16,7 +16,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot --fresh` tests the commit that was checked out when the run was queued, in a clean copy that is removed afterwards. Checks that refuse a used checkout failed only after hours in the queue. The `--` before the command may be left out.
 - `attention`: a card waiting for a named person's yes on a PR no longer wakes on the `qa-passed` label alone. A card waiting for QA on a PR now wakes on QA's changes even when it never linked that PR. `quota-status`: instruction-file requests and Hermes's own Claude transport don't count as coding runs.
 - `private-docs-sync`: `--help` and unknown arguments print the usage instead of starting a sync; public SSH key fingerprints no longer hold a file back.
-- `team-notification-here.patch`: a leading `@nohere` or `@silent` still works when Hermes puts its "Provider fallback" line above the reply (the word showed up in the message, and the team setting added an @here).
+- `team-notification-here.patch`: a leading `@nohere` or `@silent` still works when Hermes puts its "Provider fallback" line above the reply (the word showed up in the message, and the team setting added an `@here`).
 - `quota_lib`: a scheduled job's "quota exhausted (429)" line counts as a used-up limit. `kanban-github`: "after / blocked by / depends on / waiting for #N" in a card title no longer links the card to issue N.
 - Review of the last week's changes. `coding-run stop` and a stopped `heavy-slot` now end everything the run started (a heavy build could outlive its stop and share the slot with the next one); `reap` leaves instruction-file requests alone and closes runs whose launcher died.
 - `instruction-edit show` prints the full difference from the default branch, which is what `apply` approves; symlinked instruction files are refused.
@@ -143,7 +143,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
   opens with `@nohere`; `--preview` prints the message even when already announced.
 - attention: 24-hour person-wait and CI-failure alerts read at a glance (bold headline, the ask quoted, card and
   details in small text, masked links, no shell command or double full stop); its post opens with `@nohere` so a
-  team-notification setting adds no @here. kanban-doctor job template: message format (bold outcome, up to four short
+  team-notification setting adds no `@here`. kanban-doctor job template: message format (bold outcome, up to four short
   bullets, no ids or commands, `@nohere`).
 - patches/yolo-shared-apply.py: with `HERMES_YOLO_ALLOW_SHARED=1` in `~/.hermes/.env`, `/yolo` may be switched on in
   shared chats (threads) too; everyone in that chat inherits the bypass, and the admin check still decides who may
@@ -156,8 +156,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
   its weekly line, no "not reported by provider").
 - usage-report: a DeepSeek line (prepaid balance, spent today, since the last report, top-ups, a low-balance
   warning) where a `deepseek_api_key` is sealed; no model is used.
-- discord-send: no automatic @here (each delivery opens with Hermes's `@nohere` unless the message starts with
-  `@here` or `@silent`; the gateway's team-notification setting had put @here on every part of a long review), and
+- discord-send: no automatic `@here` (each delivery opens with Hermes's `@nohere` unless the message starts with
+  `@here` or `@silent`; the gateway's team-notification setting had put `@here` on every part of a long review), and
   several `--message` parts in one call are delivered strictly in order, each after the previous one is confirmed.
   Rule 28: long reviews use one call with one `--message` per part, questions packed several per part, tags only in
   the first part, the PDF via `--file` on the same call.
@@ -222,7 +222,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - Config overlay: chat-title generation falls back to Claude Haiku 5.5 when the main provider is out.
 - `inbox`: reads every "waiting on <who>" in a card's reason (it stopped at the first, so a wait on a person after a
   wait on the assistant never reached their list) and shows each person the sentence that names them.
-- Rule 28: tag a person with their Discord mention (`<@user id>`); a plain @name shows as text and notifies nobody.
+- Rule 28: tag a person with their Discord mention (`<@user id>`); a plain `@name` shows as text and notifies nobody.
 - Config overlay: conversation compaction runs on `gpt-6.1-terra` at medium effort (half Sol's per-token price) with a
   Claude Sonnet 5.5 fallback for when the Codex quota is out, instead of the main model at low effort.
 - `patches/rehearse.sh <tag>`: applies every local patch to a fresh clone of a Hermes tag (scratch HOME) and

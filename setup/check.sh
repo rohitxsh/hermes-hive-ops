@@ -37,6 +37,14 @@ else
   note "== shellcheck not installed: skipped"
 fi
 
+note "== changelog: @words are written as code (release notes come from it, and GitHub tags the account with that name)"
+python3 - <<'PY' || fail=1
+import re, sys
+text = re.sub(r"```.*?```|`[^`\n]*`", "", open("CHANGELOG.md", encoding="utf-8").read(), flags=re.S)
+bare = re.findall(r"(?<![\w/@.])@[A-Za-z][\w-]*", text)
+sys.exit(f"FAIL CHANGELOG.md: put backticks around {', '.join(sorted(set(bare)))}" if bare else 0)
+PY
+
 # needs a hermes-agent checkout, Hermes's runtime packages, Chromium or an installed copy
 skip_re='^patches/(kanban-notify-quota-hold|process-lost-notice|backup-vanished|clarify-card-retire|delegation-fallback|kanban-guardrail-block|kanban-reschedule|leading-mention|loop-hold|md-as-pdf|pr-rules-plan|quiet-plugin-loggers|quiet-recall-status)-apply\.py$|^plugins/(local-extract/extractor|searxng-tuned/provider)\.py$|^tools/(artifacts/publish-artifact|md-pdf/md-pdf)$'
 note "== selftests"
