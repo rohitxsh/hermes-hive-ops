@@ -924,16 +924,22 @@ def approval_cards(conn, slug, num, cards, repo=""):
 
 
 def qa_change_rounds(slug, num, since):
-    """[(comment id, url)] for QA verdicts asking for changes on a PR, posted after `since`. QA posts as the agents'
-    GitHub account, so pr_verdict ignores them; an implementer parked on QA feedback in its own card slept on (3 Dec)."""
-    rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "comments"], timeout=60)
+    """[(comment key, url)] for QA verdicts asking for changes on a PR, posted or edited after `since`. QA posts as the
+    agents' GitHub account, so pr_verdict ignores them; an implementer parked on QA feedback in its own card slept on
+    (3 Dec). QA also updates its round's comment in place, so the edit time counts and is part of the key (23 Dec)."""
+    after = dt.datetime.fromtimestamp(since or 0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rc, js = run([f"{H}/.local/bin/gh", "api", f"repos/{slug}/issues/{num}/comments?per_page=100&since={after}"], timeout=60)
     try:
-        comments = (json.loads(js or "{}") or {}).get("comments") if rc == 0 else None
-    except (ValueError, AttributeError):
-        comments = None
-    after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
-    return [(c["id"], c.get("url") or f"{slug}#{num}") for c in comments or [] if isinstance(c, dict) and c.get("id")
-            and (c.get("createdAt") or "") >= after and qa_asks_changes(c.get("body"))]
+        comments = json.loads(js or "[]") if rc == 0 else []
+    except ValueError:
+        comments = []
+    out = []
+    for c in comments if isinstance(comments, list) else []:
+        edited = c.get("updated_at") or c.get("created_at") or ""
+        if c.get("node_id") and edited >= after and qa_asks_changes(c.get("body")):
+            key = c["node_id"] if edited == c.get("created_at") else f"{c['node_id']}@{edited}"
+            out.append((key, c.get("html_url") or f"{slug}#{num}"))
+    return out
 
 
 UNTIL = re.compile(r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:?\d{2})?)")
@@ -1815,6 +1821,16 @@ def selftest():
     kc.commit()
     assert implementer(kc, "t_1", "team-dev") is None and implementer(kc, "t_2", "team-qa") is None
     calls, g = [], globals()
+    old_run, body = globals()["run"], "QA round 2 \u2014 changes requested\n\nx"
+    note = {"node_id": "C1", "created_at": "2026-12-22T16:22:04Z", "updated_at": "2026-12-22T19:28:25Z", "body": body, "html_url": "u"}
+    globals()["run"] = lambda *a, **k: (0, json.dumps([note, {**note, "node_id": "C2", "body": "QA round 2 \u2014 passed"},
+                                                       {**note, "node_id": "C3", "updated_at": note["created_at"]}]))
+    parked = dt.datetime(2026, 12, 22, 19, 20, tzinfo=dt.timezone.utc).timestamp()
+    assert qa_change_rounds("o/r", 7, parked) == [("C1@2026-12-22T19:28:25Z", "u")]   # an edited verdict wakes too
+    assert [k for k, _ in qa_change_rounds("o/r", 7, 0)] == ["C1@2026-12-22T19:28:25Z", "C3"]
+    globals()["run"] = lambda *a, **k: (1, "")
+    assert qa_change_rounds("o/r", 7, parked) == []
+    globals()["run"] = old_run
     saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished", "qa_change_rounds",
                                "merge_ready")}
     g["qa_change_rounds"] = lambda *a: []
