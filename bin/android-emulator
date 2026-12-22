@@ -3,15 +3,24 @@
 export PATH=$HOME/.local/bin:$PATH
 SDK=$HOME/.local/opt/android-sdk; [ -d "$HOME/Android/Sdk" ] && SDK=$HOME/Android/Sdk
 booted(){ [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
+# First-boot work on a CPU-only VM makes system apps miss deadlines, and their "not responding" dialogs cover the app.
+# Real ones still show in: adb logcat -d -b events -s am_anr
+settle(){
+  timeout 20 adb shell settings put global hide_error_dialogs 1
+  timeout 240 adb shell cmd activity wait-for-broadcast-idle >/dev/null
+  timeout 20 adb shell input keyevent KEYCODE_WAKEUP
+  timeout 20 adb shell wm dismiss-keyguard
+}
 case "${1:-status}" in
   up)
     booted && { echo "already running"; exit 0; }
+    # Vulkan off: with it on, or with -gpu swangle, emulator 37.2 failed as soon as a Flutter app drew (22 Dec)
     log="${TMPDIR:-/tmp}/android-emulator.log"
-    cmd="'$SDK/emulator/emulator' -avd agents_api34 -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect -memory 2048"
+    cmd="'$SDK/emulator/emulator' -avd agents_api34 -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect -feature -Vulkan -memory 3072 -cores 4"
     # /dev/kvm belongs to group kvm; a process started before the user joined it (the gateway) gets the group via sg
     if id -nG | grep -qw kvm; then nohup sh -c "$cmd" >"$log" 2>&1 & else nohup sg kvm -c "$cmd" >"$log" 2>&1 & fi
     for i in $(seq 1 120); do
-      booted && { echo "booted"; exit 0; }
+      booted && { settle; echo "booted"; exit 0; }
       [ "$i" -gt 5 ] && ! pgrep -f "emulator.*agents_api34" >/dev/null && { echo "emulator exited; see $log"; tail -3 "$log"; exit 1; }
       sleep 3
     done
