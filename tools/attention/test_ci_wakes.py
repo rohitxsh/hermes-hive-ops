@@ -660,6 +660,21 @@ class CheckWakes(unittest.TestCase):
         self.assertIn('repo-issue-9-r2 (result written)', self.wakes[0])
         self.assertNotIn('repo-issue-9 ', self.wakes[0])
 
+    def test_qa_label_does_not_answer_a_wait_for_a_persons_yes(self):
+        view = {'state': 'OPEN', 'headRefOid': HEAD, 'reviewDecision': '', 'comments': [], 'reviews': [],
+                'labels': [{'name': 'qa-passed'}]}
+
+        def gh(cmd, **kw):
+            return (0, '[[]]') if 'api' in cmd else (0, json.dumps(view))
+        cfg = {'qa_passed_releases': True, 'github_owner': 'sam', 'agent_github_logins': ['bot']}
+        with patch.dict(G, run=gh, load=lambda n, d: cfg):
+            self.assertIs(PR_APPROVED(REPO, '49', self.since, 'sam')[0], True)
+            self.assertIs(PR_APPROVED(REPO, '49', self.since, 'sam', True)[0], False)
+            view['comments'] = [{'author': {'login': 'sam'}, 'createdAt': '2099-01-01T00:00:00Z', 'body': 'approved'}]
+            ok, why = PR_APPROVED(REPO, '49', self.since, 'sam', True)
+            self.assertIs(ok, True)
+            self.assertIn('approved in a comment by sam', why)
+
 
 if __name__ == '__main__':
     unittest.main()

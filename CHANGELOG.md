@@ -9,6 +9,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 - Hermes v1.0.8. `smart-unattended` is ported to the new script gate (it also covers `browser_exec`) and gained `--check`, so `update-hermes.sh` no longer restarts without it. `kanban-approval-wait` lost its worker part, which v1.0.8 does itself.
 - `update-hermes.sh`: a restart scheduled for later (a timer) no longer counts as busy.
+- `attention`: a card waiting for a named person's yes on a PR no longer wakes on the `qa-passed` label alone. `quota-status`: instruction-file requests and Hermes's own Claude transport don't count as coding runs.
 - `private-docs-sync`: `--help` and unknown arguments print the usage instead of starting a sync; public SSH key fingerprints no longer hold a file back.
 - `team-notification-here.patch`: a leading `@nohere` or `@silent` still works when Hermes puts its "Provider fallback" line above the reply (the word showed up in the message, and the team setting added an @here).
 - `quota_lib`: a scheduled job's "quota exhausted (429)" line counts as a used-up limit. `kanban-github`: "after / blocked by / depends on / waiting for #N" in a card title no longer links the card to issue N.
