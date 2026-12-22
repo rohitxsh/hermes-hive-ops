@@ -35,6 +35,11 @@ selftest() {
   local pv; pv="$("$NODE" "$SRC_DIR/render.cjs" "$f" "$SCRATCH/publish-artifact-selftest-pv.png" "" 300 2>/dev/null || true)"
   rm -f -- "$SCRATCH/publish-artifact-selftest-pv.png"
   check "static preview turns controls into text (no clickable-looking buttons)" 'printf "%s" "$pv" | python3 -c "import json,sys; p=json.load(sys.stdin)[\"preview\"]; sys.exit(0 if p and p[\"replaced\"] + p[\"hidden\"] > 0 else 1)"'
+  local nb="$SCRATCH/publish-artifact-selftest-net-src.html" out3
+  printf '%s' '<!doctype html><title>t</title><p>t</p><script>fetch("https://example.com/a").catch(()=>{}); new Image().src="https://example.com/b.png"</script>' > "$nb"
+  out3="$("$0" "$nb" --slug publish-artifact-selftest-net --png-only)" || { echo "FAIL network-block publish" >&2; fail=1; }
+  check "outside requests are blocked (fetch and image)" '[ "$(printf "%s\n" "$out3" | grep -c "example.com.*Content Security Policy")" -ge 2 ]'
+  rm -f -- "$nb" "$SCRATCH/publish-artifact-selftest-net.png" "$(printf '%s\n' "$out3" | sed -n 's/^Published: //p')"
   check "no JavaScript or loading errors" '! printf "%s" "$out" | grep -q "^Warning:"'
   check "reply lines printed" 'printf "%s\n" "$out" | grep -qx "~/.hermes/cache/scratch/publish-artifact-selftest.png"'
   if [ -n "$LAN_BASE" ]; then
@@ -84,9 +89,24 @@ mkdir -p "$ART_DIR" "$SCRATCH"
 perm="$ART_DIR/$ts-$slug.html"
 html="$SCRATCH/$slug.html"
 png="$SCRATCH/$slug.png"
-src_abs="$(realpath "$in")"
-cp -- "$in" "$perm"; chmod 644 "$perm"
-[ "$png_only" = 1 ] || [ "$src_abs" = "$(realpath -m "$html")" ] || cp -- "$in" "$html"
+# Network block: page code can't fetch, post or load images from the internet; only scripts and styles from the chart
+# library sites load. Goes right after the doctype, before any page code. Links and page redirects still work.
+python3 -I - "$in" "$perm" <<'PY'
+import re, sys
+CDN = "https://cdn.jsdelivr.net https://cdn.plot.ly https://cdn.tailwindcss.com https://unpkg.com"
+CSP = ("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
+       f"script-src 'unsafe-inline' 'unsafe-eval' {CDN}; style-src 'unsafe-inline' {CDN}; "
+       "img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; "
+       "connect-src 'none'; form-action 'none'; base-uri 'none'\">").encode()
+page = open(sys.argv[1], "rb").read()
+m = re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<!--.*?-->\s*)*<!doctype[^>]*>", page, re.I | re.S)
+at = m.end() if m else 0
+if not page.startswith(CSP, at):
+    page = page[:at] + CSP + page[at:]
+open(sys.argv[2], "wb").write(page)
+PY
+chmod 644 "$perm"
+[ "$png_only" = 1 ] || cp -- "$perm" "$html"
 
 badge=1; [ "$png_only" = 1 ] && badge=0
 res="$(ARTIFACT_KEEP_CONTROLS=$keep ARTIFACT_BADGE=$badge "$NODE" "$SRC_DIR/render.cjs" "$perm" "$png" "$selector" "$wait" 2>/dev/null || true)"
