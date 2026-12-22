@@ -33,7 +33,7 @@ Take the lowest-numbered `ready` issue whose `Depends on` issues are all closed.
    `git -C <repo> fetch -q origin && git -C <repo> worktree add <repo>-worktrees/issue-N -b issue-N-<short-slug> origin/main`.
    If the repo has no commits yet, the first ticket (the project skeleton) runs in the main checkout on `main`. Claude Code commits and pushes `main` directly, because there is nothing to open a PR against yet.
    Otherwise open the PR as a draft now, before any code is written, so the work is visible from the start:
-   `git -C <worktree> commit -q --allow-empty -m "Start #N: <issue title>" && git -C <worktree> push -q -u origin issue-N-<slug> && gh pr create --draft --head issue-N-<slug> --title "<issue title>" --body "Closes #N"`.
+   `git -C <worktree> commit -q --allow-empty -m "Start #N: <issue title>" && git -C <worktree> push -q -u origin issue-N-<slug> && gh pr create --draft --head issue-N-<slug> --title "<issue title>" --body "Refs #N"`.
    Every later push updates this PR; it stays a draft until it is ready for approval and merging.
 3. Write the handoff prompt to `~/.local/state/claude-runs/<repo>-issue-N.prompt`. It contains:
    - the full issue text (`gh issue view N`)
@@ -41,14 +41,14 @@ Take the lowest-numbered `ready` issue whose `Depends on` issues are all closed.
    - "Run the checks listed in the ticket and fix failures before finishing. No Android/Gradle builds unless the ticket asks for one."
    - "Tests: before writing any, read ~/agents/shared-skills-team/software-development/test-first/SKILL.md and follow it: test at the seams the issue's Testing decisions names, one failing test then the code, no tests tied to internals or passing by construction, no near-duplicate cases."
    - "PR description: write and keep it in the format of ~/agents/shared-skills-team/software-development/pr-body/SKILL.md (summary with a small visual, before/after evidence, merge danger). It replaces any other description format in this prompt."
-   - "Commit with clear messages and push the branch. Its draft pull request already exists: don't open another one and don't mark it ready. Keep its description current with `gh pr edit --body-file`: two or three plain sentences first (what this changes for the people using the product, and anything someone needs to do), then the full technical description (what changed and why, how it was tested, risks and open points), ending with `Closes #N`."
+   - "Commit with clear messages and push the branch. Its draft pull request already exists: don't open another one and don't mark it ready. Keep its description current with `gh pr edit --body-file`: two or three plain sentences first (what this changes for the people using the product, and anything someone needs to do), then the full technical description (what changed and why, how it was tested, risks and open points), ending with `Closes #N`, or `Refs #N` when anything is left to verify or deploy after merge."
    - "Finish with a short summary: what changed, which checks ran and their results, anything left undone."
 4. Start the run with `coding-run` (one detached launcher for every agent: PATH, quota gate, one status format, summary with the session id). Its NAME is `<repo>-issue-N` and it reads the prompt file from step 3:
    `terminal(command="coding-run start <repo>-issue-N --cwd <worktree> --prompt-file ~/.local/state/claude-runs/<repo>-issue-N.prompt --model <model> --effort <level> && coding-run wait <repo>-issue-N", background=true, notify_on_complete=true)`
    Codex CLI (fallback): the same with `--codex` added. `coding-run start` refuses when the quota gate says paused (exit 3) or the same NAME is still running (exit 4); never write your own launcher script instead.
    Pick `<model>` and `<level>` from the coding-run table in your Shared rules (small / standard / complex / review) and name the size in the prompt file's first line.
 5. Tell the user in one line: "Handed #N to <Claude Code|Codex>: <title>."
-6. Wait for the completion notice (the `coding-run wait` job ending). Don't poll in a loop, and don't start anything else in the repo meanwhile.
+6. In a chat (in a card or cron run see "Scheduled and card runs"): wait for the completion notice (the `coding-run wait` job ending). Don't poll in a loop, and don't start anything else in the repo meanwhile.
 
 ## Requesting the owner's review
 
@@ -77,7 +77,7 @@ Merging follows your SOUL. **If your SOUL defines a review pipeline** (for examp
 
 Continue with the next `ready` ticket until none is left, then post a short summary: tickets merged, blocked, and still open.
 
-## Scheduled runs (cron)
+## Scheduled and card runs (cron, Kanban)
 
 A scheduled run ends after its turn, and its background processes end with it, so no completion notice would ever come. In a scheduled run:
 

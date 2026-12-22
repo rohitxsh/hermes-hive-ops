@@ -55,7 +55,10 @@ def state(name):
 
 def pid_alive(spec):
     try:
-        os.kill(int(spec.get("pid", 0)), 0)
+        pid = int(spec.get("pid") or 0)
+        if pid <= 0:   # kill(0, 0) would test the caller's own process group
+            return False
+        os.kill(pid, 0)
         return True
     except (OSError, ValueError, TypeError):
         return False
@@ -192,7 +195,7 @@ def start(a):
         fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
     with open(p["spec"], "w") as fh:
         json.dump(spec, fh)
-    child = launch([sys.executable, os.path.abspath(__file__), "_exec", a.name], spec["cwd"], a.name)
+    child, spec["unit"] = launch([sys.executable, os.path.abspath(__file__), "_exec", a.name], spec["cwd"], a.name)
     spec["pid"] = child.pid
     with open(p["spec"], "w") as fh:
         json.dump(spec, fh)
@@ -203,7 +206,7 @@ def start(a):
 def launch(argv, cwd, name):
     """Start the detached child in its own systemd user scope when possible, so restarting the gateway (whose
     cgroup the caller lives in) doesn't kill the run (21 Dec: a restart left a precheck "RUNNING" forever).
-    Falls back to a plain new session when systemd-run --user isn't usable."""
+    Falls back to a plain new session when systemd-run --user isn't usable. Returns (process, scope unit or None)."""
     import time
     env = dict(os.environ, PATH=PATH)
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -213,12 +216,12 @@ def launch(argv, cwd, name):
         child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit] + argv, env=env, **kw)
         time.sleep(1)
         if child.poll() is None or child.returncode == 0:
-            return child
-    return subprocess.Popen(argv, env=env, **kw)
+            return child, unit + ".scope"
+    return subprocess.Popen(argv, env=env, **kw), None
 
 
 def stop(name):
-    """Stop a run you started (its whole process group, queued or running) and mark it DONE 143."""
+    """Stop a run you started (everything in its scope, queued or running) and mark it DONE 143."""
     import signal
     p = paths(name)
     try:
@@ -228,7 +231,10 @@ def stop(name):
     if not state(name).startswith("RUNNING"):
         print(f"{name}: not running ({state(name)})"); return 0
     pid = int(spec.get("pid") or 0)
-    if pid and pid_alive(spec):
+    if spec.get("unit") and pid_alive(spec):   # the scope also holds children that started their own session
+        subprocess.run(["systemctl", "--user", "stop", spec["unit"]], capture_output=True, timeout=120,
+                       env=dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+    if pid_alive(spec):
         try:
             os.killpg(os.getpgid(pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -246,7 +252,7 @@ def reap(names=None):
     done = []
     for st in sorted(glob.glob(os.path.join(RUNS, "*.status"))):
         name = os.path.basename(st)[:-len(".status")]
-        if names and name not in names:
+        if (names and name not in names) or name.startswith("instr-"):   # instruction-edit requests wait for a review, not a process
             continue
         p = paths(name)
         try:
@@ -256,7 +262,8 @@ def reap(names=None):
             if not (state(name).startswith("RUNNING") and time.time() - os.path.getmtime(st) > 86400):
                 continue
             spec = {"pid": -1}
-        if state(name).startswith("RUNNING") and spec.get("pid") and (spec["pid"] == -1 or not pid_alive(spec)):
+        # a record without a pid is a run still launching, or one whose launcher died: closed after two minutes
+        if state(name).startswith("RUNNING") and not pid_alive(spec) and (spec.get("pid") or time.time() - os.path.getmtime(st) > 120):
             with open(p["summary"], "w") as fh:
                 fh.write(f"engine: {spec.get('engine')}  exit: 125  session_id: ?\n\nLost: the run's process ended without "
                          "writing its result (for example a gateway restart killed it). See the .log; start it again.\n")
@@ -299,6 +306,15 @@ def selftest_reap(d):
         open(x["status"], "w").write("RUNNING\n")
     os.utime(o["status"], (time.time() - 90000,) * 2)
     assert reap() == ["orphan1"] and state("fresh1").startswith("RUNNING"), state("fresh1")
+    assert not pid_alive({}) and not pid_alive({"pid": 0})
+    n, i = paths("nopid1"), paths("instr-1")   # launcher died before the pid was saved; a pending review never expires
+    json.dump({"engine": "cmd"}, open(n["spec"], "w"))
+    for x in (n, i):
+        open(x["status"], "w").write("RUNNING\n")
+    assert reap() == [], "a run still launching must not be closed"
+    for x in (n, i):
+        os.utime(x["status"], (time.time() - 90000,) * 2)
+    assert reap() == ["nopid1"] and state("instr-1").startswith("RUNNING")
 
 
 def selftest():

@@ -123,6 +123,7 @@ def main(argv):
     cmd = argv[1:]
     if not cmd:
         sys.exit(usage)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     priority = priority or first_card(os.getcwd())
     fd = acquire(priority, wait)
     if fd is None:
@@ -139,19 +140,26 @@ def run_capped(cmd, max_run, grace=30):
     p = subprocess.Popen(cmd, start_new_session=True)   # own process group: the stop reaches its children too
     try:
         return p.wait(timeout=max_run)
+    except SystemExit:   # heavy-slot itself was stopped (SIGTERM): never leave the command running without the slot
+        stop_group(p, grace)
+        raise
     except subprocess.TimeoutExpired:
         print(f"heavy-slot: command still running after {max_run}s; stopping it so the slot frees", file=sys.stderr)
-        for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(p.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                p.wait(timeout=wait_s)
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        stop_group(p, grace)
         return 124
+
+
+def stop_group(p, grace):
+    for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            p.wait(timeout=wait_s)
+            break
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def selftest():
@@ -191,6 +199,13 @@ def selftest():
         t0 = time.monotonic()                                 # a hung command is stopped at max-run, children too
         assert run_capped(["sh", "-c", "sleep 30 & sleep 30"], 1, grace=1) == 124 and time.monotonic() - t0 < 10
         assert run_capped(["sh", "-c", "exit 3"], 5) == 3
+        pidf = os.path.join(d, "pid")                         # stopping heavy-slot stops the command it runs
+        hs = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--", "sh", "-c", f"echo $$ > {pidf}; exec sleep 60"],
+                              env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s2")))
+        while not (os.path.exists(pidf) and open(pidf).read().strip()):
+            time.sleep(0.05)
+        hs.terminate()
+        assert hs.wait(timeout=20) == 143 and not alive(int(open(pidf).read())), "command outlived heavy-slot"
     print("heavy-slot selftest ok")
     return 0
 

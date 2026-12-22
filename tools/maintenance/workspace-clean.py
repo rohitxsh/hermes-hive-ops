@@ -292,6 +292,12 @@ def docker_volumes(now, dry=False):
     return removed
 
 
+def _changed(p):
+    """When a file last changed or was put here: `cp -p` and `mv` keep the original's old mtime on a fresh backup."""
+    st = os.stat(p)
+    return max(st.st_mtime, st.st_ctime)
+
+
 def plan_files(now, home=H):
     """Old dated backup copies and coding-run logs: (path, why) for plain files only."""
     out = []
@@ -301,7 +307,7 @@ def plan_files(now, home=H):
                       ([] if root.count(os.sep) - top.count(os.sep) >= 2 else [d for d in dirs if d != ".git"])
             for f in files:
                 p = os.path.join(root, f)
-                if BAK.search(f) and os.path.isfile(p) and not os.path.islink(p) and now - os.path.getmtime(p) > BAK_DAYS * 86400:
+                if BAK.search(f) and os.path.isfile(p) and not os.path.islink(p) and now - _changed(p) > BAK_DAYS * 86400:
                     out.append((p, f"backup copy older than {BAK_DAYS:g} days"))
     runs = f"{home}/.local/state/claude-runs"
     for p in glob.glob(f"{runs}/*"):
@@ -399,6 +405,8 @@ def selftest():
 
 
 def selftest_files():
+    global _changed
+    real, _changed = _changed, os.path.getmtime   # a test file can't be given an old ctime
     d = tempfile.mkdtemp(); now = time.time(); old = now - 30 * 86400
     os.makedirs(f"{d}/agents/issues"); os.makedirs(f"{d}/agents/config-history"); os.makedirs(f"{d}/.local/state/claude-runs")
     for rel, t in [("agents/HANDOFF.md.bak-2026-12-01", old), ("agents/HANDOFF.md", old), ("agents/issues/state.json.bak-2026-12-01", old),
@@ -408,6 +416,8 @@ def selftest_files():
     got = sorted(os.path.relpath(p, d) for p, _ in plan_files(now, d))
     assert got == [".local/state/claude-runs/a.status", "agents/HANDOFF.md.bak-2026-12-01", "agents/issues/state.json.bak-2026-12-01",
                    "agents/notes.pre-edit-20261201"], got
+    _changed = real
+    assert [os.path.relpath(p, d) for p, _ in plan_files(now, d)] == [".local/state/claude-runs/a.status"], "a fresh backup of an old file stays"
     shutil.rmtree(d)
 
 
