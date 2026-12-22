@@ -16,7 +16,7 @@ BEFORE=$(hermes --version 2>&1 | head -1 | grep -o "v[0-9.]*" | head -1); echo "
 busy() {
   cw=$(grep -ls RUNNING $H/.local/state/claude-runs/*.status 2>/dev/null | grep -v '/instr-' | wc -l)
   kr=$(python3 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~/.hermes/kanban.db')+'?mode=ro',uri=True);print(c.execute(\"select count(*) from tasks where status='running'\").fetchone()[0])" 2>/dev/null || echo 0)
-  rq=$(systemctl list-units --no-legend 'hermes-restart-idle*' 'hermes-reboot-idle*' | wc -l)
+  rq=$(systemctl list-units --type=service --no-legend 'hermes-restart-idle*' 'hermes-reboot-idle*' | wc -l)
   [ "$cw" != 0 ] || [ "$kr" != 0 ] || [ "$rq" != 0 ]
 }
 for i in $(seq 1 90); do busy || break; [ $i = 1 ] && echo "  waiting for idle (coding runs $cw, running cards $kr, queued restarts $rq)"; sleep 30; done
@@ -87,7 +87,7 @@ withbak() {  # <script> <target relative to $A> [--part X]
   cp -p "$A/$t" "$BK/$(echo $t | tr / _)"
   echo "  $s $*: $($HPY $P/$s --backup "$BK/$(echo $t | tr / _)" "$@" 2>&1 | tail -1)"
 }
-[ -f $P/kanban-approval-wait-apply.py ] && { withbak kanban-approval-wait-apply.py approval/gateway_wait.py --part wait; withbak kanban-approval-wait-apply.py agent/managed_worker.py --part worker; }
+[ -f $P/kanban-approval-wait-apply.py ] && withbak kanban-approval-wait-apply.py approval/gateway_wait.py
 [ -f $P/kanban-qa-handback-apply.py ] && withbak kanban-qa-handback-apply.py hermes_cli/kanban_db.py
 for f in $P/*-apply.py; do
   case $(basename $f) in kanban-approval-wait-apply.py|kanban-qa-handback-apply.py) continue;; esac

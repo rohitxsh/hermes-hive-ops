@@ -99,7 +99,7 @@ step_patches() {  # local fixes to Hermes; re-run this step after every `hermes 
     echo "  $(basename "$p")"
     case "$(basename "$p")" in
       kanban-approval-wait-apply.py)
-        withbak "$p" approval/gateway_wait.py --part wait; withbak "$p" agent/managed_worker.py --part worker; continue ;;
+        withbak "$p" approval/gateway_wait.py; continue ;;
       kanban-qa-handback-apply.py) withbak "$p" hermes_cli/kanban_db.py; continue ;;
     esac
     [ "$DRY" = 1 ] || (cd /tmp && "$HPY" "$p" | tail -1) || echo "  ! $(basename "$p") did not apply: check it against your Hermes version"

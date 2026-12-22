@@ -15,7 +15,7 @@ done
 BK=$R/targets; mkdir -p $BK
 withbak() { local s=$1 t=$2; shift 2; [ -f "$A/$t" ] || { echo "  $s $*: TARGET MISSING $t"; return; }
   cp -p "$A/$t" "$BK/$(echo $t | tr / _)"; echo "  $s $*: $(HOME=$R $HPY $P/$s --backup "$BK/$(echo $t | tr / _)" "$@" 2>&1 | tail -1 | cut -c1-150)"; }
-[ -f $P/kanban-approval-wait-apply.py ] && { withbak kanban-approval-wait-apply.py approval/gateway_wait.py --part wait; withbak kanban-approval-wait-apply.py agent/managed_worker.py --part worker; }
+[ -f $P/kanban-approval-wait-apply.py ] && withbak kanban-approval-wait-apply.py approval/gateway_wait.py
 [ -f $P/kanban-qa-handback-apply.py ] && withbak kanban-qa-handback-apply.py hermes_cli/kanban_db.py
 for f in $P/*-apply.py; do
   case $(basename $f) in kanban-approval-wait-apply.py|kanban-qa-handback-apply.py) continue;; esac
