@@ -1,7 +1,8 @@
 """Local Hermes patch (2026-10-26; ported to Hermes v1.0.0 on 2026-12-08, owner: "run everything in smart mode"): approvals.cron_mode / unattended_mode /
 single_query_mode accept "smart". In those unattended runs the smart guardian judges a flagged command or execute_code
 script: APPROVE runs it, anything else is refused (nobody can answer an escalation). Hardline floors and deny rules still
-apply first; other flagged tool/file actions stay denied in smart unattended runs. Paths are relative to ~/.hermes/hermes-agent."""
+apply first; other flagged tool/file actions stay denied in smart unattended runs. Paths are relative to ~/.hermes/hermes-agent.
+--check changes nothing and exits 1 when any part is missing (update-hermes.sh restarts only when every check passes)."""
 import os
 import pathlib
 import sys
@@ -10,6 +11,7 @@ os.chdir(os.path.expanduser("~/.hermes/hermes-agent"))
 
 MARK = "local patch (vm-a 2026-10-26): smart unattended approvals"
 NL = chr(10)
+CHECK = "--check" in sys.argv[1:]
 
 
 def sub(path, old, new):
@@ -17,6 +19,8 @@ def sub(path, old, new):
     s = p.read_text()
     if new in s:
         return False
+    if CHECK:
+        sys.exit(f"missing in {path}: {old[:60]!r}")
     assert s.count(old) == 1, (path, old[:80], s.count(old))
     p.write_text(s.replace(old, new))
     return True
@@ -39,7 +43,7 @@ _NEW_SMART = f'''    if mode == "smart":  # {MARK}
         from approval.smart import _smart_verdict
         if _smart_verdict(command, description, keys[0], keys, get_current_session_key()) == "approve":'''
 _p = pathlib.Path("approval/gate.py")
-if _OLD_SMART in _p.read_text():
+if not CHECK and _OLD_SMART in _p.read_text():
     _p.write_text(_p.read_text().replace(_OLD_SMART, _NEW_SMART))
     changed.append(True)
 changed.append(sub("approval/context.py",
@@ -65,22 +69,23 @@ changed.append(sub("approval/gate.py",
         [ctx for ctx in _unattended_contexts() if not (ctx.name == "unattended" and is_ask)])
     if denial is not None:
         return _denied(
-            "BLOCKED: execute_code runs''',
+            f"BLOCKED: {tool} runs''',
     f'''    contexts, denial = _unattended_scan(
         [ctx for ctx in _unattended_contexts() if not (ctx.name == "unattended" and is_ask)])
     smart = next((ctx for ctx in contexts if ctx.mode() == "smart"), None) if denial is None else None
     if smart is not None:  # {MARK}: the guardian judges the whole script
         from approval.smart import _smart_verdict
-        if _smart_verdict(f"execute_code <<'PY'{{chr(10)}}{{code}}{{chr(10)}}PY", description, pattern_key, [pattern_key],
+        script = code if isinstance(code, str) else code()  # browser_exec builds its text on demand; may raise to refuse
+        if _smart_verdict(f"{{tool}} <<'PY'{{chr(10)}}{{script}}{{chr(10)}}PY", description, pattern_key, [pattern_key],
                           get_current_session_key()) == "approve":
             return _approved()
         return _denied(
-            "BLOCKED by smart approval: this execute_code script was not approved for an unattended run. "
+            f"BLOCKED by smart approval: this {{tool}} script was not approved for an unattended run. "
             + smart.exec_tail, pattern_key=pattern_key, description=description, outcome="blocked", noun="code",
         )
     if denial is not None:
         return _denied(
-            "BLOCKED: execute_code runs'''))
+            f"BLOCKED: {{tool}} runs'''))
 changed.append(sub("approval/gate.py",
     '''        contexts, denial = _unattended_scan()
         if denial is not None:
@@ -96,4 +101,4 @@ changed.append(sub("approval/smart.py",
     '        return _VERDICTS.get(answer, "escalate")',
     f'        # {MARK}: the verdict is the last line (Claude sometimes explains first)' + NL +
     '        return _VERDICTS.get(answer.splitlines()[-1].strip(" .*`!"), "escalate")'))
-print("patched" if any(changed) else "already patched", changed)
+print("present" if CHECK else "patched" if any(changed) else "already patched", changed)

@@ -32,6 +32,21 @@ A._is_permanently_approved = lambda key: True
 assert A._unattended_deny(two, ctx) is None, "all findings approved -> allowed"
 A._is_permanently_approved = _perm
 
+# whole scripts (execute_code, browser_exec): the guardian judges the full text; anything but approve is refused
+seen = []
+S._smart_verdict = lambda command, *a, **k: seen.append(command) or verdicts["v"]
+G = A.check_execute_code_guard.__globals__
+G["_unattended_contexts"] = lambda: [ctx]
+G["_yolo_active"] = lambda: False
+for tool, code in [("execute_code", "print(1)"), ("browser_exec", lambda: "print(1)")]:
+    verdicts["v"] = "approve"
+    assert A.check_execute_code_guard(code, "local", tool=tool)["approved"] is True, tool
+    assert seen[-1] == f"{tool} <<'PY'\nprint(1)\nPY", seen[-1]
+    for v in ("escalate", "deny"):
+        verdicts["v"] = v
+        r = A.check_execute_code_guard(code, "local", tool=tool)
+        assert r["approved"] is False and tool in r["message"], (tool, v, r)
+
 # verdict parsing: the last line decides; anything else escalates
 from types import SimpleNamespace
 import agent.auxiliary_client as X

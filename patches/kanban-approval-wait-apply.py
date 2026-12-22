@@ -23,32 +23,9 @@ AFTER = '''    timeout_s = _ctx._get_approval_timeout()
 '''
 
 
-WORKER_TARGET = 'agent/managed_worker.py'
-WORKER_BEFORE = '''    def approval(self, data):
-        from approval.gate import ack_gateway_approval
-        fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
-        self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
-        ack_gateway_approval(self.route, data['request_id'])
-'''
-WORKER_AFTER = '''    def approval(self, data):
-        from approval.gate import ack_gateway_approval, observe_gateway_settle
-        from gateway.session_policy import active_policy
-        fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
-        self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
-        prompt_id = data['request_id']
-        ack_gateway_approval(self.route, prompt_id)
-        # Withdraw a managed Kanban prompt when the worker's wait ends, including timeout.
-        policy = active_policy()
-        if getattr(policy, 'source', None) == 'kanban' and getattr(policy, 'kanban_json', None):
-            def withdraw(_reason):
-                self.channel.send('prompt_settled', prompt_id=prompt_id)
-            if not observe_gateway_settle(self.route, prompt_id, withdraw):
-                withdraw('already settled')
-'''
 
-
-def apply_text(text, part='wait'):
-    old, new = (BEFORE, AFTER) if part == 'wait' else (WORKER_BEFORE, WORKER_AFTER)
+def apply_text(text):
+    old, new = BEFORE, AFTER
     if text.count(new) == 1 and old not in text:
         return text
     if text.count(old) != 1 or new in text:
@@ -62,24 +39,20 @@ def apply_text(text, part='wait'):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path.home() / '.hermes/hermes-agent')
-    parser.add_argument('--part', choices=('wait', 'worker'))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--candidate', type=Path)
     mode.add_argument('--check', action='store_true')
     parser.add_argument('--backup', type=Path)
     args = parser.parse_args()
+    target = args.root / TARGET
     if args.check:
-        for label in ((args.part,) if args.part else ('wait', 'worker')):
-            check_target = args.root / (TARGET if label == 'wait' else WORKER_TARGET)
-            contents = check_target.read_text()
-            if apply_text(contents, label) != contents:
-                parser.exit(1, f'local Kanban approval patch missing: {check_target.name}\n')
+        contents = target.read_text()
+        if apply_text(contents) != contents:
+            parser.exit(1, f'local Kanban approval patch missing: {target.name}\n')
         print('local Kanban approval patch present')
         return
-    args.part = args.part or 'wait'
-    target = args.root / (TARGET if args.part == 'wait' else WORKER_TARGET)
     prior = target.read_text()
-    updated = apply_text(prior, args.part)
+    updated = apply_text(prior)
     if args.candidate:
         with args.candidate.open('x') as output:
             output.write(updated)
