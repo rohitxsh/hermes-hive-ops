@@ -12,6 +12,7 @@ if pgrep -f -- '(^|/)claude .*(-p|--print)|codex (exec|review)' >/dev/null; then
   [ "$(date +%-H)" -ge 9 ] && echo "$(date '+%F %T') skipped: a coding run was active at every try today" >> "$LOG"
   exit 0
 fi
+curl -fsS -m 15 -o /dev/null https://registry.npmjs.org/ 2>/dev/null || exit 0   # offline: try again next hour, the day is not done (22 Dec)
 date +%F > "$DAY"
 if command -v claude >/dev/null; then
   a=$(claude --version 2>/dev/null | head -1)
