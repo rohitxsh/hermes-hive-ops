@@ -187,7 +187,6 @@ def cron_busy(now, homes=None, *, include_active_scripts=False):
         if not os.path.exists(path):
             continue
         try:
-            import json
             data = json.load(open(path, encoding="utf-8"))
             jobs = data.get("jobs", []) if isinstance(data, dict) else data
             for j in jobs:
@@ -363,7 +362,12 @@ def selftest():
             with open(p, "w") as fh:
                 fh.write(body)
             os.utime(p, (time.time() - age,) * 2)
-        assert coding_runs(time.time(), d) == 1   # DONE and a stale RUNNING leftover don't count
+        assert coding_runs(time.time(), d, {}) == 1   # DONE and a stale RUNNING leftover don't count ({}: no real processes)
+        with open(os.path.join(d, "instr-1.status"), "w") as fh:
+            fh.write("RUNNING\n")
+        with open(os.path.join(d, "c.spec"), "w") as fh:
+            json.dump({"pid": os.getpid()}, fh)
+        assert coding_runs(time.time(), d, {}) == (2 if os.path.isdir("/proc") else 1)   # old but still queued counts; a review request doesn't
     with tempfile.TemporaryDirectory() as d:
         ok, bad, old = (os.path.join(d, n) for n in ("ok.db", "bad.db", "old.db"))
         c = sqlite3.connect(ok); c.execute("create table tasks (status)"); c.execute("insert into tasks values ('running')"); c.commit(); c.close()
@@ -375,7 +379,6 @@ def selftest():
         assert count([ok, bad], q) is None and count([os.path.join(d, "missing", "x.db")], q) is None
     assert not is_idle(None, 0, 999) and not is_idle(0, None, 999) and not is_idle(0, 1, 999) and is_idle(0, 0, 999)
     assert not is_idle(0, 0, 999, 1) and not is_idle(0, 0, 999, None)
-    import json
     with tempfile.TemporaryDirectory() as d:
         now = 1_800_000_000
         iso = lambda s: datetime.datetime.fromtimestamp(now + s).astimezone().isoformat()
@@ -420,7 +423,7 @@ def selftest_drain():
     import tempfile
     g, sleep, argv = globals(), time.sleep, sys.argv
     names = ("DRAIN", "log", "read_dispatch", "set_dispatch", "live_leases", "kanban_running", "cron_busy",
-             "last_inbound", "systemctl", "main_pid", "report", "restore_extras")
+             "last_inbound", "systemctl", "main_pid", "report", "restore_extras", "background_procs")
     keep = {k: g[k] for k in names}
     cfg, writes, seen = {}, [], []
 
@@ -449,6 +452,7 @@ def selftest_drain():
             pids = iter(range(100, 10 ** 6))
             g.update(DRAIN=os.path.join(d, "drain.json"), log=lambda msg: None, read_dispatch=lambda: cfg["v"],
                      set_dispatch=setv, live_leases=lambda now: 0, cron_busy=lambda now, **_: 0, last_inbound=lambda: 0,
+                     background_procs=lambda: 0,
                      report=lambda text: None, restore_extras=lambda: None, main_pid=lambda: str(next(pids)),
                      systemctl=lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
             time.sleep = lambda s: None
