@@ -460,6 +460,22 @@ def holds_for_approval(reason, who):
     return approval_wait(reason) and not str(who or "").endswith("-qa")
 
 
+# "waiting on Sam for approval of PR #5": a named person's yes (roles and tools aren't people)
+PERSON_YES = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Architect|Growth|Claude|Codex|Hermes|Git|Actions|Supabase)\w*\b)"
+                        r"[A-Z][a-z]+\b(?=[^.;]*\b(?:approv(?:e|al)|go-ahead|sign-?off|yes|review)\b)[^.;]*")
+
+
+def waits_for_yes(reason, num):
+    """True when the park waits for a named person's yes on this PR. QA's qa-passed label is no answer to that (22 Dec:
+    a card asking the owner to merge with auto mode off woke on the label it already had). A wait sentence that names
+    other PRs only doesn't count; one that names none counts for all."""
+    for m in PERSON_YES.finditer(APPROVAL_HELD.sub(" ", wait_part(reason))):
+        nums = re.findall(r"(?:#|/pull/)(\d+)", m.group(0))
+        if not nums or str(num) in nums:
+            return True
+    return False
+
+
 CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
                      r"|\bCI\b.{0,20}\b(?:finish|complete)"
                      r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
@@ -690,8 +706,9 @@ def qa_carry(conn, task_id, prs, fresh):
     return "; ".join(notes) or None
 
 
-def pr_approved(slug, num, since, owner):
-    """(approved, why) for one PR, via the gh wrapper (it picks the repo's sealed token from -R)."""
+def pr_approved(slug, num, since, owner, person_yes=False):
+    """(approved, why) for one PR, via the gh wrapper (it picks the repo's sealed token from -R). person_yes: the card
+    waits for a person's yes, so the qa-passed label alone doesn't release it."""
     rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
                   "state,reviewDecision,labels,comments,mergedAt,reviews," + MERGE_FIELDS], timeout=60)
     if rc:
@@ -719,7 +736,7 @@ def pr_approved(slug, num, since, owner):
                             for page in pages for r in page]
         cfg = load("config.json", {})
         ok, why = pr_verdict(d, since, owner, cfg.get("agent_github_logins", []), cfg.get("owner_gate_labels", ["human-signoff"]),
-                                 cfg.get("qa_passed_releases", False))
+                                 cfg.get("qa_passed_releases", False) and not person_yes)
         if ok is True and d.get("state") == "OPEN":
             rc, current = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug,
                                "--json", "headRefOid,state"], timeout=60)
@@ -1371,7 +1388,7 @@ def pr_resume():
                     qa_woken = state["qa_round_woken"] = (qa_woken + [f"{t['id']}:{cid}" for cid, _ in rounds])[-500:]
                     print(f"🔁 {t['id']} ({t['who']}) resumed for QA changes: {links}")
                 continue
-        results = [(slug, num, *pr_approved(slug, num, t["since"], owner)) for slug, num in prs]
+        results = [(slug, num, *pr_approved(slug, num, t["since"], owner, waits_for_yes(reason, num))) for slug, num in prs]
         results = [r for r in results if r[2] is not None]  # superseded PRs don't count
         if not results:
             continue
@@ -1714,6 +1731,13 @@ def selftest():
                        "labels": [{"name": "qa-passed"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
                        "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=True) == (True, "qa passed")
+    for w in ("waiting on Rohit for approval of PR #235. Ask: Can I merge PR #235?", "waiting on Sam for the go-ahead to merge PR #235 (QA is checking it)",
+              "Waiting for the Claude Code run: x.status. Also waiting on Sam for approval of seller publishing, PR #235."):
+        assert waits_for_yes(w, "235") and not waits_for_yes(w, "236"), w
+    for w in ("Waiting for QA on PR #235: merge on qa-passed (Sam's approval carries)", "Waiting for the QA verdict on PR #235",
+              "Waiting on QA round 1 verdict and then Sam's approval for PR #235", "Waiting for DevOps to review PR #235",
+              "Waiting for the automatic GitHub Actions checks for PR #235", "waiting on Sam for the exact region, then PR #235"):
+        assert not waits_for_yes(w, "235"), w
     assert pr_verdict({"state": "OPEN", "labels": [{"name": "qa"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "human-signoff"}]}, since, "") == (False, "waiting")
     assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "owner-review"}]}, since, "", (), ["human-signoff", "owner-review"]) == (False, "waiting")
@@ -1794,7 +1818,7 @@ def selftest():
          "reason": "waiting on current hosted checks for https://github.com/o/r/pull/13"},
         {"id": "t_6", "who": "team-dev", "title": "held after park", "since": 5, "status": "scheduled",
          "reason": "SCHEDULED_UNTIL=2020-01-01T00:00:00Z"}]
-    g["pr_approved"] = lambda slug, num, since, owner: {"9": (True, "approved in review"), "10": (False, "waiting"),
+    g["pr_approved"] = lambda slug, num, since, owner, *_: {"9": (True, "approved in review"), "10": (False, "waiting"),
                                                          "11": (None, "not a pull request"), "12": (False, "waiting"),
                                                          "13": (False, "waiting")}.get(num, (True, "approved in review"))
     g["ci_finished"] = lambda prs: [("o/r#12 hosted checks finished at abc1234: 4 passed", {"sample-run"}, 10)] if ("o/r", "12") in prs else []
