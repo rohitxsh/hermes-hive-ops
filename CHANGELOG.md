@@ -6,6 +6,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 ## Unreleased
 
 - `attention`: a QA verdict that asks for changes wakes the waiting card also when QA edits its earlier comment instead of posting a new one.
+- `kanban-github`: a person's comment or close on an issue also reaches the other cards waiting on a person for that issue, and tells the agent to stop naming whoever was asked first.
 
 ## 2.4.0 — 2026-12-23
 

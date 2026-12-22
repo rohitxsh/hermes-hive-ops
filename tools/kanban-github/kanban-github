@@ -457,7 +457,8 @@ def describe_event(e, names):
 def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
     """People's comments and changes on mirrored issues -> a comment on the card ("[GitHub #N] ..."). A parked or blocked
     card is woken only for a person's comment or a close/reopen: label, assignee and week changes are copied for the
-    record but don't start a model run that would just find the same wait again. Agent logins are skipped."""
+    record but don't start a model run that would just find the same wait again. Agent logins are skipped.
+    Other cards whose wait on a person names the issue get the comment or close too, whoever was asked first (23 Dec)."""
     since = mp.get("back_since")
     if not since:
         mp["back_since"] = now_iso  # first run: start from now, don't replay history
@@ -471,11 +472,17 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
     by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and isinstance(v, int)}
     names = {g: p.get("display") or p.get("name") or p["key"] for p in people for g in p.get("github", [])}
     notes = []
+
+    def waiters(n):
+        return [i for i, c in cards_by_id.items() if i != by_issue.get(n) and re.search(rf"#{n}\b", c.get("reason") or "")
+                and waiting_on(c.get("status"), c["reason"], people)]
+
     for cm in gh_pages(f"repos/{repo}/issues/comments?since={since}"):
         n = int(cm["issue_url"].rsplit("/", 1)[1])
-        if n in by_issue and cm["user"]["login"].lower() not in agents and cm["created_at"] > since:
+        if cm["user"]["login"].lower() not in agents and cm["created_at"] > since:
             who = names.get(cm["user"]["login"], cm["user"]["login"])
-            notes.append((by_issue[n], f"[GitHub #{n}] {who} commented: {cm['body'][:1500]}", True))
+            ids = ([by_issue[n]] if n in by_issue else []) + ([] if "/pull/" in cm.get("html_url", "") else waiters(n))
+            notes += [(i, f"[GitHub #{n}] {who} commented: {cm['body'][:1500]}", True) for i in ids]
     # Events come newest first: stop at the first page that reaches back to the last run.
     events = gh_pages(f"repos/{repo}/issues/events", stop=lambda page: min(e["created_at"] for e in page) <= since)
     reopened = {(e.get("issue") or {}).get("number") for e in events if e["event"] == "reopened" and e["created_at"] > since}
@@ -484,16 +491,20 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
             mp.pop(f"closed:{k}", None)
     for e in events:
         n = (e.get("issue") or {}).get("number")
-        if (n in by_issue and e["event"] in EVENTS and e["created_at"] > since and e.get("actor")
+        if (e["event"] in EVENTS and e["created_at"] > since and e.get("actor")
                 and e["actor"]["login"].lower() not in agents and not (e.get("issue") or {}).get("pull_request")):
-            notes.append((by_issue[n], f"[GitHub #{n}] {describe_event(e, names)}", e["event"] in WAKE_EVENTS))
+            wake = e["event"] in WAKE_EVENTS
+            ids = ([by_issue[n]] if n in by_issue else []) + (waiters(n) if wake else [])
+            notes += [(i, f"[GitHub #{n}] {describe_event(e, names)}", wake) for i in ids]
     woken = set()
     for card, text, wake in notes:
         if dry:
             print("would note", card, text[:120])
             continue
         subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", card, text + "\n(Copied from GitHub. Treat it as a "
-                        "message from that person: act on it, and keep the card's owner and week in step with it.)",
+                        "message from that person: act on it, and keep the card's owner and week in step with it. If it "
+                        "answers or closes what the card waits for, that is settled whoever was asked first: stop naming "
+                        "or tagging the person asked before.)",
                         "--author", "github"], capture_output=True, timeout=60)
         if wake and can_wake_from_github(cards_by_id.get(card, {})) and card not in woken:
             subprocess.run([f"{H}/.local/bin/hermes", "kanban", "unblock", card, "--reason", "A person changed or commented "
@@ -1003,6 +1014,14 @@ def sync_selftest():
                 notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4, "t_6": 6},
                                   {}, [], "x", dry=True)
             assert notes == [("t_4", "[GitHub #4] p commented: hi", True)], notes  # #6 is only on the unread page 3
+            # anyone's answer or close also reaches the other cards whose wait on a person names the issue
+            wait = {i: {"id": i, "status": "scheduled", "reason": why} for i, why in (
+                ("t_4", "waiting on founder1 for the price. See #4."), ("t_11", "waiting on founder1 for the price. See #4."),
+                ("t_12", "waiting on founder1 for facts. See #44."), ("t_13", "Waiting for checks on #4"))}
+            ppl = [{"key": "f", "name": "Founder One", "discord": "1", "aliases": ["founder1"], "github": ["f-gh"]}]
+            with contextlib.redirect_stdout(io.StringIO()):
+                notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4}, wait, ppl, "x", dry=True)
+            assert [n[0] for n in notes] == ["t_4", "t_11"], notes
             # issue links (only #3 is open): a closed issue named only in the body is not adopted, one in the title is;
             # the assignee's "Coding issue" comment relinks an already linked card to an open issue, never a closed one
             ev.clear()
