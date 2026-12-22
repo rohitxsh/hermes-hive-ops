@@ -11,7 +11,8 @@ the old name everywhere it is configured. Families nobody uses are never adopted
     this account, used-up window) stays pinned.
 Rewritten: provider-scoped `model:`/`default:` values in ~/.hermes/config.yaml and every profile config, `model = `
 lines in ~/.codex/config.toml, Claude names in those configs and ~/.claude/settings.json, and old names in the
-ops-core rule files (shared and per-profile copies) and ~/agents/rules (then `hermes ops-rules apply`).
+ops-core rule files (shared and per-profile copies) and ~/agents/rules (then `hermes ops-rules apply`), every SOUL.md
+(and SOUL sources in ~/agents/src/*souls), and coding-run's pinned models.
 A model that does not answer (plan, rollout, no credit, used-up window) leaves its family unchanged until a later run.
 Backups go to ~/agents/backups; switches are logged to ~/.local/state/cli-update.log and ~/agents/ADMIN-CHANGES.md,
 then the gateway restarts when idle. Runs from cli-update. --dry-run lists what is in use and what is newest, without
@@ -117,6 +118,13 @@ def configs():
 def rule_files():
     return sorted(glob.glob(f"{H}/.hermes/plugins/ops-core/rules/*.md") + glob.glob(f"{H}/agents/rules/*.md")
                   + glob.glob(f"{H}/.hermes/profiles/*/plugins/ops-core/rules/*.md"))
+
+
+def pinned_files():
+    """Other places that name the coding models: SOULs, their sources and coding-run (22 Dec: these stayed behind)."""
+    return [p for p in [f"{H}/.hermes/SOUL.md", f"{H}/agents/src/coding-run/coding-run"]
+            + sorted(glob.glob(f"{H}/.hermes/profiles/*/SOUL.md") + glob.glob(f"{H}/agents/src/*souls/*.md")
+                     + glob.glob(f"{H}/agents/src/*souls/.installed/.*.md")) if os.path.exists(p)]
 
 
 def in_use():
@@ -250,7 +258,7 @@ def plan(moves):
             t = open(p).read()
             if f(t) != t:
                 out[p] = f(t)
-    for p in rule_files():  # rules talk about Codex runs and Claude models; API-only moves don't touch them
+    for p in rule_files() + pinned_files():  # rules talk about Codex runs and Claude models; API-only moves don't touch them
         t = open(p).read()
         n = edit_text(t, {**moves.get("codex", {}), **claude})
         if n != t:

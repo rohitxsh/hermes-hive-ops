@@ -42,7 +42,7 @@ auxiliary:
     reasoning_effort: medium
     fallback_chain:                 # used when the Codex quota is out
     - provider: claude-subscription-directsdk-experimental
-      model: claude-sonnet-5-5
+      model: claude-sonnet-5-6
   title_generation:
     fallback_chain:                 # chat titles otherwise fail while the Codex quota is out
     - provider: claude-subscription-directsdk-experimental

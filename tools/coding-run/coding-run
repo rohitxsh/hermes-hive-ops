@@ -63,7 +63,7 @@ def pid_alive(spec):
 
 # Owner, 21 Dec: coding runs use the top models only. Claude Code runs Opus (Mythos stays allowed for security review),
 # Codex runs gpt-6.2-sol (astra stays allowed as the security-review fallback). Any other or missing model becomes the default.
-PINNED = {"claude": ("claude-opus-5-5", {"claude-opus-5-5", "claude-mythos-5-2"}),
+PINNED = {"claude": ("claude-opus-5-6", {"claude-opus-5-6", "claude-mythos-5-2"}),
           "codex": ("gpt-6.2-sol", {"gpt-6.2-sol", "gpt-6.2-astra"})}
 
 
@@ -320,7 +320,7 @@ def selftest():
             "heavy": False, "no_gate": True}
     open(p["prompt"], "w").write("do it")
     cmd = command(spec, p)
-    assert pinned_model("claude", "claude-sonnet-5-5") == "claude-opus-5-5" and pinned_model("claude", None) == "claude-opus-5-5"
+    assert pinned_model("claude", "claude-sonnet-5-6") == "claude-opus-5-6" and pinned_model("claude", None) == "claude-opus-5-6"
     assert pinned_model("claude", "claude-mythos-5-2") == "claude-mythos-5-2" and pinned_model("codex", "gpt-6.1-terra") == "gpt-6.2-sol"
     assert cmd[:3] == ["claude", "-p", "do it"] and "--model" in cmd and cmd[cmd.index("--max-turns") + 1] == "200", cmd
     assert command(dict(spec, resume="s-1"), p)[:3] == ["claude", "-r", "s-1"]
