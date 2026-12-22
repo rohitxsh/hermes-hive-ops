@@ -446,11 +446,17 @@ def can_wake_from_github(card):
             not (status == "scheduled" and (card.get("reason") or "").rstrip().endswith(EVIDENCE_ONLY)))
 
 
+def event_actor(e):
+    """Who did it. GitHub names the assignee as the actor of "assigned"/"unassigned"; the person who did it is "assigner"
+    (23 Dec: cards said "X assigned X" for the agents' own edits)."""
+    return ((e.get("assigner") or e.get("actor") or {}).get("login") or "")
+
+
 def describe_event(e, names):
     who = (e.get("assignee") or {}).get("login", "")
     text = EVENTS[e["event"]].format(who=names.get(who, who), ms=(e.get("milestone") or {}).get("title", ""),
                                      label=(e.get("label") or {}).get("name", ""))
-    actor = e["actor"]["login"]
+    actor = event_actor(e)
     return f"{names.get(actor, actor)} {text}"
 
 
@@ -491,8 +497,8 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
             mp.pop(f"closed:{k}", None)
     for e in events:
         n = (e.get("issue") or {}).get("number")
-        if (e["event"] in EVENTS and e["created_at"] > since and e.get("actor")
-                and e["actor"]["login"].lower() not in agents and not (e.get("issue") or {}).get("pull_request")):
+        if (e["event"] in EVENTS and e["created_at"] > since and event_actor(e)
+                and event_actor(e).lower() not in agents and not (e.get("issue") or {}).get("pull_request")):
             wake = e["event"] in WAKE_EVENTS
             ids = ([by_issue[n]] if n in by_issue else []) + (waiters(n) if wake else [])
             notes += [(i, f"[GitHub #{n}] {describe_event(e, names)}", wake) for i in ids]
@@ -870,6 +876,8 @@ def selftest():
     assert board_status("Deferred", {"Paused": "y"}) == "Paused" and board_status("Ready", {"Paused": "y"}) == "Ready"
     names = {"gh-a": "Owner Two"}
     assert describe_event({"event": "assigned", "actor": {"login": "gh-a"}, "assignee": {"login": "gh-b"}}, names) == "Owner Two assigned gh-b"
+    assert describe_event({"event": "assigned", "actor": {"login": "gh-b"}, "assigner": {"login": "gh-a"},
+                           "assignee": {"login": "gh-b"}}, names) == "Owner Two assigned gh-b"
     assert describe_event({"event": "milestoned", "actor": {"login": "x"}, "milestone": {"title": "Week 2"}}, names) == "x set the week to Week 2"
     mp0 = {}
     assert pull_back({"repo": "o/r"}, mp0, {}, people, "2026-11-10T00:00:00Z") == [] and mp0["back_since"] == "2026-11-10T00:00:00Z"
