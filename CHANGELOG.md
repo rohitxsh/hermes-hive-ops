@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `private-docs-sync`: `--help` and unknown arguments print the usage instead of starting a sync; public SSH key fingerprints no longer hold a file back.
 - `team-notification-here.patch`: a leading `@nohere` or `@silent` still works when Hermes puts its "Provider fallback" line above the reply (the word showed up in the message, and the team setting added an @here).
 - `quota_lib`: a scheduled job's "quota exhausted (429)" line counts as a used-up limit. `kanban-github`: "after / blocked by / depends on / waiting for #N" in a card title no longer links the card to issue N.
 - Review of the last week's changes. `coding-run stop` and a stopped `heavy-slot` now end everything the run started (a heavy build could outlive its stop and share the slot with the next one); `reap` leaves instruction-file requests alone and closes runs whose launcher died.
