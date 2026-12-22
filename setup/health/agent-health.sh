@@ -446,7 +446,7 @@ fresh "$(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1
 bx=${HERMES_BACKUP_COPY_DIR:-/mnt/ext-backup}
 mountpoint -q "$bx" && ! fresh "$(ls -1t "$bx"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \
   && p+=("no Hermes backup copy from the last 36 h on $bx: the backup job's drive copy is not running")
-grep -qs "^[^#].*[[:space:]]$bx[[:space:]]" /etc/fstab && ! mountpoint -q "$bx" \
+grep -qs "^[^#].*[[:space:]]${bx}[[:space:]]" /etc/fstab && ! mountpoint -q "$bx" \
   && p+=("the backup drive $bx is in /etc/fstab but not mounted: backups are not being copied to it")
 # A backup much smaller than the one before usually means a step silently dropped content (21 Dec)
 bz=( $(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -2) )
