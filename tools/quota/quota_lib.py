@@ -526,6 +526,9 @@ _RATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ WARNING \[([^\]]+)\] ag
                    r"\(attempt \d+/\d+\) error_type=RateLimitError .*?provider=(\S+)")
 _RESET = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ INFO \[([^\]]+)\] root: Rate-limit backoff .*?cooldown (\d+) s "
                     r"\([^)]*provider reset\)")
+# A scheduled job that finds Codex exhausted never makes the call; it logs only this (22 Dec: the assistant's quota-status
+# said "answering now" for an hour while every other profile said used up).
+_JOB_RESET = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ WARNING cron\.scheduler: .*Codex provider quota exhausted \(429\); retry after (\d+)s")
 # A model call that answered: clears an earlier rate-limit cooldown for that provider (17 Dec: a 429's cooldown kept Codex
 # marked used up for days although it answered again the same afternoon, so every agent ran on Claude).
 _OK = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ INFO .*agent\.conversation_loop: API call #\d+: model=\S+ provider=(\S+) ")
@@ -593,7 +596,7 @@ def recent_failures(home, now=None, prober=None):
     out, models, billing, limited, resets = {}, None, {}, {}, {}
     for line in lines:
         if "provider=" not in line and "Fallback to " not in line and "entitlement rejection" not in line \
-                and "Rate-limit backoff" not in line:
+                and "Rate-limit backoff" not in line and "quota exhausted (429)" not in line:
             continue
         m = _OK.match(line)
         if m:
@@ -603,11 +606,11 @@ def recent_failures(home, now=None, prober=None):
         if m:
             limited[m.group(1)] = m.group(2)
             continue
-        m = _RESET.match(line)
+        m = _RESET.match(line) or _JOB_RESET.match(line)
         if m:
-            p = limited.get(m.group(2))
+            p = limited.get(m.group(2)) if m.re is _RESET else "openai-codex"
             t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
-            end = t + min(int(m.group(3)), 7 * 86400)
+            end = t + min(int(m.group(m.re.groups)), 7 * 86400)
             if p and now < end and end > resets.get(p, (0, 0))[1]:
                 resets[p] = (t, end)
             continue
@@ -819,6 +822,11 @@ def selftest():
                  "thread=T provider=codex-q base_url=u model=m\n"
                  f"{later},6 INFO [s4] root: Rate-limit backoff level 0: cooldown 7200 s (120.0 min, backoff#1, provider reset)\n")
     assert set(recent_failures(lim, time.time() + 3600)) == {"codex-q"}, "a new shorter cooldown must count"
+    job = os.path.join(home, "job"); os.makedirs(os.path.join(job, "logs"))   # only a scheduled job's refusal in the log
+    with open(os.path.join(job, "logs", "agent.log"), "w") as fh:
+        fh.write(f"{stamp},1 WARNING cron.scheduler: Job 'a1': primary provider resolve failed (auth: Codex provider quota "
+                 "exhausted (429); retry after 10803s. Credentials are still valid.), trying fallback\n")
+    assert set(recent_failures(job, time.time() + 2 * 3600)) == {"openai-codex"} and not recent_failures(job, time.time() + 4 * 3600)
     two_h = time.time() + 2 * 3600                          # an entitlement refusal outlasts FAIL_WINDOW, for the configured model only
     with open(os.path.join(home, "logs", "agent.log"), "a") as fh:
         fh.write("".join(f"{stamp},3 WARNING [x] agent.fallback_cooldown: Model entitlement rejection: this account is not entitled to "

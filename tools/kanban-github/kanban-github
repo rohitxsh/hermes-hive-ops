@@ -191,6 +191,9 @@ ISSUE_REF = re.compile(r"\bissues? ?#(\d{1,4})\b|/issues/(\d{1,4})\b")
 # linked a QA card to unrelated issue #44, 2026-12-11).
 TITLE_REF = re.compile(r"(?<!PR )(?<!PR)(?<!Dependabot )(?<!alert )(?<!Alert )(?<!alerts )(?<!advisory )#(\d{1,4})\b",
                        re.I)
+# A title's dependency is another ticket, not the card's own ("build after LS8 #87" linked LS8d to #87, 2026-12-22).
+# Only a ticket code may stand between the words and the number, so "clean up after sign-out #12" still counts.
+TITLE_DEP = re.compile(r"\b(?i:after|blocked by|depends on|waiting (?:for|on)) (?:[A-Z]+\d[A-Za-z0-9-]* )?(?:issue )?#\d{1,4}\b")
 
 
 def comment_issue(comments):
@@ -217,11 +220,12 @@ def referenced_issue(card):
         return card["coding_issue"]
     # search the whole body and keep a reference only if it STARTS early: slicing first cut "issue #114" to "issue #11"
     early = ISSUE_REF.search(card.get("body", ""))
-    m = TITLE_REF.search(card["title"]) or (early if early and early.start() < 300 else None)
+    title = TITLE_DEP.sub("", card["title"])
+    m = TITLE_REF.search(title) or (early if early and early.start() < 300 else None)
     # Matching explicit PR evidence disqualifies a bare title number as an issue.
     # Keep the existing introductory issue preference; without one, do not fall
     # back to the PR number (even if older comments misidentified it as an issue).
-    if m and not ISSUE_REF.search(card["title"]):
+    if m and not ISSUE_REF.search(title):
         number = next(g for g in m.groups() if g)
         intro = card.get("body", "")[:620]  # past 600 so a reference starting before 600 is never cut
         if re.search(rf"/pull/{number}\b|\bPR\s*#?{number}\b", intro):
@@ -871,6 +875,9 @@ def selftest():
     assert referenced_issue({"title": "QA PR #159: ws 8.23.1 (closes Dependabot #44)", "body": "fixes alert #44"}) is None
     assert referenced_issue({"title": "Bump ws (security alert #7)", "body": ""}) is None
     assert referenced_issue({"title": "Dependabot #44 fix, issue #45", "body": ""}) == 45
+    assert referenced_issue({"title": "LS8d: purge (open the issue now; build after LS8 #87)", "body": ""}) is None
+    assert referenced_issue({"title": "LS8d #207: purge, blocked by issue #87", "body": ""}) == 207
+    assert referenced_issue({"title": "Clean up after sign-out #12", "body": ""}) == 12
     global H
     h0, H = H, tempfile.mkdtemp()
     try:

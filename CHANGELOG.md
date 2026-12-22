@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `quota_lib`: a scheduled job's "quota exhausted (429)" line counts as a used-up limit. `kanban-github`: "after / blocked by / depends on / waiting for #N" in a card title no longer links the card to issue N.
 - Review of the last week's changes. `coding-run stop` and a stopped `heavy-slot` now end everything the run started (a heavy build could outlive its stop and share the slot with the next one); `reap` leaves instruction-file requests alone and closes runs whose launcher died.
 - `instruction-edit show` prints the full difference from the default branch, which is what `apply` approves; symlinked instruction files are refused.
 - `hermes-backup.sh`: a missing extras database or a failed archive is reported instead of saved as an empty copy; the self-check warns when the backup drive is configured but not mounted. `workspace-clean` keeps fresh backups of old files (`cp -p`).
