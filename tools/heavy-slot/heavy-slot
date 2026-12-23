@@ -9,7 +9,8 @@ Plain `flock` wakes waiters in no particular order, so a short release-relevant 
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
 a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
-30 s waited 35-48 min behind 20-minute prechecks). The default
+30 s waited 35-48 min behind 20-minute prechecks). One quick check may also run beside a long run while at least 5 GB
+of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
@@ -34,6 +35,7 @@ import time
 STATE = os.environ.get("HEAVY_SLOT_DIR") or os.path.expanduser("~/.local/state")
 LOCK = os.path.join(STATE, "heavy-tests.lock")       # the same lock plain flock users take
 QUEUE = os.path.join(STATE, "heavy-slot-queue")
+QUICK_FREE_MB = int(os.environ.get("HEAVY_SLOT_QUICK_FREE_MB") or 5000)   # free memory a quick check needs to run beside a long run
 
 
 def alive(pid):
@@ -81,6 +83,16 @@ def first_card(cwd, path=FIRST):
     return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
 
 
+def room_beside(need_mb=None):
+    """True when enough memory is free for a quick check to run beside the long run."""
+    try:
+        with open("/proc/meminfo") as fh:
+            free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError):
+        return False
+    return free >= (QUICK_FREE_MB if need_mb is None else need_mb) * 1024
+
+
 def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note=""):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
     while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
@@ -106,7 +118,15 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return fd
                 except BlockingIOError:
-                    pass  # a plain-flock user still holds it
+                    pass  # another run holds it
+                if quick and room_beside():
+                    side = os.open(LOCK + ".quick", os.O_RDWR | os.O_CREAT, 0o644)
+                    try:
+                        fcntl.flock(side, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        os.close(fd)
+                        return side
+                    except BlockingIOError:
+                        os.close(side)   # one quick check beside a long run, never two
             if time.monotonic() >= deadline:
                 os.close(fd)
                 return None
@@ -250,7 +270,7 @@ def stop_group(p, grace):
 
 def selftest():
     import threading
-    global STATE, LOCK, QUEUE
+    global STATE, LOCK, QUEUE, QUICK_FREE_MB
     with tempfile.TemporaryDirectory() as d:
         STATE, LOCK, QUEUE = d, os.path.join(d, "heavy-tests.lock"), os.path.join(d, "q")
         open(os.path.join(d, "first"), "w").write("t_aaaa1111  # focus\n")
@@ -260,6 +280,13 @@ def selftest():
         assert not first_card("/anything", os.path.join(d, "missing"))
         holder = acquire(False, 5)
         assert holder is not None
+        QUICK_FREE_MB = 0                                     # memory free: one quick check runs beside, a second waits
+        beside = acquire(True, 1, poll=0.05, quick=True)
+        assert beside is not None and acquire(True, 0.2, poll=0.05, quick=True) is None
+        assert acquire(True, 0.2, poll=0.05) is None          # only quick checks may
+        os.close(beside)
+        QUICK_FREE_MB = 10**9                                 # not enough memory: quick checks wait too
+        assert acquire(True, 0.2, poll=0.05, quick=True) is None
         order = []
 
         def waiter(tag, prio, delay, quick=False):
