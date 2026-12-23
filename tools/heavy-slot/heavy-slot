@@ -8,7 +8,7 @@
 Plain `flock` wakes waiters in no particular order, so a short release-relevant check (QA's real-backend journey)
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
-a check that needs under 5 minutes: it goes ahead of the long runs and is stopped after 300 s (23 Dec: checks of about
+a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
 30 s waited 35-48 min behind 20-minute prechecks). The default
 wait is 6 hours (a full precheck takes 40-60 min and queues reach five deep; 3 h dropped the tail). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
@@ -79,12 +79,14 @@ def first_card(cwd, path=FIRST):
     return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
 
 
-def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False):
+def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
-    while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec)."""
+    while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
+    A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
+    waiters that started with an older copy of this file."""
     os.makedirs(QUEUE, exist_ok=True)
     pid = pid or os.getpid()
-    name = f"{0 if priority else 1}-{time.time_ns()}-{pid}"
+    name = f"{0 if priority else 1}-{time.time_ns() // (1000 if quick else 1)}-{pid}"
     path = os.path.join(QUEUE, name)
     open(path, "w").close()
     deadline = time.monotonic() + wait
@@ -118,16 +120,17 @@ def main(argv):
         return selftest()
     if argv[:1] == ["--status"]:
         for prio, arrived, pid, _ in tickets():
-            print(f"{'priority' if prio == 0 else 'normal'} pid={pid} waiting {time.time() - arrived / 1e9:.0f}s")
+            quick = arrived < 10**17   # microseconds, see acquire()
+            print(f"{'quick' if quick else 'normal' if prio else 'priority'} pid={pid} waiting {time.time() - arrived / (1e6 if quick else 1e9):.0f}s")
         return 0
     usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
-    priority, fresh, wait, max_run = False, None, 21600, 5400  # 6 h wait (20 Dec): queues reached five 40-60-min prechecks; 3 h dropped the tail
+    quick, priority, fresh, wait, max_run = False, False, None, 21600, 5400  # 6 h wait (20 Dec): queues reached five 40-60-min prechecks; 3 h dropped the tail
     while argv and argv[0].startswith("--") and argv[0] != "--":
         if argv[0] == "--priority":
             priority = True
             argv = argv[1:]
         elif argv[0] == "--quick":
-            priority, max_run = True, QUICK
+            quick, priority, max_run = True, True, QUICK
             argv = argv[1:]
         elif argv[0] == "--fresh":
             fresh = pin_commit()
@@ -151,7 +154,7 @@ def main(argv):
     priority = priority or first_card(os.getcwd())
     cwd = os.getcwd()
     queued = time.time()
-    fd = acquire(priority, wait, promoted=lambda: first_card(cwd))   # a card listed after it queued still moves up
+    fd = acquire(priority, wait, promoted=lambda: first_card(cwd), quick=quick)   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
         return 75
@@ -238,22 +241,23 @@ def selftest():
         assert holder is not None
         order = []
 
-        def waiter(tag, prio, delay):
+        def waiter(tag, prio, delay, quick=False):
             time.sleep(delay)
-            fd = acquire(prio, 10, pid=os.getpid(), poll=0.05)
+            fd = acquire(prio, 10, pid=os.getpid(), poll=0.05, quick=quick)
             order.append(tag)
             time.sleep(0.1)
             os.close(fd)
 
         ts = [threading.Thread(target=waiter, args=("normal", False, 0.0)),
-              threading.Thread(target=waiter, args=("priority", True, 0.2))]
+              threading.Thread(target=waiter, args=("priority", True, 0.2)),
+              threading.Thread(target=waiter, args=("quick", True, 0.3, True))]
         for t in ts:
             t.start()
         time.sleep(0.5)
-        os.close(holder)          # release: the priority waiter must go first despite arriving later
+        os.close(holder)          # release: quick, then priority, go first despite arriving later
         for t in ts:
             t.join()
-        assert order == ["priority", "normal"], order
+        assert order == ["quick", "priority", "normal"], order
         os.close(acquire(False, 0.2, poll=0.05))   # free again
         listed = []                                           # a waiter listed while it waits moves up
         assert acquire(False, 0.2, poll=0.05, promoted=lambda: listed.append([t[0] for t in tickets()]) or True) is not None
