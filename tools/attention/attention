@@ -17,9 +17,9 @@
                              Finished hosted checks wake a card that waits for them; when they are green on a head that only
                              merged or rebased the base branch since the card's "QA passed at <sha>" (same PR diff), the QA
                              pass carries and the card goes to its implementer to merge instead of waking QA again.
-                             A "QA round N — changes requested" comment on the PR wakes a waiting non-QA card that names
-                             it and whose assignee posted the PR URL on the card, once per comment (QA posts as the agents'
-                             account, which counts as no person). Whatever its park reason says, a parked card naming
+                             The latest "QA round N — changes requested" verdict wakes a card carrying that PR or explicitly
+                             waiting on its QA, not a card waiting just for the merge. A verdict tied to a different PR head
+                             is ignored. Whatever its park reason says, a parked card naming
                              exactly one open PR that is approved by a person, all green and mergeable (CLEAN) wakes once
                              per PR head; one review wakes a card at most once, whatever heads it moves to.
                              An approval (also approved+green+CLEAN) wakes only the card that carries the PR (a review
@@ -840,16 +840,22 @@ def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_la
     return False, "waiting"
 
 
-QA_ROUND = re.compile(r"QA round \d+\b", re.I)
+QA_ROUND = re.compile(r"QA round (\d+)\b", re.I)
 QA_CHANGES = re.compile(r"\bchanges? (?:requested|needed|required)\b|\b(?:update|fix|rework)s? (?:needed|required)\b"
                         r"|\bpropose fix\b|\bneeds? (?:an? )?(?:fix|update|rework|changes?)\b", re.I)
+QA_PASS = re.compile(r"\s*[:—–-]\s*(?:pass(?:ed)?|approved)\b", re.I)
+QA_HEAD = re.compile(r"\bat\s+([0-9a-f]{7,40})\b", re.I)
 QA_PROFILE = re.compile(r"(?:^|[-_])(?:qa|review(?:er)?)$", re.I)
+
+
+def qa_headline(body):
+    return re.sub(r"[#*_`]", "", (body or "").strip().split("\n", 1)[0]).strip()
 
 
 def qa_asks_changes(body):
     """True for a QA verdict comment ("QA round N — changes requested", "... update needed", "PROPOSE FIX") whose
     verdict (its first sentence) asks for a change. PASS rounds and other comments are False."""
-    first = re.sub(r"[#*_`]", "", (body or "").strip().split("\n", 1)[0]).strip()
+    first = qa_headline(body)
     return bool(QA_ROUND.match(first)) and bool(QA_CHANGES.search(re.split(r"\.(?:\s|$)", first, maxsplit=1)[0]))
 
 
@@ -924,22 +930,47 @@ def approval_cards(conn, slug, num, cards, repo=""):
 
 
 def qa_change_rounds(slug, num, since):
-    """[(comment key, url)] for QA verdicts asking for changes on a PR, posted or edited after `since`. QA posts as the
-    agents' GitHub account, so pr_verdict ignores them; an implementer parked on QA feedback in its own card slept on
-    (3 Dec). QA also updates its round's comment in place, so the edit time counts and is part of the key (23 Dec)."""
+    """Wake on the latest QA verdict only. An edit to an older round cannot supersede a newer pass.
+
+    Read the full verdict history before applying the park timestamp: a newer pass may predate the park,
+    even though an older changes-requested comment was edited after it. Keep edit keys for the latest round.
+    """
     after = dt.datetime.fromtimestamp(since or 0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rc, js = run([f"{H}/.local/bin/gh", "api", f"repos/{slug}/issues/{num}/comments?per_page=100&since={after}"], timeout=60)
+    gh = f"{H}/.local/bin/gh"
+    rc, js = run([gh, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/comments?per_page=100"], timeout=60)
     try:
-        comments = json.loads(js or "[]") if rc == 0 else []
+        pages = json.loads(js) if rc == 0 else []
     except ValueError:
-        comments = []
-    out = []
-    for c in comments if isinstance(comments, list) else []:
+        return []
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return []
+    latest = None
+    for c in (c for page in pages for c in page if isinstance(c, dict) and c.get("node_id")):
+        body = c.get("body")
+        first = qa_headline(body)
+        round_no = QA_ROUND.match(first)
+        changes = qa_asks_changes(body)
+        if not round_no or not (changes or QA_PASS.match(first, round_no.end())):
+            continue
         edited = c.get("updated_at") or c.get("created_at") or ""
-        if c.get("node_id") and edited >= after and qa_asks_changes(c.get("body")):
-            key = c["node_id"] if edited == c.get("created_at") else f"{c['node_id']}@{edited}"
-            out.append((key, c.get("html_url") or f"{slug}#{num}"))
-    return out
+        rank = (int(round_no[1]), edited, c.get("created_at") or "")
+        if latest is None or rank >= latest[0]:
+            latest = (rank, c, changes, first)
+    if latest is None or not latest[2] or latest[0][1] < after:
+        return []
+    (_, edited, _), c, _, first = latest
+    bound = QA_HEAD.search(first)
+    rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json", "headRefOid,state"], timeout=60)
+    try:
+        current = json.loads(js) if rc == 0 else {}
+    except ValueError:
+        return []
+    if not isinstance(current, dict) or current.get("state") != "OPEN":
+        return []
+    if bound and not (current.get("headRefOid") or "").lower().startswith(bound[1].lower()):
+        return []
+    key = c["node_id"] if edited == c.get("created_at") else f"{c['node_id']}@{edited}"
+    return [(key, c.get("html_url") or f"{slug}#{num}")]
 
 
 UNTIL = re.compile(r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:?\d{2})?)")
@@ -1391,8 +1422,11 @@ def pr_resume():
         if not prs:
             continue
         if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
+            first_wait = re.split(r"\.(?:\s|$)", wait_part(reason), maxsplit=1)[0]
             rounds = [(cid, url) for slug, num in prs
-                      if owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num)
+                      if not any(not (nums := re.findall(r"(?:#|/pull/)(\d+)", m[0])) or num in nums
+                                 for m in MERGE_WAIT.finditer(first_wait))
+                      and (owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num))
                       for cid, url in qa_change_rounds(slug, num, t["since"]) if f"{t['id']}:{cid}" not in qa_woken]
             if rounds:
                 links = ", ".join(url for _, url in rounds)
@@ -1823,11 +1857,10 @@ def selftest():
     calls, g = [], globals()
     old_run, body = globals()["run"], "QA round 2 \u2014 changes requested\n\nx"
     note = {"node_id": "C1", "created_at": "2026-12-22T16:22:04Z", "updated_at": "2026-12-22T19:28:25Z", "body": body, "html_url": "u"}
-    globals()["run"] = lambda *a, **k: (0, json.dumps([note, {**note, "node_id": "C2", "body": "QA round 2 \u2014 passed"},
-                                                       {**note, "node_id": "C3", "updated_at": note["created_at"]}]))
+    globals()["run"] = lambda cmd, **k: (0, json.dumps([[note, {**note, "node_id": "C3", "updated_at": note["created_at"]}]])) if cmd[1] == "api" else (0, '{"state":"OPEN"}')
     parked = dt.datetime(2026, 12, 22, 19, 20, tzinfo=dt.timezone.utc).timestamp()
     assert qa_change_rounds("o/r", 7, parked) == [("C1@2026-12-22T19:28:25Z", "u")]   # an edited verdict wakes too
-    assert [k for k, _ in qa_change_rounds("o/r", 7, 0)] == ["C1@2026-12-22T19:28:25Z", "C3"]
+    assert [k for k, _ in qa_change_rounds("o/r", 7, 0)] == ["C1@2026-12-22T19:28:25Z"]
     globals()["run"] = lambda *a, **k: (1, "")
     assert qa_change_rounds("o/r", 7, parked) == []
     globals()["run"] = old_run

@@ -13,6 +13,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - Rule 86: a shared design file is saved and split screen by screen into tickets that name its pages, redrawn mockups list their differences, small changes are defined, and QA passes only with the supplied page beside the app screenshot.
 - New skill `remove-ai-marks`: removes AI provenance marks, metadata and invisible characters from your own files, with the command-line cleaners of watermarks-remover (no service).
 - `report-issue`: a lone option such as `--list` prints the usage instead of being filed as a problem.
+- `attention`: only the latest QA verdict on the PR's current commit wakes a card, and a card that waits just for the merge sleeps through QA rounds.
+- `kanban-doctor`: a product name in a quoted PR title is no longer read as a wait on the profile of the same name.
+- Self-check: one program crashing is no longer reported as a kernel fault, and `kit-drift-ok` accepts `<path> <sha256>` for a local fix that is queued for the kit.
+- `overlay.yaml` names the `timezone` setting: without it some plugins date things in UTC.
 
 ## 2.4.0 — 2026-12-23
 

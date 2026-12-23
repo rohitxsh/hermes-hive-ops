@@ -551,6 +551,8 @@ def waited_roles(reason, who, agents, implementer=None):
     out = set()
     for m in ROLE_WAIT.finditer(reason or ""):
         w = m[1]
+        if m[0].lower().startswith("when") and w[0].isupper() and any(p.startswith(w.lower() + "-") for p in agents):
+            continue   # the product, not the profile: "PR #5 (users are told when Acme hides their post)" (23 Dec)
         if w.lower() in agents:
             out.add(w.lower())
         elif w.lower() in ("implementer", "developer"):
@@ -836,6 +838,10 @@ def selftest():
     assert waited_roles("waiting on Alex (DevOps) for the merge", "team-qa", agents) == set()
     assert waited_roles("waiting on the implementer", "team-qa", agents, "team-devops") == {"team-devops"}
     assert waited_roles("waiting on team-qa for the verdict", "team-qa", agents) == set()   # its own role
+    # a product name in a quoted PR title is not its PM profile; a real wait on that profile still counts
+    assert waited_roles("waiting on Alex for PR #5 (sellers are told when Team hides it)", "team-qa", agents | {"team"}) == set()
+    assert waited_roles("waiting on Team for #5", "team-qa", agents | {"team"}) == {"team"}
+    assert waited_roles("Resume when team answers", "team-qa", agents | {"team"}) == {"team"}
     with tempfile.TemporaryDirectory() as d:
         db = f"{d}/o.db"
         with closing(sqlite3.connect(db)) as c:

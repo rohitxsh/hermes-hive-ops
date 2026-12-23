@@ -179,6 +179,8 @@ if [ -d "$K/.git" ]; then
     [ -f "$f" ] || continue; t=${f#"$K"/tools/}; i="$HOME/agents/src/$t"
     { [ -f "$i" ] && ! cmp -s "$f" "$i"; } || continue
     grep -qxF "$t" "$HOME/agents/kit-drift-ok" 2>/dev/null && continue
+    # "<path> <sha256>": exactly this version is queued for the kit in HANDOFF.md; any further edit is reported again (23 Dec)
+    grep -qxF "$t $(sha256sum < "$i" | cut -d' ' -f1)" "$HOME/agents/kit-drift-ok" 2>/dev/null && continue
     kt=$(git -C "$K" log -1 --format=%ct -- "tools/$t"); [ -n "$kt" ] && [ "$(stat -c %Y "$i")" -gt "$kt" ] && kd="$kd $t"
   done
   [ -n "$kd" ] && p+=("kit tools changed here after the kit's last change to them:$kd (merge the fix into the kit, or add the path to ~/agents/kit-drift-ok if it is local on purpose)")
@@ -378,7 +380,8 @@ for n in $(sed -n "s/^LoadCredentialEncrypted=\([^:]*\).*/\1/p" /etc/systemd/sys
   sudo -n test -e "/etc/credstore.encrypted/$n" 2>/dev/null || p+=("credential $n is loaded by a systemd unit but /etc/credstore.encrypted/$n is missing: that service fails at its next start; re-seal it or drop it from the unit and its run script")
 done
 # kernel faults: a kswapd oops on 28 Nov left a VM degraded for 27 h (writes never reached disk, systemd hung) unnoticed
-k=$(journalctl -k -b 0 --no-pager -o short-iso 2>/dev/null | grep -E "Oops:|BUG:|general protection fault|blocked for more than|Kernel panic" | head -1 | cut -c1-140)
+# ("traps: name[pid] general protection fault" is one program crashing, e.g. a linter, not the kernel)
+k=$(journalctl -k -b 0 --no-pager -o short-iso 2>/dev/null | grep -vE "kernel: traps: [^ ]+\[[0-9]+\] " | grep -E "Oops:|BUG:|general protection fault|blocked for more than|Kernel panic" | head -1 | cut -c1-140)
 [ -n "$k" ] && p+=("kernel fault this boot: $k. The kernel may be degraded and writes may not reach disk: run sync now, then reboot gracefully soon")
 # an interrupted interactive plugin update leaves .repin-preview-* in a plugins folder, and Hermes loads it as an extra plugin
 rp=$(find "$HOME/.hermes/plugins" "$HOME"/.hermes/profiles/*/plugins -maxdepth 1 -name ".repin-preview-*" 2>/dev/null | sed "s#^$HOME#~#" | head -3 | tr "\n" " ")
