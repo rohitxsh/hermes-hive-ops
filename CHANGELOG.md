@@ -12,6 +12,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - Rule 86: a shared design file is saved and split screen by screen into tickets that name its pages, redrawn mockups list their differences, small changes are defined, and QA passes only with the supplied page beside the app screenshot.
 - New skill `remove-ai-marks`: removes AI provenance marks, metadata and invisible characters from your own files, with the command-line cleaners of watermarks-remover (no service).
+- `report-issue`: a lone option such as `--list` prints the usage instead of being filed as a problem.
 
 ## 2.4.0 — 2026-12-23
 
