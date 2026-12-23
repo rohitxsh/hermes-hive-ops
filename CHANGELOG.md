@@ -10,6 +10,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `kanban-github`: assignment changes copied to a card name the person who made them, not the assignee (GitHub lists the assignee as the actor).
 - `heavy-slot`: a check that is already waiting moves up when its card is added to `heavy-slot-first`.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
+- Rule 86: tickets name the supplied design page for each screen, redrawn mockups list their differences, and QA compares the app with the supplied frame side by side.
 
 ## 2.4.0 — 2026-12-23
 
