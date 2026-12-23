@@ -13,6 +13,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `hermes-restart-idle` no longer pauses the board while it waits for a chat turn that has already run for 15 minutes.
 - `heavy-slot --quick`: one short check may run beside a long run while at least 5 GB of memory is free.
 - `heavy-slot`: queued checks wait up to 24 hours instead of 6, and `--full` release checks may run 3 hours instead of 90 minutes.
+- Rule 15: agents stop their own checks once a verdict or a newer PR head makes them pointless.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
 - `heavy-slot --quick` puts a check of under 5 minutes ahead of every other run and stops it after 300 s; the log now has exit codes.
