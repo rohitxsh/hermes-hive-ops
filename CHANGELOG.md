@@ -10,6 +10,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `kanban-github`: assignment changes copied to a card name the person who made them, not the assignee (GitHub lists the assignee as the actor).
 - `heavy-slot`: a check that is already waiting moves up when its card is added to `heavy-slot-first`.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
+- `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
 - Rule 86: a shared design file is saved and split screen by screen into tickets that name its pages, redrawn mockups list their differences, small changes are defined, and QA passes only with the supplied page beside the app screenshot.
 - New skill `remove-ai-marks`: removes AI provenance marks, metadata and invisible characters from your own files, with the command-line cleaners of watermarks-remover (no service).
 - `report-issue`: a lone option such as `--list` prints the usage instead of being filed as a problem.

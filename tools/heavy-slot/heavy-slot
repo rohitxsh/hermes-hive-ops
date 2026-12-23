@@ -136,6 +136,10 @@ def main(argv):
     cmd = argv[1:] if argv[:1] == ["--"] else argv
     if not cmd:
         sys.exit(usage)
+    executable = shutil.which(cmd[0])
+    if executable and os.path.realpath(executable) == os.path.realpath(__file__):
+        print("heavy-slot: nested invocation would wait on itself; use one heavy-slot wrapper", file=sys.stderr)
+        return 2
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     priority = priority or first_card(os.getcwd())
     cwd = os.getcwd()
@@ -274,6 +278,8 @@ def selftest():
         assert (ok.returncode, ok.stdout) == (4, "one"), ok
         assert os.listdir(os.path.join(d, "w")) == ["repo"] and git("worktree", "list", cwd=repo).count("\n") == 0
         assert slot("sh", "-c", "exit 5").returncode == 5      # the -- may be left out
+        nested = slot("--", os.path.abspath(__file__), "--wait", "0", "--", "true")
+        assert nested.returncode == 2 and "one heavy-slot" in nested.stderr, nested
         logged = [l.rstrip("\n").split("\t") for l in open(os.path.join(d, "s3", "heavy-slot.log"))]
         assert len(logged) == 2 and all(int(l[1]) < 5 and l[3].endswith("/repo/sub") for l in logged), logged
         assert "usage" in slot("--bogus", "true").stderr
