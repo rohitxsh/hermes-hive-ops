@@ -9,6 +9,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `kanban-github`: a person's comment or close on an issue also reaches the other cards waiting on a person for that issue, and tells the agent to stop naming whoever was asked first.
 - `kanban-github`: assignment changes copied to a card name the person who made them, not the assignee (GitHub lists the assignee as the actor).
 - `heavy-slot`: a check that is already waiting moves up when its card is added to `heavy-slot-first`.
+- `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 
 ## 2.4.0 — 2026-12-23
 
