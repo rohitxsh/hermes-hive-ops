@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """heavy-slot: run a heavy test command under the VM's single heavy-test lock, in priority-then-arrival order.
 
-  heavy-slot [--priority] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]
+  heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]
   heavy-slot --status
   heavy-slot --selftest
 
 Plain `flock` wakes waiters in no particular order, so a short release-relevant check (QA's real-backend journey)
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
-in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. The default
+in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
+a check that needs under 5 minutes: it goes ahead of the long runs and is stopped after 300 s (23 Dec: checks of about
+30 s waited 35-48 min behind 20-minute prechecks). The default
 wait is 6 hours (a full precheck takes 40-60 min and queues reach five deep; 3 h dropped the tail). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
@@ -15,7 +17,8 @@ queued, and removes it afterwards (a check that refuses a used checkout failed o
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
 A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
 exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
-Every run that got the slot adds a line to ~/.local/state/heavy-slot.log: end time, seconds waited, seconds run, folder.
+Every run that got the slot adds a line to ~/.local/state/heavy-slot.log: end time, seconds waited, seconds run, folder,
+exit code.
 """
 import signal
 import fcntl
@@ -61,6 +64,7 @@ def tickets():
     return live
 
 
+QUICK = int(os.environ.get("HEAVY_SLOT_QUICK") or 300)   # seconds a --quick run may take
 FIRST = os.environ.get("HEAVY_SLOT_FIRST") or os.path.expanduser("~/agents/heavy-slot-first")
 
 
@@ -116,11 +120,14 @@ def main(argv):
         for prio, arrived, pid, _ in tickets():
             print(f"{'priority' if prio == 0 else 'normal'} pid={pid} waiting {time.time() - arrived / 1e9:.0f}s")
         return 0
-    usage = "usage: heavy-slot [--priority] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
+    usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
     priority, fresh, wait, max_run = False, None, 21600, 5400  # 6 h wait (20 Dec): queues reached five 40-60-min prechecks; 3 h dropped the tail
     while argv and argv[0].startswith("--") and argv[0] != "--":
         if argv[0] == "--priority":
             priority = True
+            argv = argv[1:]
+        elif argv[0] == "--quick":
+            priority, max_run = True, QUICK
             argv = argv[1:]
         elif argv[0] == "--fresh":
             fresh = pin_commit()
@@ -148,18 +155,19 @@ def main(argv):
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
         return 75
-    got = time.time()
+    got, code = time.time(), "stopped"
     try:
-        return run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
+        code = run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
+        return code
     finally:
         os.close(fd)
-        log_run(queued, got, cwd)
+        log_run(queued, got, cwd, code)
 
 
-def log_run(queued, got, cwd):
+def log_run(queued, got, cwd, code):
     try:
         with open(os.path.join(STATE, "heavy-slot.log"), "a") as f:
-            f.write(f"{time.strftime('%F %T')}\t{got - queued:.0f}\t{time.time() - got:.0f}\t{cwd}\n")
+            f.write(f"{time.strftime('%F %T')}\t{got - queued:.0f}\t{time.time() - got:.0f}\t{cwd}\t{code}\n")
     except OSError as e:   # a full disk must not change the check's result
         print(f"heavy-slot: run not logged: {e}", file=sys.stderr)
 
@@ -281,7 +289,10 @@ def selftest():
         nested = slot("--", os.path.abspath(__file__), "--wait", "0", "--", "true")
         assert nested.returncode == 2 and "one heavy-slot" in nested.stderr, nested
         logged = [l.rstrip("\n").split("\t") for l in open(os.path.join(d, "s3", "heavy-slot.log"))]
-        assert len(logged) == 2 and all(int(l[1]) < 5 and l[3].endswith("/repo/sub") for l in logged), logged
+        assert len(logged) == 2 and all(int(l[1]) < 5 and l[3].endswith("/repo/sub") for l in logged) and [l[4] for l in logged] == ["4", "5"], logged
+        quick = subprocess.run([sys.executable, os.path.abspath(__file__), "--quick", "--", "sleep", "30"], capture_output=True,
+                               env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s4"), HEAVY_SLOT_QUICK="1"))
+        assert quick.returncode == 124, quick                 # --quick is capped
         assert "usage" in slot("--bogus", "true").stderr
         open(os.path.join(repo, "sub", "f"), "w").write("two")
         assert "uncommitted" in slot("--fresh", "--", "true").stderr

@@ -22,6 +22,7 @@ The assistant's "issue handler" job works the alerts: `issues pending` lists the
 except that an acknowledged, still-current cron self-check waits for a successful check or a new failed run.
 Handled outcomes live in assistant-handled.json, a file this digest never writes, so the two can't overwrite each other.
 """
+import contextlib
 import datetime
 import glob
 import hashlib
@@ -29,8 +30,10 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -158,6 +161,31 @@ def due_events(now, path=HANDOFF):
                    f"due {m.group(1)} (HANDOFF.md): {m.group(2)}", now)
 
 
+def reported_at(report, now):
+    try:
+        return min(now, datetime.datetime.fromisoformat(report["time"]).timestamp())
+    except (KeyError, TypeError, ValueError):
+        return now
+
+
+BOARD = os.path.join(HERMES_DIR, "kanban.db")
+
+
+def already_resumed(text, since, board=BOARD):
+    """True for a report "admin: unblock t_X ..." whose card is no longer parked, or was unblocked after the report:
+    nothing is left to do (33 of 72 such reports on one VM, 20-23 Dec, each cost the issue handler a model run)."""
+    m = re.match(r"\s*admin: ?unblock (t_[0-9a-f]{8})\b", text)
+    if not m or not os.path.exists(board):
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{board}?mode=ro", uri=True, timeout=5)) as db:
+            row = db.execute("SELECT status, EXISTS(SELECT 1 FROM task_events WHERE task_id = tasks.id AND kind = 'unblocked' "
+                             "AND created_at >= ?) FROM tasks WHERE id = ?", (int(since), m[1])).fetchone()
+    except sqlite3.Error:
+        return False   # unreadable board: the handler looks
+    return bool(row and (row[1] or row[0] in ("ready", "running", "done", "archived")))
+
+
 def collect(state, now, jobs):
     """Yield (key, level, source, profile, message, when) for everything seen since the last run."""
     offsets = state.setdefault("offsets", {})
@@ -180,7 +208,7 @@ def collect(state, now, jobs):
             r = json.loads(line)
         except ValueError:
             continue
-        yield f"REPORTED|{r.get('profile')}|{normalize(r.get('text', ''))}", "REPORTED", "report-issue", r.get("profile", "?"), r.get("text", ""), now
+        yield f"REPORTED|{r.get('profile')}|{normalize(r.get('text', ''))}", "REPORTED", "report-issue", r.get("profile", "?"), r.get("text", ""), reported_at(r, now)
     script = health_script()
     if script and now - state.get("health_at", 0) >= HEALTH_EVERY:
         state["health_at"] = now
@@ -262,7 +290,10 @@ def auto_resolve(issues, state, now, jobs):
         elif r["level"] == "CHECK":
             if health_ran and key not in state.get("health_keys", []):
                 why = "self-check passes"
-        elif r["level"] != "REPORTED" and now - r["last"] > QUIET:
+        elif r["level"] == "REPORTED":
+            if already_resumed(r.get("sample", ""), r["last"]):
+                why = "the card has already resumed"
+        elif now - r["last"] > QUIET:
             why = f"quiet for {QUIET // 3600} h (not verified fixed)"   # silence is not proof of a repair
         if why:
             r.pop("transient_cron_run", None)
@@ -648,6 +679,17 @@ def selftest():
     update(s, [rep], known, now, False)
     update(s, [], known, now + 3 * 86400, False)
     assert not s["issues"]["REPORTED|tools|x"].get("resolved_at")      # reported issues close only by hand
+    with tempfile.TemporaryDirectory() as d:                             # an unblock request for a card that moved on is moot
+        board = os.path.join(d, "kanban.db")
+        with contextlib.closing(sqlite3.connect(board)) as db:
+            db.executescript("CREATE TABLE tasks(id, status); CREATE TABLE task_events(task_id, kind, created_at);"
+                             "INSERT INTO tasks VALUES('t_aaaa1111','scheduled'),('t_bbbb2222','running');"
+                             "INSERT INTO task_events VALUES('t_aaaa1111','unblocked',100);")
+        ask = "admin: unblock t_aaaa1111 - PR merged"
+        assert already_resumed(ask, 90, board) and not already_resumed(ask, 110, board)
+        assert already_resumed("admin: unblock t_bbbb2222 now", 110, board)
+        assert not already_resumed("admin: unblock t_cccc3333", 1, board)
+        assert not already_resumed("search broke on t_bbbb2222", 1, board) and not already_resumed(ask, 90, d + "/none")
     # pending: open alerts the assistant hasn't handled since they (re)opened; warnings and known ones never
     rid = s["issues"]["REPORTED|tools|x"]["id"]
     assert any(line.startswith(rid + " | REPORTED | tools | ") for line in pending(s, {}))
@@ -681,7 +723,6 @@ def selftest():
         if os.path.exists(tmp):
             os.unlink(tmp)
     # dated HANDOFF lines become an issue on their date, not before; other lines are ignored
-    import tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
         f.write("# Open items\n- due 2026-12-01: enable the thing, then delete this line\n"
                 "- due 2026-11-15: remove the guard\n- not dated\n  - due 2026-11-01: nested is fine\n")

@@ -11,6 +11,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot`: a check that is already waiting moves up when its card is added to `heavy-slot-first`.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
+- `heavy-slot --quick` puts a check of under 5 minutes ahead of the long runs and stops it after 300 s; the log now has exit codes.
+- `coding-run --heavy` does not wrap a command that already uses `heavy-slot`.
+- The issue digest closes "admin: unblock" requests by itself when the card has already resumed.
 - `update-hermes.sh` no longer pins `edge-tts` 7.3.1: the version Hermes installs works.
 - Rule 86: a shared design file is saved and split screen by screen into tickets that name its pages, redrawn mockups list their differences, small changes are defined, and QA passes only with the supplied page beside the app screenshot.
 - New skill `remove-ai-marks`: removes AI provenance marks, metadata and invisible characters from your own files, with the command-line cleaners of watermarks-remover (no service).
