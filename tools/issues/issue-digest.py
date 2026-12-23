@@ -432,6 +432,9 @@ def pending(state, handled):
         h = handled.get(r.get("id"))
         if h and h.get("reopened", 0) >= r.get("reopened", 0):
             continue
+        # attention answers most wake requests within 5 minutes without a model; what is left comes here
+        if "admin: unblock t_" in str(r.get("sample")) and time.time() - r.get("last", 0) < 420:
+            continue
         out.append(f"{r.get('id')} | {r['level']} | {', '.join(sorted(r['profiles']))} | {key.split('|', 1)[-1][:300]}")
     return out
 
