@@ -271,6 +271,7 @@ done
 # command copies: a tool copied (not linked) into ~/.local/bin keeps old code when only ~/agents/src is updated
 for b in "$HOME"/.local/bin/*; do
   [ -f "$b" ] && [ ! -L "$b" ] || continue
+  case "$b" in *.bak-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) continue ;; esac   # dated rollback copies
   for s in "$HOME"/agents/src/*/"$(basename "$b")"; do
     [ -f "$s" ] && ! cmp -s "$b" "$s" && p+=("command ~/.local/bin/$(basename "$b") differs from ~/${s#"$HOME"/}: diff them; if the copy has a fix the source lacks, put it in the source first; then replace the copy with a link: ln -sf the source over it, never a fresh copy")
   done
