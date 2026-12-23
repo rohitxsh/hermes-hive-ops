@@ -15,6 +15,7 @@ queued, and removes it afterwards (a check that refuses a used checkout failed o
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
 A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
 exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
+Every run that got the slot adds a line to ~/.local/state/heavy-slot.log: end time, seconds waited, seconds run, folder.
 """
 import signal
 import fcntl
@@ -138,14 +139,25 @@ def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     priority = priority or first_card(os.getcwd())
     cwd = os.getcwd()
+    queued = time.time()
     fd = acquire(priority, wait, promoted=lambda: first_card(cwd))   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
         return 75
+    got = time.time()
     try:
         return run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
     finally:
         os.close(fd)
+        log_run(queued, got, cwd)
+
+
+def log_run(queued, got, cwd):
+    try:
+        with open(os.path.join(STATE, "heavy-slot.log"), "a") as f:
+            f.write(f"{time.strftime('%F %T')}\t{got - queued:.0f}\t{time.time() - got:.0f}\t{cwd}\n")
+    except OSError as e:   # a full disk must not change the check's result
+        print(f"heavy-slot: run not logged: {e}", file=sys.stderr)
 
 
 def git(*args, cwd=None):
@@ -262,6 +274,8 @@ def selftest():
         assert (ok.returncode, ok.stdout) == (4, "one"), ok
         assert os.listdir(os.path.join(d, "w")) == ["repo"] and git("worktree", "list", cwd=repo).count("\n") == 0
         assert slot("sh", "-c", "exit 5").returncode == 5      # the -- may be left out
+        logged = [l.rstrip("\n").split("\t") for l in open(os.path.join(d, "s3", "heavy-slot.log"))]
+        assert len(logged) == 2 and all(int(l[1]) < 5 and l[3].endswith("/repo/sub") for l in logged), logged
         assert "usage" in slot("--bogus", "true").stderr
         open(os.path.join(repo, "sub", "f"), "w").write("two")
         assert "uncommitted" in slot("--fresh", "--", "true").stderr
