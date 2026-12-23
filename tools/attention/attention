@@ -9,6 +9,7 @@
   waiting-on-me [--all]      what waits on a person in the caller's area: its own profile and its project team
                              (acme with acme-dev, ...); the admin profile, or --all, sees every agent on this VM.
                              Includes open issues assigned to github_owner in configured waiting_issue_repos.
+  attention asks [DAYS]      questions agents put to named people in the last DAYS (default 7) and how long each waited
   follow-up add --due DATE [--by PROFILE] TEXT | close ID [NOTE] | list
   renewals add --date DATE NAME [--note TEXT] | remove NAME | list
   attention pr-resume        scheduled every few minutes: unblocks a blocked Kanban card whose GitHub PR (full URL in the
@@ -26,7 +27,8 @@
                              handoff on it names the PR; when no card does, the naming cards except merge waits and a
                              QA-held card), and not while the PR's checks still run (it is sent once they finish); a merge
                              wakes them all. A parked card naming a detached run (`claude-runs/<name>` or the bare name)
-                             wakes once that run's .status leaves RUNNING/QUEUED, or its .json is complete and newer than the park
+                             wakes when a teammate files `admin: unblock <card> <what cleared it>` (not past a person
+                             or a hold), and once that run's .status leaves RUNNING/QUEUED, or its .json is complete and newer than the park
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
@@ -1146,6 +1148,74 @@ def finished_procs(reason, who, root=None):
     return out
 
 
+WAKE_ASK = re.compile(r"\s*admin: ?unblock (t_[0-9a-f]{8})\b[\s:.,\u2014-]*(.*)", re.S)
+WAKE_LATER = re.compile(r"(?:when|once|after|until)\b", re.I)      # the wait is not over yet
+HELD = re.compile(r"\bAsk:|\bhold\b|\bheld\b|\bdeferred\b|\bno automatic wake\b", re.I)
+PERSON_NAMED = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Engineer|Architect|Growth|Independent|Claude|Codex|Hermes|"
+                          r"Git|Actions|Supabase)\w*\b)[A-Z][a-z]+\b")
+
+
+def wake_asks(path=None):
+    """{card: (profile, what cleared the wait, time)}: each card's newest `admin: unblock` report from another agent."""
+    out = {}
+    try:
+        with open(path or f"{H}/agents/issues/reported.jsonl", encoding="utf-8") as f:
+            lines = f.readlines()[-200:]
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            r = json.loads(line)
+            m = WAKE_ASK.match(r["text"])
+            at = dt.datetime.fromisoformat(r["time"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if m and m[2].strip() and not WAKE_LATER.match(m[2]):
+            out[m[1]] = (str(r.get("profile") or ""), m[2].strip(), at)
+    return out
+
+
+def asked_wake(t, asks):
+    """The request that may wake this park without the assistant: made after it parked, by an agent of the same team, and
+    the park waits on no named person and no hold (those stay with the assistant). 89 such requests in one week each cost
+    a model run and about 5 minutes (23 Dec). The woken agent checks the claim itself and parks again if it is wrong."""
+    who, why, at = asks.get(t["id"], ("", "", 0))
+    reason = t["reason"] or ""
+    if (t["status"] != "scheduled" or at <= (t["since"] or 0) or who == "default" or not in_scope(t["who"], who)
+            or HELD.search(reason) or PERSON_NAMED.search(reason)):
+        return None
+    return who, why
+
+
+def person_asks(conn, days=7):
+    """[(asked at, card, profile, hours until it moved or None, question)] put to a named person, once per card and
+    question: the weekly review reads it for questions an agent should have settled."""
+    out, seen = [], set()
+    for tid, who, payload, at in conn.execute(
+            "select e.task_id, t.assignee, e.payload, e.created_at from task_events e join tasks t on t.id = e.task_id "
+            "where e.kind in ('scheduled', 'blocked') and e.created_at > ? order by e.id", (NOW.timestamp() - days * 86400,)):
+        try:
+            reason = re.sub(r"\s+", " ", (json.loads(payload or "{}") or {}).get("reason") or "")
+        except ValueError:
+            continue
+        m = PERSON_NAMED.search(wait_part(reason))
+        if not m or (tid, m[0].lower()) in seen:
+            continue
+        seen.add((tid, m[0].lower()))
+        moved = conn.execute("select min(created_at) from task_events where task_id = ? and created_at >= ? and kind in "
+                             "('unblocked', 'completed', 'archived')", (tid, at)).fetchone()[0]
+        out.append((at, tid, who, moved and (moved - at) / 3600, clip(reason[m.start():], 260)))
+    return out
+
+
+def asks_cmd(args):
+    db = f"{H}/.hermes/kanban.db"
+    rows = person_asks(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10), int(args[0]) if args else 7)
+    for at, tid, who, hours, text in rows:
+        print(f"{dt.datetime.fromtimestamp(at):%d %b} {tid} {who} | {'open' if hours is None else f'{hours:.1f} h'} | {text}")
+    print(f"{len(rows)} questions to people")
+
+
 def newer_focus_hold(conn, task, author):
     """Respect the configured PM's latest explicit hold/release after this park.
 
@@ -1317,6 +1387,7 @@ def pr_resume():
         # only the PR the wait names (reason or title): a PR merely mentioned in the body or comments woke unrelated cards
         t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], repo)
     pages_wait = load("config.json", {}).get("private_pages_event_wait")
+    asks = wake_asks()
     for t in waiting:
         if (done.get(t["id"]) == t["since"] or (t["reason"] or "").startswith("FOCUS HOLD")
                 or newer_focus_hold(c, t, load("config.json", {}).get("pm_author", "pm"))):
@@ -1333,6 +1404,16 @@ def pr_resume():
                             done[t["id"]] = t["since"]
                             active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
                             print(f"🏁 {t['id']} ({t['who']}) resumed: {outcome}")
+            continue
+        ask = asked_wake(t, asks)
+        if ask:
+            if not model_wake_ok(t, limits, active):
+                continue
+            rc, out = resume_card(t, f"{ask[0]} says the wait is over: {clip(ask[1], 600)} Check that, then carry on.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🤝 {t['id']} ({t['who']}) resumed: asked by {ask[0]}")
             continue
         due = until_due(t["reason"])
         if due and used.get(t["id"]) != f"until {due}":
@@ -1939,6 +2020,34 @@ def selftest():
               "claude-mythos-5-2 with its Fable limit", lo)
     assert qb("Waiting for the previously reported Mythos usage reset to finish the comparisons. SCHEDULED_UNTIL=2099-01-01T00:00:00Z", lo)
     assert not qb("Mythos reviewed it. Still waiting on Alex for restricting the environments; weekly limit noted", lo)
+    # an agent's wake request wakes a teammate's parked card, but never past a person, a hold or a condition
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        for card, prof, why in (("t_aaaaaaaa", "team-qa", "\u2014 PR merged"), ("t_bbbbbbbb", "team-qa", "when PR #2 is green")):
+            fh.write(json.dumps({"time": "2026-12-23T10:00:00+05:30", "profile": prof, "text": f"admin: unblock {card} {why}"}) + "\n")
+        fh.write("not json\n")
+    asks = wake_asks(fh.name)
+    os.unlink(fh.name)
+    assert list(asks) == ["t_aaaaaaaa"] and asks["t_aaaaaaaa"][1] == "PR merged", asks
+    at = asks["t_aaaaaaaa"][2]
+    card = lambda reason, since=at - 60, who="team-dev", status="scheduled": {"id": "t_aaaaaaaa", "who": who, "since": since,
+                                                                             "reason": reason, "status": status}
+    for ok in ("Waiting for Engineering's baseline PR", "Waiting for the DevOps recovery receipt", "waiting on QA round 2"):
+        assert asked_wake(card(ok), asks) == ("team-qa", "PR merged"), ok
+    for no in ("waiting on Sam for approval of PR #5", "Runs done; also waiting on Sam for the key", "GO-LIVE hold: resume later",
+               "waiting on the team. Ask: which one?"):
+        assert asked_wake(card(no), asks) is None, no
+    ac = sqlite3.connect(":memory:")
+    ac.executescript("create table tasks(id, assignee); create table task_events(id integer primary key, task_id, kind, payload, created_at);"
+                     "insert into tasks values ('t_1', 'team-dev'), ('t_2', 'team-qa');")
+    ago = int(NOW.timestamp()) - 7200
+    for row in (("t_1", "scheduled", '{"reason": "waiting on Sam for the scope. Ask: ok?"}', ago), ("t_1", "unblocked", "{}", ago + 3600),
+                ("t_1", "scheduled", '{"reason": "waiting on Sam for the scope again"}', ago + 3700),
+                ("t_2", "scheduled", '{"reason": "Waiting for Engineering to push"}', ago)):
+        ac.execute("insert into task_events(task_id, kind, payload, created_at) values (?, ?, ?, ?)", row)
+    assert [(a[1], a[3]) for a in person_asks(ac)] == [("t_1", 1.0)]
+    assert asked_wake(card("Waiting for QA", since=at + 1), asks) is None             # parked again after the request
+    assert asked_wake(card("Waiting for QA", who="other-dev"), asks) is None and asked_wake(card("x", status="blocked"), asks) is None
     print("selftest ok")
 
 
@@ -1952,6 +2061,8 @@ if __name__ == "__main__":
         followup(args[1:] if args[:1] == ["follow-up"] else args)
     elif name == "renewals" or args[:1] == ["renewals"]:
         renewal_cmd(args[1:] if args[:1] == ["renewals"] else args)
+    elif args[:1] == ["asks"]:
+        asks_cmd(args[1:])
     elif args[:1] == ["check"]:
         check()
     elif args[:1] == ["pr-resume"]:

@@ -11,6 +11,13 @@ profiles: @team @coding
   - Detached run: `~/.local/state/claude-runs/<name>.status` plus `SCHEDULED_UNTIL` at least 4 h later.
   - Woken by anything but your event: re-park in the same turn. Never `sleep` over ~30 s.
 - Asked what is waiting on someone (their tasks, to-do list, "what's pending on me"): answer from the live list (`inbox show <key>`, else `pending-human`) and link their inbox post; never from memory, briefs or an earlier reply (21 Dec: a founder got a 6-week-old list).
+- Never ask a person about these; decide, note it in one line on the card and carry on:
+  - tests on throwaway local stacks, emulators or synthetic accounts, and which test target, fixture, branch or tool to use;
+  - work needed to meet the acceptance criteria or to repair what your own change breaks, even in files the ticket doesn't name;
+  - re-running a run that failed on the runner, emulator or network, or one extra normal-size test run the card needs;
+  - branch updates, conflicts, PR state, labels, work order, file overlap with another PR;
+  - anything you can read yourself, and implementation choices users won't notice.
+  Unsure? Ask a teammate with `consult`: technical → architect, scope or priority → PM; this machine or its tools → `report-issue`. A person is for product behaviour or design no record settles, money, production, secrets and sign-ins, security settings, company or legal facts, real data loss, and approvals your rules name.
 - Before parking on a person: do every step you can and ask only for what no agent can do (a workflow-file push, credentials, secrets, payments, sign-ins, decisions); look for a recorded decision that already answers it; for a PR approval, read the PR's reviews (any team human's approval on that head counts). Code, tests, scripts and config never wait on a person just because they own them. Items outside the work's requirements aren't blockers.
 - Estimates come from `~/agents/estimation.md`: median (likely) and p80 (worst) agent time per role, plus QA rounds, plus 20%; human steps listed, untimed. Post the range, critical path, human steps and biggest risk when work starts (PM: kickoff and issue; implementer: the card's issue); update once if it moves over half a day.
 - "Closes #N" only when merging this PR alone delivers the whole issue, else "Refs #N" and close the issue once it is live or accepted. No closing word (close, fix, resolve and forms) before any other #N: write "see #N". Before merging, check `gh pr view <n> --json closingIssuesReferences`.
