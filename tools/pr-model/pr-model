@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""pr-model (2026-12-24): every pull request says which model, at which effort, wrote it. No model calls.
+
+  pr-model OWNER/REPO [...] [--dry-run]   add or update the line `Built by: <model> (<effort>)[, ...]` in the descriptions
+                             of the last 100 PRs, any state. Run it from cron; --dry-run also lists PRs with no record.
+  pr-model --selftest
+
+The line comes from records, not from the agent's memory, first match wins:
+  1. the coding runs (~/.local/state/claude-runs/*.spec) made in a checkout of the PR's branch, oldest first; review,
+     diagnosis and QA runs don't count;
+  2. the Kanban worker whose workspace holds the branch: its profile's model and effort (the agent wrote it itself);
+  3. a model and effort the description already names in its `Run:` line.
+With none of these the PR stays as it is. Branches of finished runs are remembered in
+~/agents/pr-model/runs.json, because workspaces are deleted when their card closes. A line already there is only extended."""
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+
+H = os.path.expanduser("~")
+RUNS, STATE = f"{H}/.local/state/claude-runs", f"{H}/agents/pr-model/runs.json"
+SPACES = f"{H}/.hermes/kanban/workspaces"
+NOT_BUILD = re.compile(r"review|confirm|(?<!p)recheck|diagnos|audit|verif|(?:^|[-_])qa[-_]pr", re.I)
+LINE = re.compile(r"^Built by: (.*?)[ \t]*\r?$", re.M)
+FOOTER = "<!-- codesmith:footer -->"
+RUN_LINE = re.compile(r"^\W*Run:.*?((?:gpt|claude)-[\w.-]*\w)[^\w\n]+(?:at |effort )?(minimal|low|medium|high|xhigh|max)\b", re.M | re.I)
+
+
+def branch_of(path):
+    r = subprocess.run(["git", "-C", path, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True, text=True)
+    b = r.stdout.strip()
+    return "" if b in ("main", "master") else b
+
+
+def assignees():
+    try:
+        with sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True, timeout=10) as c:
+            return {i: (a or "", m or "") for i, a, m in c.execute("select id, assignee, model_override from tasks")}
+    except sqlite3.Error:
+        return {}
+
+
+def card(path, cards):
+    m = re.search(r"/workspaces/(t_[0-9a-f]{8})(?:/|$)", path)
+    return cards.get(m[1], ("", "")) if m else ("", "")
+
+
+def build_runs(state, cards, runs=RUNS):
+    """{branch: ["model (effort)", ...]} oldest run first; remembers each run's branch in `state`."""
+    out = {}
+    for f in sorted(glob.glob(f"{runs}/*.spec"), key=os.path.getmtime):
+        name = os.path.basename(f)[:-5]
+        key = f"{name}@{int(os.path.getmtime(f))}"
+        if key not in state:
+            try:
+                s = json.load(open(f))
+            except ValueError:
+                continue
+            if (s.get("engine") not in ("claude", "codex") or not s.get("model") or NOT_BUILD.search(name)
+                    or card(s["cwd"], cards)[0].endswith("-qa") or not os.path.isdir(s["cwd"])):
+                continue
+            state[key] = [branch_of(s["cwd"]), f"{s['model']} ({s.get('effort') or 'default effort'})"]
+    for key, (branch, who) in sorted(state.items(), key=lambda kv: int(kv[0].rsplit("@", 1)[1])):
+        if branch and who not in out.setdefault(branch, []):
+            out[branch].append(who)
+    return out
+
+
+def worker_branches(cards):
+    """{branch: "model (effort)"} for branches checked out in an open Kanban workspace, from the worker's own config."""
+    import yaml
+    out = {}
+    for git in glob.glob(f"{SPACES}/t_*/.git") + glob.glob(f"{SPACES}/t_*/*/.git"):
+        path = os.path.dirname(git)
+        who, override = card(path, cards)
+        if not who or who.endswith("-qa"):
+            continue
+        try:
+            conf = yaml.safe_load(open(f"{H}/.hermes/profiles/{who}/config.yaml")) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        model = override or (conf.get("model") or {}).get("default")
+        branch = branch_of(path)
+        if branch and model:
+            out[branch] = f"{model.split('/')[-1]} ({(conf.get('agent') or {}).get('reasoning_effort') or 'default effort'})"
+    return out
+
+
+def new_body(body, found):
+    """The description with its `Built by:` line; None when nothing changes. Entries already there are kept, first."""
+    old = LINE.search(body)
+    have = [x.strip() for x in old[1].split(", ") if x.strip()] if old else []
+    line = "Built by: " + ", ".join(have + [x for x in found if x not in have])
+    if old:
+        return None if line == old[0].strip() else body[:old.start()] + line + body[old.end():]
+    head, foot, rest = body.partition(FOOTER)
+    return f"{head.rstrip()}\n\n{line}\n" + (f"\n{foot}{rest}" if foot else "")
+
+
+def gh(*args, **kw):
+    r = subprocess.run([f"{H}/.local/bin/gh", *args], capture_output=True, text=True, timeout=90, **kw)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:200])
+    return r.stdout
+
+
+def main(args):
+    dry = "--dry-run" in args
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    cards = assignees()
+    runs = build_runs(state, cards)
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(state, f, indent=0)
+    os.replace(STATE + ".tmp", STATE)
+    workers, failed = worker_branches(cards), False
+    for repo in (a for a in args if not a.startswith("--")):
+        try:
+            prs = json.loads(gh("pr", "list", "-R", repo, "--state", "all", "--limit", "100",
+                                "--json", "number,body,headRefName,author"))
+            unknown = []
+            for p in prs:
+                if p["author"].get("is_bot") or p["headRefName"].startswith("dependabot/"):
+                    continue
+                body, branch = p["body"] or "", p["headRefName"]
+                said = RUN_LINE.search(body)
+                found = runs.get(branch) or ([] if LINE.search(body) else [workers[branch]] if branch in workers
+                                             else [f"{said[1]} ({said[2].lower()})"] if said else None)
+                if found is None:
+                    unknown.append(f"#{p['number']}")
+                    continue
+                body = new_body(body, found) if found else None
+                if body is None:
+                    continue
+                if dry:
+                    print(f"would set {repo}#{p['number']} {LINE.search(body)[0].strip()}")
+                else:
+                    gh("api", "-X", "PATCH", f"repos/{repo}/pulls/{p['number']}", "--input", "-", "--silent",
+                       input=json.dumps({"body": body}))
+            if unknown and dry:
+                print(f"{repo}: no record for {' '.join(unknown)}")
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            failed = True
+            print(f"pr-model: {repo}: {e}", file=sys.stderr)
+    return failed
+
+
+def selftest():
+    import tempfile
+    b = new_body("Summary\n\nCloses #1", ["gpt-6.2-sol (high)"])
+    assert b == "Summary\n\nCloses #1\n\nBuilt by: gpt-6.2-sol (high)\n" and new_body(b, ["gpt-6.2-sol (high)"]) is None
+    assert LINE.search(new_body(b, ["claude-opus-5-6 (xhigh)"]))[1] == "gpt-6.2-sol (high), claude-opus-5-6 (xhigh)"
+    assert new_body(f"S\n\n{FOOTER}\nx", ["m (low)"]) == f"S\n\nBuilt by: m (low)\n\n{FOOTER}\nx"
+    assert new_body("S\r\n\r\nBuilt by: m (low)\r\n", ["m (low)"]) is None
+    assert RUN_LINE.search("Run: complex \u2014 RLS policy change, gpt-6.2-sol xhigh").groups() == ("gpt-6.2-sol", "xhigh")
+    assert RUN_LINE.search("Run: standard - docs, claude-opus-5-6 high")[1] == "claude-opus-5-6"
+    assert not RUN_LINE.search("Run: complex \u2014 session code, gpt-6.2-sol.\nhigh risk")
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run(["git", "init", "-q", "-b", "feat", f"{d}/repo"], check=True)
+        for i, (name, model, effort) in enumerate((("a-precheck", "m1", "high"), ("a-r2", "m2", None), ("a-review", "m3", "high"))):
+            with open(f"{d}/{name}.spec", "w") as f:
+                json.dump({"engine": "codex", "cwd": f"{d}/repo", "model": model, "effort": effort}, f)
+            os.utime(f"{d}/{name}.spec", (100 + i, 100 + i))
+        state = {}
+        want = {"feat": ["m1 (high)", "m2 (default effort)"]}
+        assert build_runs(state, {}, d) == want
+        subprocess.run(["rm", "-r", f"{d}/repo"], check=True)
+        assert build_runs(state, {}, d) == want, "a run's branch is remembered after its checkout is gone"
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+    elif len(sys.argv) < 2:
+        print(__doc__)
+    else:
+        sys.exit(main(sys.argv[1:]))
