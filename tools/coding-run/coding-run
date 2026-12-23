@@ -133,7 +133,8 @@ def execute(name):
     p = paths(name)
     spec = json.load(open(p["spec"]))
     cmd = command(spec, p)
-    if spec.get("heavy") and shutil.which("heavy-slot", path=PATH):
+    # a command that already goes through heavy-slot is not wrapped again (it waited on itself for 40 min, 23 Dec)
+    if spec.get("heavy") and os.path.basename(cmd[0]) != "heavy-slot" and shutil.which("heavy-slot", path=PATH):
         cmd = ["heavy-slot", "--"] + cmd
     out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
     env = dict(os.environ, PATH=PATH)
