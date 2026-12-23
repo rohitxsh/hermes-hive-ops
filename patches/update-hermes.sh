@@ -65,7 +65,6 @@ import sys, re
 def load(p): return {re.split(r"[=@ ]", l, 1)[0].lower().replace("_", "-"): l.strip() for l in open(p) if l.strip() and not l.startswith("#")}
 b, a = load(sys.argv[1]), load(sys.argv[2])
 out = [v for k, v in b.items() if k not in a and "==" in v]
-if b.get("edge-tts", "").endswith("==7.3.1") and a.get("edge-tts") and a["edge-tts"] != b["edge-tts"]: out.append("edge-tts==7.3.1")
 print(" ".join(out))
 PY
 )
