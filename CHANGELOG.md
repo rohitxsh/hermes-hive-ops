@@ -12,6 +12,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
 - `heavy-slot --quick` puts a check of under 5 minutes ahead of every other run and stops it after 300 s; the log now has exit codes.
+- `heavy-slot --fresh`: a queued run steps aside when a newer run of the same check from the same checkout is waiting.
 - `coding-run --heavy` does not wrap a command that already uses `heavy-slot`.
 - Rule 86: only designs and requirements shared in the project's chat, or recorded in its tickets and documents, are a source.
 - Self-check: reports a failing `github-activity` feed until its next successful poll.

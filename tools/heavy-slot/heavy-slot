@@ -14,7 +14,8 @@ wait is 6 hours (a full precheck takes 40-60 min and queues reach five deep; 3 h
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
 queued, and removes it afterwards (a check that refuses a used checkout failed only after hours in the queue, 23 Dec);
-uncommitted changes are refused before queueing. Exits 75 when the wait runs out (nothing ran), else the command's exit code.
+uncommitted changes are refused before queueing. Exits 75 when the wait runs out or a newer --fresh run of the same
+command from the same checkout is queued (nothing ran), else the command's exit code.
 A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
 exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
 Every run that got the slot adds a line to ~/.local/state/heavy-slot.log: end time, seconds waited, seconds run, folder,
@@ -79,7 +80,7 @@ def first_card(cwd, path=FIRST):
     return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
 
 
-def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False):
+def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note=""):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
     while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
     A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
@@ -88,7 +89,8 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
     pid = pid or os.getpid()
     name = f"{0 if priority else 1}-{time.time_ns() // (1000 if quick else 1)}-{pid}"
     path = os.path.join(QUEUE, name)
-    open(path, "w").close()
+    with open(path, "w") as fh:
+        fh.write(note)
     deadline = time.monotonic() + wait
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -113,6 +115,18 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
             os.unlink(path)
         except FileNotFoundError:
             pass
+
+
+def superseded(note):
+    """True when another live ticket waits to run the same command in the same checkout (a newer commit, 23 Dec: a
+    40-minute precheck of a replaced commit ran while the current one waited behind it)."""
+    for t in tickets():
+        try:
+            if note and open(os.path.join(QUEUE, t[3])).read() == note:
+                return True
+        except FileNotFoundError:
+            pass
+    return False
 
 
 def main(argv):
@@ -154,9 +168,14 @@ def main(argv):
     priority = priority or first_card(os.getcwd())
     cwd = os.getcwd()
     queued = time.time()
-    fd = acquire(priority, wait, promoted=lambda: first_card(cwd), quick=quick)   # a card listed after it queued still moves up
+    note = f"{fresh[0]}\n{cmd}" if fresh else ""
+    fd = acquire(priority, wait, promoted=lambda: first_card(cwd), quick=quick, note=note)   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
+        return 75
+    if superseded(note):
+        os.close(fd)
+        print("heavy-slot: a newer run of this command from this checkout is queued; nothing ran", file=sys.stderr)
         return 75
     got, code = time.time(), "stopped"
     try:
@@ -289,6 +308,12 @@ def selftest():
         ok = slot("--fresh", "--", "sh", "-c", "cat f; test ! -e leftover || exit 9; exit 4")
         assert (ok.returncode, ok.stdout) == (4, "one"), ok
         assert os.listdir(os.path.join(d, "w")) == ["repo"] and git("worktree", "list", cwd=repo).count("\n") == 0
+        QUEUE = os.path.join(d, "s3", "heavy-slot-queue")      # a newer --fresh run of the same check wins
+        later = os.path.join(QUEUE, f"1-{time.time_ns() + 10**15}-{os.getpid()}")
+        with open(later, "w") as fh:
+            fh.write(f"{git('rev-parse', '--show-toplevel', cwd=repo).strip()}\n{['sh', '-c', 'exit 6']}")
+        assert slot("--fresh", "--", "sh", "-c", "exit 6").returncode == 75
+        os.unlink(later)
         assert slot("sh", "-c", "exit 5").returncode == 5      # the -- may be left out
         nested = slot("--", os.path.abspath(__file__), "--wait", "0", "--", "true")
         assert nested.returncode == 2 and "one heavy-slot" in nested.stderr, nested
