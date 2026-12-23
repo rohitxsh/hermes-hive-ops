@@ -28,6 +28,13 @@ for d in "$HH" "$HH"/profiles/*; do [ -f "$d/config.yaml" ] || continue
 done
 echo "  then: python $HOME/agents/src/speed-tune/tune.py --dry-run (and without --dry-run) to drop its injection and prune unused skills"
 
+echo "== watermarks-remover 0.7.0 (command-line cleaners only, for the remove-ai-marks skill)"
+W="$HOME/agents/watermarks-remover"
+pin https://github.com/guillaumemeyer/watermarks-remover wm 321d93d2efd6a8b26915c5eb5193d9d1701e2c4b && rm -rf "$W" && mkdir -p "$W" && cp "$T/wm/LICENSE" "$W/" \
+  && cp "$T"/wm/service/scripts/{clean_file,inspect_file,av_meta,common,container_meta,format_dispatch,image_meta,text_unicode}.py "$W/" \
+  && sed -i 's/+ "\.qpdf-tmp"/+ ".qpdf-tmp.pdf"/' "$W/container_meta.py" && grep -q "qpdf-tmp.pdf" "$W/container_meta.py" && echo "  ok" || echo "  failed"   # Ubuntu's AppArmor profile lets qpdf write only *.pdf
+command -v exiftool >/dev/null && command -v qpdf >/dev/null || echo "  PDFs also need: sudo apt-get install --no-install-recommends libimage-exiftool-perl qpdf"
+
 echo "== Voice: Hermes's local speech-to-text (faster-whisper) and Edge text-to-speech extras"
 # Without them Discord voice joins but never answers: speech arrives, transcription fails and is dropped silently.
 # Recorded in Hermes's install facts, so later venv syncs keep them. Runs before the document libraries (it re-syncs the venv).
