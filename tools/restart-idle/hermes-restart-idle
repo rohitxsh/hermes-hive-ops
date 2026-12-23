@@ -14,7 +14,9 @@ lets running turns finish first). --webui also restarts the
 web UI. Run it as root through systemd-run so it survives the restart it triggers:
   sudo systemd-run --unit hermes-restart-idle --collect ~/.local/bin/hermes-restart-idle --webui
 While it waits it drains the board: kanban.dispatch_profiles is set to [] (the quota guard's pause switch) so running
-tasks finish and no new ones start; a busy board otherwise never has an idle moment. The previous value is kept in
+tasks finish and no new ones start; a busy board otherwise never has an idle moment. It doesn't drain while a chat turn
+has already run for 15 minutes: on 23 and 24 Dec a two-hour turn kept the board paused for a restart that couldn't
+happen. The previous value is kept in
 ~/.hermes/restart-idle-drain.json and written back after the restart, on give-up and on a crash. While that marker is
 live the quota guard writes its own allowlist into the marker instead of the config, so neither undoes the other; a
 marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
@@ -78,6 +80,18 @@ def count(dbs, sql, args=()):
 def live_leases(now):
     return count([os.path.join(HERMES_DIR, "state.db")] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*", "state.db")),
                  "select count(*) from session_turn_leases where expires_at > ?", (now,))
+
+
+LONG_TURN = 900
+LONG_SQL = ("select count(*) from session_turn_leases where expires_at > ? and acquired_at < ? "
+            "and holder not like '%platform=kanban'")
+
+
+def long_turns(now):
+    """Chat turns already running for LONG_TURN seconds: draining the board for them only stops work (24 Dec).
+    Kanban workers hold leases too; those are what the drain is for, so they don't count."""
+    return count([os.path.join(HERMES_DIR, "state.db")] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*", "state.db")),
+                 LONG_SQL, (now, now - LONG_TURN))
 
 
 def kanban_running():
@@ -408,6 +422,14 @@ def selftest():
         assert cron_busy(now, [d]) == 0
         open(os.path.join(d, "cron", "jobs.json"), "w").write("{broken")
         assert cron_busy(now, [d]) is None
+    with tempfile.TemporaryDirectory() as d:
+        c = sqlite3.connect(os.path.join(d, "s.db"))
+        c.execute("create table session_turn_leases (holder, acquired_at, expires_at)")
+        c.executemany("insert into session_turn_leases values (?, ?, ?)", [
+            ("x:platform=discord", 0, 9999), ("x:platform=kanban", 0, 9999),       # a long chat turn; a worker
+            ("x:platform=discord", 4900, 9999), ("x:platform=discord", 0, 4000)])  # just started; expired
+        c.commit(); c.close()
+        assert count([os.path.join(d, "s.db")], LONG_SQL, (5000, 5000 - LONG_TURN)) == 1
     selftest_drain()
     fake = {1: (0, ["bash"]), 10: (1, ["flock", "x", "claude", "-p", "go"]), 11: (10, ["node", "/x/claude", "-p", "go"]),
             20: (1, ["codex", "exec", "y"]), 30: (1, ["claude"]),
@@ -422,7 +444,7 @@ def selftest_drain():
     pause ([] or a narrower list written into the marker) is what comes back; a stale marker is restored."""
     import tempfile
     g, sleep, argv = globals(), time.sleep, sys.argv
-    names = ("DRAIN", "log", "read_dispatch", "set_dispatch", "live_leases", "kanban_running", "cron_busy",
+    names = ("DRAIN", "long_turns", "log", "read_dispatch", "set_dispatch", "live_leases", "kanban_running", "cron_busy",
              "last_inbound", "systemctl", "main_pid", "report", "restore_extras", "background_procs")
     keep = {k: g[k] for k in names}
     cfg, writes, seen = {}, [], []
@@ -451,7 +473,7 @@ def selftest_drain():
         with tempfile.TemporaryDirectory() as d:
             pids = iter(range(100, 10 ** 6))
             g.update(DRAIN=os.path.join(d, "drain.json"), log=lambda msg: None, read_dispatch=lambda: cfg["v"],
-                     set_dispatch=setv, live_leases=lambda now: 0, cron_busy=lambda now, **_: 0, last_inbound=lambda: 0,
+                     set_dispatch=setv, live_leases=lambda now: 0, long_turns=lambda now: 0, cron_busy=lambda now, **_: 0, last_inbound=lambda: 0,
                      background_procs=lambda: 0,
                      report=lambda text: None, restore_extras=lambda: None, main_pid=lambda: str(next(pids)),
                      systemctl=lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
@@ -467,6 +489,9 @@ def selftest_drain():
             except RuntimeError:
                 pass
             assert writes == [[], ab] and not os.path.exists(DRAIN), writes
+            g["long_turns"] = lambda now: 1                                    # a long chat turn: wait, but never drain
+            assert run(ab, [1, 0]) is None and writes == [], writes
+            g["long_turns"] = lambda now: 0
             assert run([], [1, 0]) is None and writes == []                    # quota guard paused everything: untouched
             assert run(None, [1, 0]) is None and writes == []                  # key absent: nothing to drain or restore
 
@@ -526,7 +551,7 @@ def main():
                 log(f"idle (no turns running, {quiet_for:.0f} s since the last message): "
                     + ("rebooting" if a.reboot else "restarting"))
                 break
-            if draining is None:
+            if draining is None and not long_turns(now):
                 draining = drain_start(start + max(a.max_wait, a.max_wait_kanban) + 1800)
                 if draining:
                     log(f"busy ({tasks} Kanban task(s) running): new Kanban claims paused until the restart")
