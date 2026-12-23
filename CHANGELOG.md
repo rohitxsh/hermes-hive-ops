@@ -13,6 +13,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
 - `heavy-slot --quick` puts a check of under 5 minutes ahead of every other run and stops it after 300 s; the log now has exit codes.
 - `coding-run --heavy` does not wrap a command that already uses `heavy-slot`.
+- Rule 86: only designs and requirements shared in the project's chat, or recorded in its tickets and documents, are a source.
 - Self-check: reports a failing `github-activity` feed until its next successful poll.
 - The issue digest closes "admin: unblock" requests by itself when the card has already resumed.
 - `update-hermes.sh` no longer pins `edge-tts` 7.3.1: the version Hermes installs works.
