@@ -80,8 +80,8 @@ class CheckWakes(unittest.TestCase):
             return 0, ''
         if cmd[1] == 'api' and cmd[-1].endswith('/reviews?per_page=100'):
             return 0, '[[]]'
-        if cmd[1] == 'api' and cmd[2].startswith(f'repos/{REPO}/issues/') and '/comments?' in cmd[2]:
-            return 0, json.dumps(self.rounds)
+        if cmd[1] == 'api' and cmd[-1].startswith(f'repos/{REPO}/issues/') and '/comments?' in cmd[-1]:
+            return 0, json.dumps([self.rounds])
         if cmd[2].startswith(f'repos/{REPO}/actions/runs/'):
             run, _, attempt = cmd[2].split('/')[-3:]
             record = self.attempt_runs.get((int(run), int(attempt)))
@@ -528,7 +528,7 @@ class CheckWakes(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.wakes), 2, self.wakes)
         self.assertIn('IC_2', self.wakes[1])
-        self.rounds[0]['updated_at'] = '2099-01-02T00:00:00Z'  # QA edits its round 1 comment (23 Dec): that wakes too
+        self.rounds[1]['updated_at'] = '2099-01-02T00:00:00Z'  # a fresh edit to the latest verdict wakes too
         self.tick()
         self.assertEqual(len(self.wakes), 3, self.wakes)
 
@@ -544,6 +544,32 @@ class CheckWakes(unittest.TestCase):
         self.owner, self.holder = True, 'qa'  # QA's own card: its verdict is not news to it
         self.tick()
         self.assertEqual(self.attempts, [])
+
+    def test_current_qa_pass_suppresses_old_round_even_if_old_comment_is_edited(self):
+        self.qa_round('QA round 3 — changes requested', cid='old')
+        self.qa_round(f'QA round 4: passed (PR #49 at `{HEAD}`)', cid='pass', when='2034-01-02T00:00:00Z')
+        self.views['49']['headRefOid'] = HEAD
+        self.rounds[0]['updated_at'] = '2034-01-03T00:00:00Z'
+        self.since = int(G['dt'].datetime.fromisoformat('2034-01-02T12:00:00+00:00').timestamp())
+        self.tick()
+        self.assertEqual(self.attempts, [])
+
+    def test_qa_changes_for_previous_head_do_not_wake_current_head(self):
+        self.qa_round(f'QA round 3 — changes requested (PR #49 at `{OTHER_HEAD[:7]}`)', cid='stale')
+        self.views['49']['headRefOid'] = HEAD
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.qa_round(f'QA round 4 — changes requested (PR #49 at `{HEAD}`)', cid='current')
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('#issuecomment-current', self.wakes[0])
+
+    def test_merge_dependency_is_not_woken_by_qa_even_with_pr_url_in_history(self):
+        self.qa_round('QA round 3 — changes requested')
+        with self.cards(('dependency', 'dep', 'Waiting for PR #49 to merge (QA pending).'),
+                        ('implementer', 'dev', 'Waiting for independent source QA on draft PR #49.')):
+            self.tick()
+        self.assertEqual(self.woken, ['dev'], self.wakes)
 
     def test_failed_qa_round_wake_retries(self):
         self.qa_round('### QA round 1 — changes requested')

@@ -1,6 +1,8 @@
 # Applied to every profile by apply-overlay.py (deep merge: maps are merged, lists and scalars replaced).
 # Values here are the opinions of this kit; adjust before applying. Set a key only when the kit needs it (a feature,
 # a safety boundary, a measured problem): everything else stays on Hermes's defaults, which follow each update.
+# timezone: Area/City              # set yours: Hermes itself uses the machine's time, but the memory plugin dates facts in
+                                    # UTC without it and refuses "today" until UTC has reached that day
 agent:
   reasoning_effort: high
   disabled_toolsets: [browser]      # browser_exec off: the camofox plugin's browser_* tools drive Camofox
