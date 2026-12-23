@@ -458,6 +458,10 @@ if [ ${#bz[@]} -eq 2 ]; then
   n0=$(stat -c %s "${bz[0]}"); n1=$(stat -c %s "${bz[1]}")
   [ "$n1" -gt 0 ] && [ $((n0 * 100 / n1)) -lt 60 ] && p+=("newest Hermes backup is under 60% of the size of the one before ($((n0/1048576)) MB vs $((n1/1048576)) MB): check what the backup job skipped")
 fi
+# github-activity feed: its state file is replaced only after a successful poll, so an older error has cleared
+gl="$HOME/.local/state/github-activity.log"; gs="$HOME/agents/github-activity/state.json"
+[ -s "$gl" ] && [ -n "$(find "$gl" -mmin -1440)" ] && ! { [ -s "$gs" ] && [ "$gs" -nt "$gl" ]; } \
+  && p+=("GitHub activity feed failing: see ~/.local/state/github-activity.log")
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi
