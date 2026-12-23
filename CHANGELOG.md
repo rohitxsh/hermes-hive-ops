@@ -11,7 +11,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot`: a check that is already waiting moves up when its card is added to `heavy-slot-first`.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
-- `heavy-slot --quick` puts a check of under 5 minutes ahead of the long runs and stops it after 300 s; the log now has exit codes.
+- `heavy-slot --quick` puts a check of under 5 minutes ahead of every other run and stops it after 300 s; the log now has exit codes.
 - `coding-run --heavy` does not wrap a command that already uses `heavy-slot`.
 - Self-check: reports a failing `github-activity` feed until its next successful poll.
 - The issue digest closes "admin: unblock" requests by itself when the card has already resumed.
