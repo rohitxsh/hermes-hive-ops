@@ -14,7 +14,7 @@ MARK = "local patch (2026-11-03): compact kanban_show for orchestrators"
 F = ROOT / "tools/kanban_tools.py"
 OLD = '''    with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
+        shown = {
 '''
 NEW = f'''    with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
@@ -32,7 +32,7 @@ NEW = f'''    with _board(args.get("board")) as (kb, conn):
                 "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
                 "note": "Orchestrator view: last 10 events, no worker_context (same facts as above). "
                         "Full event log: `hermes kanban show <id>`."}})
-        return json.dumps({{
+        shown = {{
 '''
 TAG = ".bak-2026-11-03-showcompact"
 

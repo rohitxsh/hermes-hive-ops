@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Hermes v1.1.0: the compact `kanban_show` patch is ported to its new card reader (it only trims very large reads itself), and the delegation fallback self-test follows the module's new place.
 - Disk growth is reported only when three more days like the last one would fill the disk; daily ups and downs no longer raise an alert.
 - Self-check: a scheduled report that could not be delivered is listed for 48 hours, with where to find it, not until the job's next run.
 - `kanban-github` also carries over a card title changed right after its issue was created.
