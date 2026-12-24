@@ -10,7 +10,9 @@ could time out behind a stream of long prechecks. Each waiter drops a ticket in 
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
 a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
 30 s waited 35-48 min behind 20-minute prechecks). One quick check may also run beside a long run while at least 5 GB
-of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Once a long run
+of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
+the command or a .sh script it starts) never run at once, quick or not: they share local project names and ports, and one
+stopped the other's database (25 Dec). Once a long run
 has waited 15 minutes, and 15 minutes have passed since the last long run ended, it gets the slot before any more quick
 checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
@@ -134,6 +136,29 @@ def long_due():
     return bool(waits) and min(max(waits), time.time() - last_long_end()) >= LONG_DUE
 
 
+def uses_supabase(cmd, cwd=None):
+    """True when the command, or a .sh script it names, mentions Supabase: it may start the VM's one local stack."""
+    for arg in cmd:
+        if "supabase" in arg.lower():
+            return True
+        if arg.endswith(".sh"):
+            try:
+                with open(os.path.join(cwd or os.getcwd(), arg), errors="replace") as fh:
+                    if "supabase" in fh.read().lower():
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def try_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
 def busy(fd):
     """True when another run holds the lock."""
     try:
@@ -144,14 +169,30 @@ def busy(fd):
     return False
 
 
+TURN = 180   # seconds each further quick check of one folder is dated later, so other cards' checks get between them
+
+
+def quick_ahead(pid, cwd):
+    """How many quick checks of this folder already wait. Lower pids only: checks started together then differ."""
+    n = 0
+    for _, arrived, other, _ in tickets():
+        try:
+            n += arrived < 10**17 and other < pid and os.readlink(f"/proc/{other}/cwd") == cwd
+        except OSError:
+            pass   # just ended
+    return n
+
+
 def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note="", lead=False,
-            leads=lambda: False):
+            leads=lambda: False, stack=False, ahead=lambda: 0):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
     while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec). leads()
-    is asked too: True dates the ticket back like one queued with lead (25 Dec).
+    is asked too: True dates the ticket back like one queued with lead (25 Dec). ahead() is asked once: the ticket is
+    dated that many turns later (25 Dec: two test files split into 26 quick checks held up every other card's).
     A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
     waiters that started with an older copy of this file. When the lock is free and a long run is due, quick tickets
-    move behind the long ones (group 2) until it has started."""
+    move behind the long ones (group 2) until it has started. stack: also needs the local-Supabase lock, which stays
+    held until this process exits."""
     os.makedirs(QUEUE, exist_ok=True)
     pid = pid or os.getpid()
     name = f"{0 if priority else 1}-{(time.time_ns() - lead * LEAD * 10**9) // (1000 if quick else 1)}-{pid}"
@@ -160,7 +201,20 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
         fh.write(note)
     deadline = time.monotonic() + wait
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    stack_fd = os.open(LOCK + ".supabase", os.O_RDWR | os.O_CREAT, 0o644) if stack else None
     try:
+        if quick:
+            time.sleep(min(poll, 1))   # checks started together have queued by then
+            deadline = time.monotonic() + wait
+            turns = ahead()
+            if turns:
+                group, arrived, _ = name.split("-")
+                name = f"{group}-{int(arrived) + turns * TURN * 10**6}-{pid}"
+                os.replace(path, os.path.join(QUEUE, name))
+                path = os.path.join(QUEUE, name)
+                print(f"heavy-slot: {turns} more quick checks from this folder wait already, so this one lets other cards' "
+                      "checks go in between. A long test file or suite is one normal run (no --quick), or the precheck's; "
+                      "don't split it into quick ones", file=sys.stderr, flush=True)
         while True:
             if name.startswith("1-") and promoted():
                 name = "0" + name[1:]
@@ -178,7 +232,7 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                     os.replace(path, os.path.join(QUEUE, name))
                     path = os.path.join(QUEUE, name)
             live = tickets()
-            if live and live[0][3] == name:
+            if live and live[0][3] == name and (stack_fd is None or try_lock(stack_fd)):
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return fd
@@ -192,8 +246,12 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                         return side
                     except BlockingIOError:
                         os.close(side)   # one quick check beside a long run, never two
+                if stack_fd is not None:
+                    fcntl.flock(stack_fd, fcntl.LOCK_UN)   # no slot yet: don't keep others off the stack
             if time.monotonic() >= deadline:
                 os.close(fd)
+                if stack_fd is not None:
+                    os.close(stack_fd)
                 return None
             time.sleep(poll)
     finally:
@@ -222,7 +280,7 @@ def main(argv):
         for prio, arrived, pid, _ in tickets():
             quick = arrived < 10**17   # microseconds, see acquire()
             s, lead = waited(arrived * 1000 if quick else arrived)
-            print(f"{'quick-first' if quick and lead else 'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {s:.0f}s")
+            print(f"{'quick-first' if quick and lead else 'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {max(s, 0):.0f}s")
         return 0
     usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
     quick, priority, fresh, wait, max_run = False, False, None, 86400, None
@@ -259,6 +317,7 @@ def main(argv):
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
     fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note,
                  lead=first_card(cwd, lead=True),
+                 stack=uses_supabase(cmd), ahead=lambda: quick_ahead(os.getpid(), cwd),
                  leads=lambda: first_card(cwd, lead=True))   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran. Queue it again yourself, this needs no admin", file=sys.stderr)
@@ -351,6 +410,17 @@ def selftest():
             assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"))
             assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"), lead=True) == lead
         assert moves_up("/anything", time.time() - AGED - 1) and not moves_up("/anything", time.time(), os.path.join(d, "missing"))
+        assert quick_ahead(2**30, os.getcwd()) == 0
+        os.makedirs(QUEUE, exist_ok=True)
+        for n, mine in ((time.time_ns() // 1000, True), (time.time_ns(), False)):   # a long run's ticket doesn't count
+            own = os.path.join(QUEUE, f"0-{n}-{os.getpid()}")
+            open(own, "w").close()
+            assert quick_ahead(2**30, os.getcwd()) == mine and quick_ahead(2**30, "/") == 0
+            os.unlink(own)
+        turned = []
+        late = acquire(True, 5, poll=0.05, quick=True, ahead=lambda: turned.append([t[1] for t in tickets()]) or 2)
+        assert late is not None and len(turned) == 1
+        os.close(late)
         holder = acquire(False, 5)
         assert holder is not None
         QUICK_FREE_MB = 0                                     # memory free: one quick check runs beside, a second waits
@@ -450,6 +520,21 @@ def selftest():
         quick = subprocess.run([sys.executable, os.path.abspath(__file__), "--quick", "--", "sleep", "30"], capture_output=True,
                                env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s4"), HEAVY_SLOT_QUICK="1"))
         assert quick.returncode == 124, quick                 # --quick is capped
+        script = os.path.join(d, "db.sh")                     # two Supabase checks never overlap; another one may
+        open(script, "w").write("supabase start\n")
+        assert uses_supabase(["bash", script]) and uses_supabase(["python3", "supabase/tests/x.py"])
+        assert not uses_supabase(["flutter", "test"]) and not uses_supabase(["bash", "missing.sh"])
+        env = dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s5"), HEAVY_SLOT_QUICK_FREE_MB="1")
+        me = [sys.executable, os.path.abspath(__file__), "--quick", "--wait", "1", "--", "sh", "-c"]
+        up = os.path.join(d, "up")
+        first = subprocess.Popen([*me, f"touch {up}; exec sleep 60", "supabase"], env=env)
+        while not os.path.exists(up):
+            time.sleep(0.05)
+        assert subprocess.run([*me, "exit 7", "supabase"], env=env, capture_output=True).returncode == 75
+        assert subprocess.run([*me, "exit 7"], env=env).returncode == 7
+        first.terminate()
+        first.wait(timeout=20)
+        assert subprocess.run([*me, "exit 7", "supabase"], env=env).returncode == 7
         assert "usage" in slot("--bogus", "true").stderr
         open(os.path.join(repo, "sub", "f"), "w").write("two")
         assert "uncommitted" in slot("--fresh", "--", "true").stderr
