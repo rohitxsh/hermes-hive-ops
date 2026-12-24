@@ -22,6 +22,8 @@ Skip it for simple Q&A, short factual answers, or anything a sentence or short l
 Two kinds of output:
 - **Interactive** (default for the cases above): PNG preview inline plus the HTML file to open in a browser.
 - **Static visual** (one chart or process diagram, nothing to explore): the same HTML, published with `--png-only`, so only the image is sent. Do not add controls merely to make a straightforward explanation interactive.
+- **Quick picture** (timeline, steps, option cards, pros and cons, SWOT, simple chart, flow): no HTML needed. Write a short Markdown file with a title and one ```infographic or ```mermaid block and run `md-pdf FILE.md -o ~/.hermes/cache/scratch/<name>.png`; `md-pdf --templates` lists what suits which content. The same blocks also draw inside PDFs. Use HTML when the reader should explore the data or the layout is special.
+- **Several visuals:** when one picture would be crowded, make up to four, each with its own point and title, most important first; paste each path on its own line. Never two that say the same thing.
 
 ## Architecture and workflow diagrams
 1. Ground the diagram in the current authoritative documentation or operating rules before drawing it; use session history for context, not as a substitute for newer policy.

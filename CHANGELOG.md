@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `md-pdf`: redesigned pages (page numbers, bookmarks, a contents box in long documents, coloured callouts, right-aligned number columns), ` ```mermaid ` and ` ```infographic ` (AntV Infographic) blocks drawn offline, and `-o name.png` for a chat picture. `md-pdf --templates` says which infographic suits what. Message rule: up to four visuals in one answer when each shows something different.
 - Self-check: a `keeps: <text>` line in a plugin's `LOCAL-EDITS` note is verified, so a deploy that overwrites a deliberate local change is noticed.
 - `attention`: a card parked on several coding runs wakes as each one finishes, not only when all are done.
 - `local-supabase code` reads 8-digit sign-in codes as well as 6-digit ones.
