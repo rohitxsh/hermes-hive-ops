@@ -725,6 +725,7 @@ def main(args):
                 raise RuntimeError("GitHub issue create returned no verified issue URL; check the pending create before retrying")
             n = int(match[1])
             mp[c["id"]], mp[f"created:{c['id']}"], mp[f"init:{c['id']}"] = n, True, True
+            mp[f"title:{c['id']}"] = d["title"]  # else a title changed before the next run never reached the issue
             del mp[pending_key]
             save_sync_map(mp)  # acknowledge before any fallible notice or project request
             created = True

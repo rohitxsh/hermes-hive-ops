@@ -217,8 +217,11 @@ out=$("$HOME/.local/bin/hermes" ops-rules check 2>/dev/null | tail -1)
 case "$out" in "would update 0 SOUL(s)"|"") ;; *) p+=("shared SOUL rules out of date ($out): run hermes ops-rules apply");; esac
 # scheduled jobs failing in any profile
 while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - <<'PY'   # system python: PyYAML-free, and a bare python3 under cron can be Hermes's own
-import glob, json, os
+import datetime, glob, json, os
 H = os.path.expanduser("~/.hermes")
+def recent(at):   # a weekly job keeps its old status for days: after 48 h a missed report is history
+    try: return (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(at)).total_seconds() < 48 * 3600
+    except (TypeError, ValueError): return True
 for jf in [f"{H}/cron/jobs.json"] + glob.glob(f"{H}/profiles/*/cron/jobs.json"):
     prof = "default" if jf.startswith(f"{H}/cron") else jf.split("/")[-3]
     d = json.load(open(jf)); d = d["jobs"] if isinstance(d, dict) else d
@@ -227,10 +230,13 @@ for jf in [f"{H}/cron/jobs.json"] + glob.glob(f"{H}/profiles/*/cron/jobs.json"):
             continue
         if j.get("enabled", True) and j.get("state") != "paused" and (j.get("failure_streak") or 0) > 0:
             print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) failing: {j.get('last_status')}, {j['failure_streak']} in a row")
-        elif j.get("enabled", True) and j.get("state") != "paused" and j.get("last_status") in ("delivery_failed", "blocked_config"):
-            # the run worked (or never started) but nobody got its output; Hermes leaves failure_streak at 0 for these
-            print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) last run {j['last_status']}: "
-                  f"{str(j.get('last_delivery_error') or j.get('last_error') or '')[:200]}")
+        elif j.get("enabled", True) and j.get("state") != "paused" and j.get("last_status") == "blocked_config":
+            print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) last run blocked_config: {str(j.get('last_error') or '')[:200]}")
+        elif j.get("enabled", True) and j.get("state") != "paused" and j.get("last_status") == "delivery_failed" and recent(j.get("last_run_at")):
+            # the run worked but nobody got its output; Hermes leaves failure_streak at 0 for this
+            print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) ran but its report was not delivered: "
+                  f"{str(j.get('last_delivery_error') or '')[:160]}; once the chat works, send the saved report from "
+                  f"{os.path.dirname(jf)}/output/{j['id']}/ with discord-send")
 PY
 )
 # Supabase connector target (3 Dec 2026): every profile's Supabase MCP project_ref must be the one in

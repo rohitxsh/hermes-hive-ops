@@ -22,7 +22,7 @@ This removes:
 A running card is never touched, and nothing a live process has as its working directory is removed. Evidence lives
 on the card and in GitHub, and Hermes recreates a worktree when a card reopens. Each run also records disk use in
 ~/.local/state/disk-samples; `--growth` prints one warning line when / grew by more than GROWTH_GB (default 10) in
-the last day (the self-check reports it). It then runs `hermes pm gc`, which removes the dependency environments
+the last day and three more such days would fill it (the self-check reports it). It then runs `hermes pm gc`, which removes the dependency environments
 of old Hermes and plugin versions once nothing has used them for a day, and removes anonymous Docker volumes (64-hex
 names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Since
 19 Dec it also removes dated backup copies (`*.bak*`, `*.orig*`, `*.pre-<date>*` files in ~/agents and ~/.hermes/scripts,
@@ -241,8 +241,9 @@ def record_sample(now, used, path=SAMPLES):
         fh.write("\n".join(lines + [f"{int(now)} {used}"]) + "\n")
 
 
-def growth(now, used, path=SAMPLES):
-    """A warning when / grew by more than GROWTH_GB since the newest sample at least 20 h old, else ''."""
+def growth(now, used, free, path=SAMPLES):
+    """A warning when / grew by more than GROWTH_GB since the newest sample at least 20 h old and three more such days
+    would fill it, else ''. Busy days that the cleanup undoes are not worth a warning."""
     try:
         rows = [tuple(map(int, l.split())) for l in open(path) if l.strip()]
     except (OSError, ValueError):
@@ -252,8 +253,8 @@ def growth(now, used, path=SAMPLES):
         return ""
     t, u = old[-1]
     gb = (used - u) / 1e9
-    if gb > GROWTH_GB:
-        return (f"disk / grew {gb:.0f} GB in {(now - t) / 3600:.0f} h (now {used / 1e9:.0f} GB used): find the source with "
+    if gb > GROWTH_GB and free / 1e9 < 3 * gb:
+        return (f"disk / grew {gb:.0f} GB in {(now - t) / 3600:.0f} h and has {free / 1e9:.0f} GB free: find the source with "
                 f"du -xh --max-depth=2 ~ | sort -rh | head; workspace-clean --dry-run shows what the cleanup would remove")
     return ""
 
@@ -398,7 +399,9 @@ def selftest():
         assert sorted(os.path.basename(p) for p, _ in plan_work(work, now)) == ["issue-20261101-a", "wt-beta-install-20261109"]
         s = os.path.join(d, "samples")
         record_sample(now - 25 * 3600, 100 * 10**9, s); record_sample(now - 2 * 3600, 105 * 10**9, s)
-        assert growth(now, 108 * 10**9, s) == "" and growth(now, 115 * 10**9, s).startswith("disk / grew 15 GB")
+        G = 10**9
+        assert growth(now, 108 * G, 5 * G, s) == "" and growth(now, 115 * G, 50 * G, s) == ""
+        assert growth(now, 115 * G, 40 * G, s).startswith("disk / grew 15 GB in 25 h and has 40 GB free")
         print("selftest ok")
     finally:
         shutil.rmtree(d)
@@ -428,7 +431,7 @@ def free_bytes():
 
 def main():
     if "--growth" in sys.argv:
-        msg = growth(time.time(), used_bytes())
+        msg = growth(time.time(), used_bytes(), shutil.disk_usage("/").free)
         if msg:
             print(msg)
         return
