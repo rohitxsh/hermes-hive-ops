@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Disk growth is reported only when three more days like the last one would fill the disk; daily ups and downs no longer raise an alert.
+- Self-check: a scheduled report that could not be delivered is listed for 48 hours, with where to find it, not until the job's next run.
+- `kanban-github` also carries over a card title changed right after its issue was created.
+- `report-issue` refuses a one-word text such as `list`.
 - The repository checks also run the tools' regression tests; three had gone stale unnoticed.
 - `hermes ops-rules apply` also updates each profile's own copy of the rule files, so an edit to a shared rule no longer leaves stale copies behind.
 - `coding-run` leaves the hosted Supabase account token out of every run.

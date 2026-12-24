@@ -13,7 +13,7 @@ import sys
 text = " ".join(sys.argv[1:]).strip()
 if not text and not sys.stdin.isatty():
     text = sys.stdin.read().strip()   # `report-issue <<'EOF' ... EOF` and pipes work too (17 Dec: 7 calls got the usage text)
-if not text or (text.startswith("-") and " " not in text):   # a guessed option such as --list is not a report
+if not text or len(text.split()) == 1:   # a guessed option or subcommand (--list, list) is not a report
     sys.exit(__doc__)
 hermes_dir = os.path.realpath(os.path.expanduser("~/.hermes"))
 home = os.path.realpath(os.environ.get("HERMES_HOME") or hermes_dir)
