@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Self-check: a `keeps: <text>` line in a plugin's `LOCAL-EDITS` note is verified, so a deploy that overwrites a deliberate local change is noticed.
 - `attention`: a card parked on several coding runs wakes as each one finishes, not only when all are done.
 - `local-supabase code` reads 8-digit sign-in codes as well as 6-digit ones.
 - Kanban patch: a filler reason such as "placeholder" is refused when a card is parked; nothing would ever wake that card.

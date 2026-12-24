@@ -212,6 +212,8 @@ fi
 # a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
 c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
 [ -z "$c" ] || [ $(( ($(date +%s) - $(date -d "$c" +%s)) / 3600 )) -lt 3 ] || p+=("a local Supabase stack has been running for over 3 h (forgotten?): local-supabase stop <its repo dir>")
+# A plugin copy with a LOCAL-EDITS note keeps its own version; "keeps: <text>" lines are checked (17 and 24 Dec: a deploy overwrote one).
+for f in "$HOME"/.hermes/profiles/*/plugins/*/LOCAL-EDITS; do [ -f "$f" ] || continue; while IFS= read -r t; do grep -qF -- "$t" "${f%/*}/__init__.py" || p+=("local edit lost in ${f%/*}/__init__.py ('$t'): restore it from the nightly backup"); done < <(sed -n 's/^keeps: //p' "$f"); done
 # shared SOUL rules (ops-core): a SOUL rebuilt or edited by hand drops or changes the managed block
 out=$("$HOME/.local/bin/hermes" ops-rules check 2>/dev/null | tail -1)
 case "$out" in "would update 0 SOUL(s)"|"") ;; *) p+=("shared SOUL rules out of date ($out): run hermes ops-rules apply");; esac
