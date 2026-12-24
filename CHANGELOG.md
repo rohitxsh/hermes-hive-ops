@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `kanban-doctor`: ready cards aren't reported as stuck while dispatch is paused for a gateway restart.
+- `kanban-github`: a card note that times out no longer stops the sync; it is sent on the next run.
 - Rule 08: agents raise dev and test limits themselves while the worst case stays inside a free allowance, with a hard cap below it.
 - `inbox`: `reask_hours` asks people again, by day, about an unanswered question that holds up other work; backlog questions stay in the weekly list.
 - `inbox`: `runners` turns an offline self-hosted CI runner into its owner's action item, in a channel (once per outage) and in their inbox, until it is back.
