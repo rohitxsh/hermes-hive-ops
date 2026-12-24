@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 08: agents raise dev and test limits themselves while the worst case stays inside a free allowance, with a hard cap below it.
 - `inbox`: `reask_hours` asks people again, by day, about an unanswered question that holds up other work; backlog questions stay in the weekly list.
 - `inbox`: `runners` turns an offline self-hosted CI runner into its owner's action item, in a channel (once per outage) and in their inbox, until it is back.
 - Rule 89: a finish line. A feature closes when its acceptance criteria work on a real build; later findings that no user would meet go to the backlog, not to new cards or follow-up pull requests.
