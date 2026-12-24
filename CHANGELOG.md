@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `coding-run start`: when every coding slot is taken, the run queues and starts by itself, first come, first served. It used to be refused, and parked cards kept losing their place.
 - Tested on Hermes Agent v1.1.0; every local patch applies unchanged.
 - `heavy-slot`: a long run that has waited 15 minutes goes before further quick checks; a steady stream of quick checks could keep every long run out.
 - `workspace-clean`: removes old browser-test temp folders, and a stray `adb` or `Xvfb` server no longer keeps a finished card's folder.
