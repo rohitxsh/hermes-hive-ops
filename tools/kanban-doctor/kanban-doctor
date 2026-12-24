@@ -92,8 +92,19 @@ def max_in_progress():
         return None
 
 
-def candidates(db, now, diags=(), agents=None, cap=None):
-    """``cap``: the dispatcher's max_in_progress; while that many cards run, ready/review cards are waiting, not stuck."""
+def restart_draining():
+    """True while a live hermes-restart-idle run pauses dispatch for its restart; it gives up and restores by itself."""
+    sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
+    try:
+        import quota_lib as q
+        return q.restart_drain()[1] is True
+    except Exception:
+        return False
+
+
+def candidates(db, now, diags=(), agents=None, cap=None, draining=False):
+    """``cap``: the dispatcher's max_in_progress; while that many cards run, ready/review cards are waiting, not stuck.
+    ``draining``: dispatch is paused for a gateway restart, so they are waiting then too."""
     agents = agent_profiles() if agents is None else agents
     author = pm_author()
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
@@ -127,7 +138,7 @@ def candidates(db, now, diags=(), agents=None, cap=None):
                 refresh_followups.add(tid)
     c.close()
     # every in-progress slot taken: the dispatcher is correctly waiting (a team VM warned at 6/6 running, 5 Dec)
-    at_cap = cap is not None and sum(r[1] == "running" for r in rows) >= cap
+    at_cap = draining or (cap is not None and sum(r[1] == "running" for r in rows) >= cap)
     out = []
     for tid, status, kind, who, title, creator, last_ev, last_hb, payload, loop_held, open_parents in rows:
         age = 0 if last_ev is None else (now - last_ev) / 60
@@ -792,6 +803,9 @@ def selftest():
         assert [x.split()[0] for x in full] == ["a", "b", "c", "e", "f"], full
         below = candidates(db, 100000, {"e": "repeated_crashes", "d": "stranded_in_ready"}, cap=3)
         assert [x.split()[0] for x in below] == ids and "diagnostic:stranded_in_ready" in below[3], below
+        # dispatch paused for a gateway restart: same as a full board; other signals stay
+        drained = candidates(db, 100000, {"e": "repeated_crashes", "d": "stranded_in_ready"}, cap=3, draining=True)
+        assert drained == full, drained
         # parked waiting on another agent profile: flagged after 30 min; FOCUS HOLD parks are never flagged
         c = sqlite3.connect(db)
         c.executescript("""insert into tasks (id, status, assignee, title, block_kind) values
@@ -994,7 +1008,8 @@ if __name__ == "__main__":
     elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
         sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
     elif not a:
-        rows = candidates(DB, time.time(), diagnostics(), cap=max_in_progress()) if os.path.exists(DB) else []
+        rows = candidates(DB, time.time(), diagnostics(), cap=max_in_progress(),
+                          draining=restart_draining()) if os.path.exists(DB) else []
         print("\n".join(rows) if rows else "no stuck-looking cards")
     else:
         sys.exit(__doc__)

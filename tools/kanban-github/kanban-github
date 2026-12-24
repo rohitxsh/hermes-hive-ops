@@ -331,6 +331,14 @@ def has_open_pr(connection):
     return "OPEN" in states
 
 
+def has_comment(card, body):
+    c = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True, timeout=10)
+    try:
+        return bool(c.execute("select 1 from task_comments where task_id=? and body=? limit 1", (card, body)).fetchone())
+    finally:
+        c.close()
+
+
 def cards(conf):
     c = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True, timeout=10)
     out = []
@@ -785,12 +793,18 @@ def main(args):
                     save_sync_map(mp)
                     continue
         if not mp.get(f"noted:{c['id']}"):  # tell the card's agents once where its GitHub issue is
-            r = subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", c["id"],
-                                f"GitHub issue for this card: #{n} https://github.com/{repo}/issues/{n} . Post deliverables there "
-                                "as one comment each (screens and images inline, docs linked) so the team can review and approve "
-                                "on the dashboard; people's replies there come back to this card.", "--author", "github"],
-                               capture_output=True, timeout=60)
-            if r.returncode == 0:
+            note = (f"GitHub issue for this card: #{n} https://github.com/{repo}/issues/{n} . Post deliverables there "
+                    "as one comment each (screens and images inline, docs linked) so the team can review and approve "
+                    "on the dashboard; people's replies there come back to this card.")
+            try:
+                noted = subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", c["id"], note, "--author", "github"],
+                                       capture_output=True, timeout=60).returncode == 0
+            except subprocess.TimeoutExpired:
+                # A slow Hermes CLI (24 Dec, during an update) must not stop the whole sync; unless it landed, retry next run.
+                noted = has_comment(c["id"], note)
+                print(f"kanban-github: the issue note for {c['id']} timed out ({'saved' if noted else 'retried next run'})",
+                      file=sys.stderr)
+            if noted:
                 mp[f"noted:{c['id']}"] = True
         state = [d["status"], d["waiting"]]
         if mp.get(f"state:{c['id']}") == state:
@@ -1057,6 +1071,20 @@ def sync_selftest():
             assert (m["t_7"], m["t_8"], m["t_9"], m["t_10"]) == (77, 5, 3, 10), m
             assert "created:t_9" not in m and m["created:t_7"] and "created:t_10" not in m, m
             assert not [a for a in calls if a[:2] == ("issue", "edit") and a[2] == "9"], calls   # the old issue is left as it is
+            # a card note that times out doesn't stop the sync: the card is still synced and the note is sent next run
+            def slow(cmd, **k):
+                raise subprocess.TimeoutExpired(cmd, 60)
+            board[:] = [dict(board[0], id="t_12", status="ready", title="C12 · fix #5", body="")]
+            json.dump({"back_since": "2026-12-01T00:00:00Z"}, open(f"{D}/map.json", "w"))
+            subprocess.run, real_has = slow, has_comment
+            try:
+                for landed in (False, True):
+                    globals()["has_comment"] = lambda card, body: landed
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        m, _, _, adds = run()
+                    assert m["t_12"] == 5 and bool(m.get("noted:t_12")) == landed and (landed or adds == 1), (m, adds)
+            finally:
+                subprocess.run, globals()["has_comment"] = real_run, real_has
             # a done card that only names open #3 (a design card for a build ticket) neither closes it nor marks it Done:
             # Backlog once, then hands off, even when a refresh is due; a closed named issue (#5) still gets Done
             for issue, want in ((3, "r2"), (5, "d")):
