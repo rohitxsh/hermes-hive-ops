@@ -15,6 +15,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot --quick`: one short check may run beside a long run while at least 5 GB of memory is free.
 - `heavy-slot`: a check that has waited 8 hours joins the priority group, so priority runs can't starve it.
 - `heavy-slot`: queued checks wait up to 24 hours instead of 6, and `--full` release checks may run 3 hours instead of 90 minutes.
+- Rule 60: QA posts "changes requested" as soon as it knows the PR must change, not after the whole review.
 - Rule 15: agents stop their own checks once a verdict or a newer PR head makes them pointless.
 - `heavy-slot` logs how long each run waited and ran in `~/.local/state/heavy-slot.log`.
 - `heavy-slot` refuses to run itself inside itself, which used to wait for its own slot.
