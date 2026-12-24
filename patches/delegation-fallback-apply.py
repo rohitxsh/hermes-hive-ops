@@ -2,7 +2,7 @@
 """Local Hermes patch (2026-11-13): delegation routes whose primary provider can't be resolved at spawn time (for
 example Codex with its quota exhausted: resolve_runtime_provider raises "quota exhausted (429)") refused the whole
 delegate_task call, although the route declares fallback_providers (Claude). Upstream only uses that chain for API
-errors once the child runs. This patch makes tools/delegate_tool_routes._resolve_route try the route's own
+errors once the child runs. This patch makes agent/subagents/routes._resolve_route try the route's own
 fallback_providers entries, in order, as the child's primary when the configured primary fails to resolve
 (ValueError from credential resolution only); the rest of the chain stays the child's fallback. Profile routes and
 routes without a chain are unchanged; if every entry fails, the original error is raised.
@@ -62,7 +62,7 @@ def _resolve_with_route_fallback(route, parent_agent, resolve):
 
 def selftest():
     sys.path.insert(0, str(ROOT))
-    from tools import delegate_tool_routes as r
+    from agent.subagents import routes as r
     f = r._resolve_with_route_fallback
 
     def resolver(bad):
@@ -115,7 +115,7 @@ if "--test" in sys.argv:
     sys.exit(0)
 if MARK not in s:
     hits = [(a, b) for a, b in ANCHORS if s.count(a) == 1]
-    assert hits, "delegate_tool_routes.py anchor not found once; upstream changed, patch by hand"
+    assert hits, "agent/subagents/routes.py anchor not found once; upstream changed, patch by hand"
     s = s.replace(hits[0][0], hits[0][1]).rstrip("\n") + "\n" + H
     compile(s, str(F), "exec")
     if not Path(str(F) + TAG).exists():
