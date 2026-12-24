@@ -10,7 +10,9 @@ could time out behind a stream of long prechecks. Each waiter drops a ticket in 
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
 a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
 30 s waited 35-48 min behind 20-minute prechecks). One quick check may also run beside a long run while at least 5 GB
-of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. The default
+of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Once a long run
+has waited 15 minutes, and 15 minutes have passed since the last long run ended, it gets the slot before any more quick
+checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority, and so does any run that
 has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). Tickets of
@@ -101,11 +103,41 @@ def room_beside(need_mb=None):
     return free >= (QUICK_FREE_MB if need_mb is None else need_mb) * 1024
 
 
+LONG_DUE = 900   # seconds quick checks may keep going first while a long run waits
+
+
+def last_long_end():
+    """When the last long run ended (0 if unknown), from the log: longer than any quick check can take."""
+    try:
+        with open(os.path.join(STATE, "heavy-slot.log")) as fh:
+            rows = [line.split("\t") for line in fh]
+        return max((time.mktime(time.strptime(r[0], "%Y-%m-%d %H:%M:%S")) for r in rows if int(r[2]) > QUICK + 35), default=0)
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def long_due():
+    """True when a waiting long run must go before further quick checks."""
+    waiting = [t[1] / 1e9 for t in tickets() if t[1] >= 10**17]
+    return bool(waiting) and time.time() - max(min(waiting), last_long_end()) >= LONG_DUE
+
+
+def busy(fd):
+    """True when another run holds the lock."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    return False
+
+
 def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note=""):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
     while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
     A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
-    waiters that started with an older copy of this file."""
+    waiters that started with an older copy of this file. When the lock is free and a long run is due, quick tickets
+    move behind the long ones (group 2) until it has started."""
     os.makedirs(QUEUE, exist_ok=True)
     pid = pid or os.getpid()
     name = f"{0 if priority else 1}-{time.time_ns() // (1000 if quick else 1)}-{pid}"
@@ -120,6 +152,12 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                 name = "0" + name[1:]
                 os.replace(path, os.path.join(QUEUE, name))
                 path = os.path.join(QUEUE, name)
+            if quick:
+                group = "2" if not busy(fd) and long_due() else "0"
+                if name[0] != group:
+                    name = group + name[1:]
+                    os.replace(path, os.path.join(QUEUE, name))
+                    path = os.path.join(QUEUE, name)
             live = tickets()
             if live and live[0][3] == name:
                 try:
@@ -212,8 +250,8 @@ def main(argv):
         code = run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
         return code
     finally:
+        log_run(queued, got, cwd, code)   # before the slot frees: waiters read the end of a long run from the log
         os.close(fd)
-        log_run(queued, got, cwd, code)
 
 
 def log_run(queued, got, cwd, code):
@@ -316,6 +354,24 @@ def selftest():
             t.join()
         assert order == ["quick", "priority", "normal"], order
         os.close(acquire(False, 0.2, poll=0.05))   # free again
+        for ended, first in ((None, "long"), (time.time(), "quick")):   # a long run that is due goes before quick checks,
+            if ended:                                                   # but not right after another long run
+                with open(os.path.join(d, "heavy-slot.log"), "w") as fh:
+                    fh.write(f"{time.strftime('%F %T', time.localtime(ended))}\t0\t{QUICK + 600}\t/x\t0\n")
+            holder, order = acquire(False, 1), []
+            old = os.path.join(QUEUE, f"1-{time.time_ns() - (LONG_DUE + 5) * 10**9}-{os.getppid()}")
+            open(old, "w").close()                            # stands in for a long run that has waited long enough
+            t = threading.Thread(target=waiter, args=("quick", True, 0.0, True))
+            t.start()
+            time.sleep(0.3)
+            os.close(holder)
+            time.sleep(0.5)
+            assert (order == ["quick"]) == (first == "quick"), (first, order)
+            assert first == "quick" or tickets()[0][3] == os.path.basename(old), tickets()   # older waiters see it too
+            os.unlink(old)
+            t.join()
+            assert order == ["quick"] and tickets() == [], order
+        os.unlink(os.path.join(d, "heavy-slot.log"))
         listed = []                                           # a waiter listed while it waits moves up
         assert acquire(False, 0.2, poll=0.05, promoted=lambda: listed.append([t[0] for t in tickets()]) or True) is not None
         assert listed == [[1]] and tickets() == [], listed

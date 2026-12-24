@@ -8,6 +8,7 @@ This removes:
   - the workspace of a card that is done or archived and has had no board event for DONE_DAYS (default 3), and of a
     card that no longer exists;
   - inside any card that is not running: temporary local-CI copies (top-level `ci-*-env-*` and `*.tmp*` directories)
+    and Flutter browser-test temp folders (`name.XXXXXX` holding only flutter_tools.* and Chromium temp dirs)
     older than TEMP_HOURS (default 6), and per-run copies (top-level directories whose name carries a date or run
     stamp, four or more digits) untouched for RUN_DAYS (default 2) that are a git checkout or bigger than RUN_MIN_MB
     (default 100), always keeping the card's KEEP_RUNS (default 2) newest. Small dated folders (usually evidence an
@@ -63,6 +64,9 @@ BAK = re.compile(r"\.(bak|orig)([-._].*)?$|\.pre-[\w.-]*20\d{6}")  # dated copie
 TEMP = re.compile(r"^(ci-[\w.-]+|.*\.tmp[\w.-]*|[\w.-]+-\d{8}-\d{4}\.[A-Za-z0-9]{6})$")  # local-CI runs, mktemp dirs
 RUN = re.compile(r"\d{4}")  # a date, time or run number in the name marks a per-run copy
 DATED = re.compile(r"20\d{6}")
+HELPERS = ("adb", "Xvfb")  # background servers whose working directory means nothing
+MKTEMP = re.compile(r"^[\w-]+\.[A-Za-z0-9]{6}$")
+BROWSER_TMP = re.compile(r"^(flutter_tools\.|\.?org\.chromium\.Chromium\.)[A-Za-z0-9]{6}$")
 TMP_KEEP = re.compile(r"^(\.|systemd-|tmux-|snap-|claude|hermes|codex|camofox|pytest-of-|ssh-|pyright|node-compile-cache)")
 
 
@@ -118,14 +122,30 @@ def disposable(q):
     return bigger_than(q, RUN_MIN_MB * 2**20)
 
 
-def live_cwds():
+def live_cwds(proc="/proc"):
+    """Working directories of live processes, except HELPERS: they outlive the test that started them, never read their
+    start folder, and one adb server kept 7 GB of a finished card (24 Dec)."""
     out = set()
-    for d in glob.glob("/proc/[0-9]*"):
+    for d in glob.glob(f"{proc}/[0-9]*"):
         try:
+            with open(f"{d}/comm") as fh:
+                if fh.read().strip() in HELPERS:
+                    continue
             out.add(os.readlink(f"{d}/cwd"))
         except OSError:
             pass
     return out
+
+
+def browser_temp(q):
+    """A mktemp folder (name.XXXXXX) holding nothing but Flutter/Chromium test temp dirs, about 430 MB per browser start."""
+    if not MKTEMP.match(os.path.basename(q)):
+        return False
+    try:
+        names = os.listdir(q)
+    except OSError:
+        return False
+    return any(n.startswith("flutter_tools.") for n in names) and all(BROWSER_TMP.match(n) for n in names)
 
 
 def busy(p, cwds):
@@ -184,7 +204,7 @@ def plan(conn, ws, now, cwds=frozenset()):
             q = os.path.join(p, e)
             if not os.path.isdir(q) or os.path.islink(q) or busy(q, cwds):
                 continue
-            if TEMP.match(e):
+            if TEMP.match(e) or browser_temp(q):
                 if now - os.path.getmtime(q) > TEMP_HOURS * 3600:
                     out.append((q, "temporary CI copy"))
             elif RUN.search(e):
@@ -367,6 +387,20 @@ def selftest():
         assert got == {("t_done", "card"), ("t_new/ci-flutter-env-1.abc", "temporary"),
                        ("t_rdy/ci-flutter-env-1.abc", "temporary"), ("t_rdy/qa-r1-20261119-0144", "per-run"),
                        ("t_rdy/qa-r2-20261120-0100", "per-run")}, got
+        # Flutter browser temp folders go when old; fresh ones and ones holding anything else stay
+        ws3 = mk(d, "ws3")
+        conn.execute("insert into tasks values('t_br','scheduled')"); conn.execute("insert into task_events values('t_br',?)", (now,))
+        for name, extra, age in (("chrome.wRu2BP", None, old), ("c.74fynq", None, now), ("host.BAZ6ch", "report.json", old)):
+            mk(ws3, "t_br", name, "flutter_tools.QUGDOY"); mk(ws3, "t_br", name, "org.chromium.Chromium.RO8H7k")
+            if extra:
+                open(os.path.join(ws3, "t_br", name, extra), "w").close()
+            mk(ws3, "t_br", name, age=age)
+        assert [os.path.relpath(p, ws3) for p, _ in plan(conn, ws3, now)] == ["t_br/chrome.wRu2BP"]
+        # a stray adb server does not hold its start folder, any other process does
+        for pid, comm in (("1", "adb"), ("2", "python3")):
+            open(os.path.join(mk(d, "proc", pid), "comm"), "w").write(comm + "\n")
+            os.symlink(f"/held/{comm}", os.path.join(d, "proc", pid, "cwd"))
+        assert live_cwds(os.path.join(d, "proc")) == {"/held/python3"}
         # build output: only ignored, untracked build/ and .dart_tool/ in checkouts of idle cards nothing runs in
         ws2 = mk(d, "ws2")
         for tid, age in (("t_idle", 3), ("t_fresh", 1), ("t_busy", 3)):

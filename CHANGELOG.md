@@ -5,6 +5,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: a long run that has waited 15 minutes goes before further quick checks; a steady stream of quick checks could keep every long run out.
+- `workspace-clean`: removes old browser-test temp folders, and a stray `adb` or `Xvfb` server no longer keeps a finished card's folder.
 - `hermes-restart-idle --force`: always pauses new cards while it waits, also when a long chat turn is running.
 - `patches/update-hermes.sh`: the restart after an update waits at most 30 minutes, then happens anyway. A gateway left on the old version made new card workers crash.
 - `kanban-doctor`: ready cards aren't reported as stuck while dispatch is paused for a gateway restart.
