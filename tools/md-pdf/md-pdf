@@ -1,45 +1,152 @@
 #!/usr/bin/python3
-"""md-pdf (2026-11-02): render a Markdown file as a readable PDF (headings, tables, code, lists, local images), so
-people can read agents' reports on any device. Prints the PDF path.
+"""md-pdf (2026-11-02): render a Markdown file as a readable PDF, or as one picture for a chat message. Prints the path.
 
   md-pdf FILE.md [-o OUT.pdf]      default output: FILE.pdf next to the input
+  md-pdf FILE.md -o OUT.png        one picture of the whole file, for an infographic (keep the file to one idea)
+  md-pdf --templates               infographic template names, by the data they take
   md-pdf --selftest
 
+Long PDFs get a contents box; every PDF gets page numbers and bookmarks. In the Markdown:
+  > [!NOTE]   (also TIP, IMPORTANT, WARNING, CAUTION)  a coloured callout
+  ```mermaid       a flowchart, sequence, gantt or other Mermaid diagram
+  ```infographic   an AntV Infographic (timeline, steps, comparison, SWOT, chart): `md-pdf --templates` shows the syntax
+A block that can't be drawn stays in the document as text and is reported on stderr: fix it and run again.
+
 Uses Hermes's own Python packages (markdown-it) and its bundled headless Chromium. Raw HTML in the Markdown is shown as
-text, not rendered (and javascript: links are dropped), so the page Chromium prints contains no script. Chromium
-hangs on its first run with a fresh profile, so md-pdf keeps one warmed profile in ~/.cache/md-pdf and serializes runs
-with a lock."""
+text, not rendered (and javascript: links are dropped). The page's security policy runs only md-pdf's own script and the
+two drawing libraries (pinned by checksum, downloaded once) and gives them no network. Chromium hangs on its first run
+with a fresh profile, so md-pdf keeps one warmed profile in ~/.cache/md-pdf and serializes runs with a lock."""
 import glob
+import hashlib
 import html
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import fcntl
 
 H = os.path.expanduser("~")
 CSS = """
-@page { size: A4; margin: 16mm 14mm; }
-body { font: 10.5pt/1.5 -apple-system, "Segoe UI", "Noto Sans", "DejaVu Sans", Arial, sans-serif; color: #1f2328; }
+@page { size: A4; margin: 17mm 16mm 19mm; }
+* { -webkit-print-color-adjust: exact; }
+body { font: 10.5pt/1.55 "Noto Sans", -apple-system, "Segoe UI", "DejaVu Sans", Arial, sans-serif; color: #1f2937; margin: 0; }
 /* Plain-text source URLs also need break opportunities: Chromium otherwise shrinks every page. */
 html, body { overflow-wrap: anywhere; }
-h1, h2, h3, h4 { line-height: 1.25; margin: 1.2em 0 .5em; }
-h1 { font-size: 1.8em; border-bottom: 1px solid #d0d7de; padding-bottom: .25em; }
-h2 { font-size: 1.4em; border-bottom: 1px solid #d0d7de; padding-bottom: .2em; }
-h3 { font-size: 1.15em; }
-p, ul, ol, table, pre, blockquote { margin: 0 0 .8em; }
-code { font: 9pt "DejaVu Sans Mono", Consolas, monospace; background: #f6f8fa; padding: .1em .3em; border-radius: 4px; }
-pre { background: #f6f8fa; padding: .8em; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
+h1, h2, h3, h4 { line-height: 1.25; margin: 1.5em 0 .5em; color: #14305c; break-after: avoid; text-wrap: balance; }
+h1 { font-size: 21pt; margin: 0 0 .6em; padding-bottom: .35em; border-bottom: 2.5px solid #2563a8; }
+h2 { font-size: 14.5pt; margin-top: 1.7em; }
+h3 { font-size: 11.5pt; color: #1f2937; }
+h4 { font-size: 10.5pt; color: #4b5563; }
+p, ul, ol, table, pre, blockquote, .callout, .draw { margin: 0 0 .85em; }
+p, li { orphans: 2; widows: 2; }
+ul, ol { padding-left: 1.5em; }
+li { margin-bottom: .3em; }
+li::marker { color: #2563a8; }
+li > p { margin-bottom: .35em; }
+strong { color: #111827; }
+code { font: 9pt "DejaVu Sans Mono", Consolas, monospace; background: #f1f4f8; padding: .1em .3em; border-radius: 3px; }
+pre { background: #f6f8fa; border: 1px solid #e3e8ef; padding: .8em 1em; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
 pre code { background: none; padding: 0; }
-table { border-collapse: collapse; width: 100%; font-size: .95em; }
-th, td { border: 1px solid #d0d7de; padding: .35em .6em; vertical-align: top; text-align: left; }
-th { background: #f6f8fa; }
-tr { page-break-inside: avoid; }
-blockquote { color: #59636e; border-left: 4px solid #d0d7de; padding: 0 1em; margin-left: 0; }
-img { max-width: 100%; }
-a { color: #0969da; text-decoration: none; }
-hr { border: 0; border-top: 1px solid #d0d7de; }
+table { border-collapse: collapse; width: 100%; font-size: 9.5pt; line-height: 1.4; font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid #dde3ea; padding: .5em .7em; vertical-align: top; text-align: left; overflow-wrap: break-word; }
+th { background: #e9eff7; color: #14305c; border-bottom: 1.5px solid #2563a8; vertical-align: bottom; }
+tbody tr:nth-child(even) { background: #f8fafc; }
+.long { overflow-wrap: anywhere; }
+.num { text-align: right; }
+thead { display: table-header-group; }
+tr, img, .draw, .callout { break-inside: avoid; }
+blockquote { color: #4b5563; border-left: 3px solid #c3cedb; padding: 0 1em; margin-left: 0; }
+.callout { border-left: 4px solid var(--c); background: var(--b); padding: .7em 1em; border-radius: 0 6px 6px 0; }
+.callout > :last-child { margin-bottom: 0; }
+.callout > b { display: block; color: var(--c); margin-bottom: .2em; }
+.note { --c: #1d5fae; --b: #eef5fd; } .tip { --c: #14703f; --b: #edf8f1; } .important { --c: #6b3fa8; --b: #f5f0fc; }
+.warning { --c: #8f5a00; --b: #fdf6e6; } .caution { --c: #b42318; --b: #fdf0ee; }
+nav { background: #f6f8fb; border-radius: 6px; padding: .8em 1.1em; margin: 0 0 1.2em; font-size: 9.5pt; columns: 2; column-gap: 2em; break-inside: avoid; }
+nav a { display: block; padding: .12em 0; break-inside: avoid; }
+img { max-width: 100%; max-height: 225mm; }
+.draw { text-align: center; }
+.draw svg { display: inline-block; max-width: 100%; max-height: 215mm; height: auto; }
+a { color: #1d5fae; text-decoration: none; }
+hr { border: 0; border-top: 1px solid #dde3ea; margin: 1.5em 0; }
+@media screen { html { width: 178mm; } html.png { width: 1000px; } }
+"""
+PNG_CSS = """
+body { padding: 30px 38px 16px; box-sizing: border-box; font-size: 17px; }
+h1 { font-size: 32px; } h2 { font-size: 23px; } h3 { font-size: 19px; } table { font-size: 16px; } code { font-size: 15px; }
+.draw svg { max-height: 640px; }
+"""
+
+CACHE = f"{H}/.cache/md-pdf"
+CDN = "https://cdn.jsdelivr.net/npm/"
+LIBS = {  # name: (pinned file, sha256)
+    "mermaid": ("mermaid@11.17.2/dist/mermaid.min.js", "581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8"),
+    "infographic": ("@antv/infographic@0.2.20/dist/infographic.min.js", "2890e658d6018b9ab385b4da9775b917a99e113ea333c59f03e538290e302b13"),
+    "icons": ("@iconify-json/lucide@1.2.169/icons.json", "87fb53bb9d17c301c04a8fdd7f6b6f67acda2150920820d1dcbda7731378d779"),
+}
+# Runs after the content: readable tables, then the drawings. Anything that fails goes to the console as "md-pdf: ...".
+JS = r"""
+for (const t of document.querySelectorAll('table')) {
+  const rows = [...t.tBodies].flatMap(b => [...b.rows]);
+  for (const c of t.querySelectorAll('th,td')) if (/\S{25,}/.test(c.textContent)) c.classList.add('long');
+  [...(t.tHead ? t.tHead.rows[0].cells : [])].forEach((h, i) => {
+    const v = rows.map(r => r.cells[i] ? r.cells[i].textContent.trim() : '').filter(Boolean);
+    if (v.length && !h.style.textAlign && v.every(x => /^[-+−~<>≈₹$€£ ]*\d[\d,. ]*(%|×|x|k|K|M|B|GB|MB|ms|s|h|min|lakh|crore|cr)?$|^[–—-]$/.test(x)))
+      for (const c of [h, ...rows.map(r => r.cells[i])]) if (c) c.classList.add('num');
+  });
+  if (t.scrollWidth > document.body.clientWidth + 1) for (const c of t.querySelectorAll('th,td')) c.classList.add('long');
+}
+const FONT = getComputedStyle(document.body).fontFamily;
+function bad(d, e) {
+  const first = d.textContent.trim().split('\n')[0], pre = document.createElement('pre');
+  pre.textContent = d.dataset.src; d.replaceChildren(pre); d.style.textAlign = 'left';
+  console.error('md-pdf: could not draw "' + first + '": ' + String(e && e.message || e).split('\n').slice(0, 4).join(' | '));
+}
+function icon(words) {  // our own icon set; the library would ask an outside service
+  const all = {...ICONS.icons, ...ICONS.aliases}, w = words.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean), names = Object.keys(all);
+  let n = [w.join('-'), w.slice().reverse().join('-'), ...w].find(x => all[x]) || names.find(x => w.some(y => x.split('-').includes(y))) || 'circle-dot';
+  while (all[n] && all[n].parent) n = all[n].parent;
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' + (ICONS.icons[n] || ICONS.icons['circle-dot']).body + '</svg>';
+}
+function infographic(d) {
+  return new Promise((ok, no) => {
+    let src = d.dataset.src.trim(), A = AntVInfographic;
+    if (!/^theme\b/m.test(src)) src += '\ntheme\n  palette #2563a8 #0f766e #b45309 #6b3fa8 #be3455 #4b6b1f';
+    const known = A.getTemplates ? A.getTemplates() : null, name = (src.match(/^infographic\s+(\S+)/) || [])[1];
+    if (known && !known.includes(name)) return no('unknown template "' + name + '"; see md-pdf --templates');
+    A.registerResourceLoader(async c => A.loadSVGResource(icon(c.data)));
+    d.replaceChildren();
+    const g = new A.Infographic({container: d, width: 900, height: 600, editable: false, theme: undefined, themeConfig: {base: {text: {'font-family': FONT}}}});
+    g.on('error', no); g.on('loaded', ok); g.render(src);
+    setTimeout(() => no('no result after 8 s'), 8000);
+  }).then(() => {
+    const v = d.querySelector('svg'), r = v.viewBox.baseVal;
+    v.removeAttribute('height'); v.removeAttribute('style');
+    v.style.width = PNG ? '100%' : Math.min(r.width * .8, 672) + 'px';
+  });
+}
+(async () => {
+  const todo = [...document.querySelectorAll('.draw')];
+  for (const d of todo) d.dataset.src = d.textContent;
+  await document.fonts.ready;
+  if (window.mermaid) mermaid.initialize({startOnLoad: false, securityLevel: 'strict', theme: 'base', fontFamily: FONT, suppressErrorRendering: true,
+    themeVariables: {fontSize: '14px', primaryColor: '#e9eff7', primaryBorderColor: '#2563a8', primaryTextColor: '#1f2937', lineColor: '#64748b',
+                     secondaryColor: '#edf8f1', tertiaryColor: '#f8fafc', noteBkgColor: '#fdf6e6', noteBorderColor: '#c99a2e'}});
+  let i = 0;
+  for (const d of todo) try {
+    if (d.classList.contains('mermaid-src')) d.innerHTML = (await mermaid.render('m' + i++, d.dataset.src)).svg;
+    else await infographic(d);
+  } catch (e) { bad(d, e); }
+  if (PNG) {
+    const st = document.createElement('style'), h = Math.ceil(document.body.getBoundingClientRect().height) + 2;
+    st.textContent = '@page { size: 1000px ' + h + 'px; margin: 0; } html { width: 1000px; }';
+    document.head.append(st);
+  }
+  console.log('md-pdf: ready');
+})();
 """
 
 
@@ -55,19 +162,65 @@ def chrome():
     return found[-1]
 
 
-def to_html(text, title, base_dir):
+def lib(name):
+    """Path of a pinned library file, downloaded once and checked against its checksum."""
+    url, want = LIBS[name]
+    path = f"{CACHE}/lib/{want[:12]}-{os.path.basename(url)}"
+    if not os.path.isfile(path):
+        data = urllib.request.urlopen(CDN + url, timeout=60).read()
+        if hashlib.sha256(data).hexdigest() != want:
+            sys.exit(f"md-pdf: checksum of {url} does not match the pinned one; not using it")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(f"{path}.{os.getpid()}", "wb") as f:
+            f.write(data)
+        os.replace(f"{path}.{os.getpid()}", path)
+    return path
+
+
+def to_html(text, title, base_dir, png=False):
     from markdown_it import MarkdownIt
     md = MarkdownIt("commonmark", {"html": False, "linkify": False, "typographer": False}).enable(["table", "strikethrough"])
-    body = md.render(text)
-    return (f"<!doctype html><html><head><meta charset='utf-8'><base href='file://{html.escape(base_dir)}/'>"
-            f"<title>{html.escape(title)}</title><style>{CSS}</style></head><body>{body}</body></html>")
+    draws = set()
+
+    def fence(self, tokens, i, options, env):
+        kind = (tokens[i].info.split() or [""])[0].lower()
+        if kind not in ("mermaid", "infographic"):
+            return type(self).fence(self, tokens, i, options, env)
+        draws.add(kind)
+        return f"<div class='draw {kind}-src'>{html.escape(tokens[i].content)}</div>\n"
+
+    md.add_render_rule("fence", fence)
+    tokens = md.parse(text)
+    heads = [(t, tokens[i + 1].children or []) for i, t in enumerate(tokens) if t.type == "heading_open"]
+    plain = [(t, "".join(c.content for c in kids if c.type in ("text", "code_inline"))) for t, kids in heads]
+    title = next((x for t, x in plain if t.tag == "h1" and x), title)
+    h2 = [(t, x) for t, x in plain if t.tag == "h2"]
+    for n, (t, _) in enumerate(h2):
+        t.attrSet("id", f"s{n}")
+    body = md.renderer.render(tokens, md.options, {})
+    if not png and len(h2) >= 5 and len(text) > 12000 and not any(re.search(r"\bcontents\b", x, re.I) for _, x in h2):
+        nav = "<nav>" + "".join(f"<a href='#s{n}'>{html.escape(x)}</a>" for n, (_, x) in enumerate(h2)) + "</nav>"
+        body = body.replace('<h2 id="s0">', nav + '<h2 id="s0">', 1)
+    body = re.sub(r"<blockquote>\s*<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*?)</blockquote>",
+                  lambda m: f"<div class='callout {m[1].lower()}'><b>{m[1].capitalize()}</b><p>{m[2]}</div>", body, flags=re.S)
+    nonce = secrets.token_urlsafe(16)
+    libs = "".join(f"<script nonce='{nonce}' src='file://{html.escape(lib(d))}'></script>" for d in sorted(draws))
+    icons = json.dumps(json.load(open(lib("icons")))).replace("</", "<\\/") if "infographic" in draws else "null"
+    css_title = re.sub(r'[\\"<>\n]', " ", title)[:90]
+    foot = "" if png else (f'@page {{ @bottom-left {{ content: "{css_title}"; font: 8pt "Noto Sans", sans-serif; color: #6b7280; }}'
+                           ' @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "Noto Sans", sans-serif; color: #6b7280; } }')
+    policy = (f"default-src 'none'; img-src file: data: https: http:; font-src file: data:; style-src 'unsafe-inline'; "
+              f"script-src 'nonce-{nonce}'")
+    return (f"<!doctype html><html lang='en' class='{'png' if png else 'pdf'}'><head><meta charset='utf-8'>"
+            f"<meta http-equiv='Content-Security-Policy' content=\"{policy}\"><base href='file://{html.escape(base_dir)}/'>"
+            f"<title>{html.escape(title)}</title><style>{CSS}{PNG_CSS if png else foot}</style></head><body>{body}{libs}"
+            f"<script nonce='{nonce}'>const PNG = {str(png).lower()}, ICONS = {icons};{JS}</script></body></html>")
 
 
-CACHE = f"{H}/.cache/md-pdf"
 FLAGS = ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
          "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-sync",
          "--disable-component-update", "--disable-features=GCMChannelStatusRequest,PushMessaging,MediaRouter",
-         "--no-pdf-header-footer"]
+         "--no-pdf-header-footer", "--generate-pdf-document-outline"]
 
 
 def run_chrome(args, log, timeout):
@@ -97,7 +250,8 @@ def run_chrome(args, log, timeout):
 
 def render(src, out):
     text = open(src, encoding="utf-8", errors="replace").read()
-    page = to_html(text, os.path.basename(src), os.path.dirname(os.path.abspath(src)))
+    png = out.lower().endswith(".png")
+    page = to_html(text, os.path.basename(src), os.path.dirname(os.path.abspath(src)), png)
     os.makedirs(CACHE, mode=0o700, exist_ok=True)
     with open(f"{CACHE}/lock", "w") as lock, tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one Chromium at a time on the shared profile
@@ -107,11 +261,57 @@ def render(src, out):
             open(f"{CACHE}/profile/.warm", "w").close()
         hp = os.path.join(tmp, "page.html")
         open(hp, "w", encoding="utf-8").write(page)
-        done = run_chrome([f"--print-to-pdf={os.path.abspath(out)}", f"file://{hp}"], f"{tmp}/chrome.log", 90)
-        err = open(f"{tmp}/chrome.log", errors="replace").read().strip()[-300:]
-    if not (os.path.isfile(out) and open(out, "rb").read(5) == b"%PDF-"):
-        sys.exit(f"md-pdf: Chromium did not produce a PDF{'' if done else ' (timed out after 90 s)'}: {err}")
+        pdf = f"{tmp}/out.pdf" if png else os.path.abspath(out)
+        if os.path.exists(pdf):
+            os.remove(pdf)  # an old file must not pass for this run's result
+        done = run_chrome(["--enable-logging=stderr", "--virtual-time-budget=20000", f"--print-to-pdf={pdf}", f"file://{hp}"],
+                          f"{tmp}/chrome.log", 90)
+        log = open(f"{tmp}/chrome.log", errors="replace").read()
+        if not (os.path.isfile(pdf) and open(pdf, "rb").read(5) == b"%PDF-"):
+            sys.exit(f"md-pdf: Chromium did not produce a PDF{'' if done else ' (timed out after 90 s)'}: {log.strip()[-300:]}")
+        if png:
+            subprocess.run(["pdftoppm", "-singlefile", "-r", "192", "-png", pdf, f"{tmp}/pic"], check=True)
+            with open(f"{tmp}/pic.png", "rb") as f, open(out, "wb") as g:
+                g.write(f.read())
+    problems = sorted(set(re.findall(r"md-pdf: could not draw .*?(?=\", source:)", log)))
+    if "md-pdf: ready" not in log:
+        problems.append("md-pdf: the drawings did not finish in time")
+    for p in problems:
+        print(p, file=sys.stderr)
     return out
+
+
+TEMPLATES = """Block syntax (two-space indents; `icon` takes plain words; the first line names the template):
+
+  ```infographic
+  infographic list-grid-badge-card
+  data
+    title Launch: four things left
+    lists
+      - label Sign-in codes
+        desc Waiting for one key check
+        value 80
+        icon key
+  ```
+
+Pick by what the reader should see (item key in brackets):
+  key points, statuses      list-grid-badge-card [lists]
+  progress of several items list-grid-progress-card, list-row-circular-progress [lists, value 0-100]
+  checklist of done items   list-column-done-list [lists]
+  dates, milestones         sequence-timeline-simple [sequences]
+  steps in a row            list-row-horizontal-icon-arrow [lists]
+  longer route, roadmap     sequence-roadmap-vertical-simple [sequences]
+  growth, levels            sequence-ascending-stairs-3d-underline-text, sequence-pyramid-simple [sequences]
+  funnel, narrowing         sequence-funnel-simple [sequences]
+  repeating cycle           sequence-circular-simple [sequences]
+  two to four options       compare-hierarchy-row-letter-card-compact-card [compares, points under children]
+  pros and cons             compare-binary-horizontal-badge-card-arrow [compares: exactly 2 with children]
+  SWOT                      compare-swot [compares, points under children]
+  2 x 2 priorities          compare-quadrant-quarter-simple-card [compares: 4]
+  parts of each layer       hierarchy-structure [items, with children]
+  numbers                   chart-column-simple, chart-bar-plain-text, chart-line-plain-text, chart-pie-donut-plain-text [values]
+For flows, decisions, who-talks-to-whom, org trees and gantt plans use a ```mermaid block. Labels: 1-4 words, descriptions
+under 8, at most 6 items; look at the result before sending it."""
 
 
 def selftest():
@@ -122,6 +322,18 @@ def selftest():
         assert "<table>" in page and "&lt;script&gt;" in page and "<script>" not in page.split("</style>", 1)[1], page
         out = render(src, os.path.join(tmp, "t.pdf"))
         assert os.path.getsize(out) > 1000
+        open(src, "w").write("# T\n\n> [!WARNING]\n> Careful\n\n```mermaid\nflowchart LR\n A[\"<img src=x onerror=alert(1)>\"] --> B\n```\n\n"
+                             "```infographic\ninfographic list-grid-badge-card\ndata\n  lists\n    - label One\n      icon rocket\n```\n")
+        page = to_html(open(src).read(), "t.md", tmp)
+        assert "callout warning" in page and "script-src 'nonce-" in page and "<img src=x" not in page, page[:3000]
+        import contextlib
+        import io
+        for bad, name in (("", "d.pdf"), ("", "d.png"), ("\n```mermaid\nflowchart LR\n A -->\n```\n", "e.pdf")):
+            open(src, "a").write(bad)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                out = render(src, os.path.join(tmp, name))
+            assert os.path.getsize(out) > 1000 and bool(bad) == ("could not draw" in err.getvalue()), (name, err.getvalue())
     assert "overflow-wrap: anywhere" in CSS  # long unbroken URLs must wrap, not shrink the page
     print("selftest ok")
 
@@ -133,6 +345,8 @@ if __name__ == "__main__":
         os.execv(venv_python(), [venv_python(), os.path.abspath(__file__), *sys.argv[1:]])
     if "--selftest" in sys.argv:
         selftest()
+    elif "--templates" in sys.argv:
+        print(TEMPLATES)
     else:
         args = [a for a in sys.argv[1:]]
         if not args or args[0].startswith("-"):
