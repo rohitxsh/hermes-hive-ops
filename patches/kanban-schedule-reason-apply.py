@@ -5,7 +5,8 @@ to re-park it by hand (three times on one board on 5 Dec). This makes `reason` r
 required with guidance, and the handler refuses an empty reason with a message that says what to write, so the agent
 corrects it in the same turn. The admin CLI (`hermes kanban schedule`) is unchanged.
 2026-12-10: the description now opens with the required reason, because a deferred tool shows agents only its
-first sentence and they kept calling it without one. Idempotent; `--check` only reports. Re-run after `hermes update`."""
+first sentence and they kept calling it without one.
+2026-12-24: a filler reason ("placeholder", "tbd", ...) is refused too (two cards parked with nothing to wake them). Idempotent; `--check` only reports. Re-run after `hermes update`."""
 import shutil
 import sys
 from pathlib import Path
@@ -24,6 +25,14 @@ EDITS = [
      '\\"Waiting for PR #<n> to merge\\", \\"Waiting for the automatic GitHub Actions checks for PR #<n>\\" or '
      'SCHEDULED_UNTIL=<ISO time with offset>; call kanban_schedule again with it")\n'
      '    until = args.get("until")\n'),
+    (ROOT / "tools/kanban_tools.py",
+     '    until = args.get("until")\n'
+     '    _check(until is None or isinstance(until, str), "until must be a string")\n',
+     '    until = args.get("until")\n'
+     '    # local patch (2026-12-24): a filler reason wakes nothing either\n'
+     '    _check(reason.strip(" .<>[]()").lower() not in {"", "placeholder", "tbd", "todo", "reason", "test", "n/a", "none"}, '
+     '"reason is a filler word: nothing would wake this card; call kanban_schedule again with the real wait")\n'
+     '    _check(until is None or isinstance(until, str), "until must be a string")\n'),
     (ROOT / "tools/kanban_tools_schemas.py",
      '        "reason": _prop("string", (\n'
      '            "Optional reason or machine-readable wake-up marker recorded on "\n'
