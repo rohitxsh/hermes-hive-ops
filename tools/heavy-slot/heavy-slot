@@ -201,7 +201,7 @@ def main(argv):
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
     fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note)   # a card listed after it queued still moves up
     if fd is None:
-        print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
+        print(f"heavy-slot: no slot within {wait}s; nothing ran. Queue it again yourself, this needs no admin", file=sys.stderr)
         return 75
     if superseded(note):
         os.close(fd)
