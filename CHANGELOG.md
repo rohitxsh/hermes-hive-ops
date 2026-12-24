@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `inbox`: `reask_hours` asks people again, by day, about an unanswered question that holds up other work; backlog questions stay in the weekly list.
+- `inbox`: `runners` turns an offline self-hosted CI runner into its owner's action item, in a channel (once per outage) and in their inbox, until it is back.
+- Rule 89: a finish line. A feature closes when its acceptance criteria work on a real build; later findings that no user would meet go to the backlog, not to new cards or follow-up pull requests.
 - Hermes v1.1.0: the compact `kanban_show` patch is ported to its new card reader (it only trims very large reads itself), and the delegation fallback self-test follows the module's new place.
 - Disk growth is reported only when three more days like the last one would fill the disk; daily ups and downs no longer raise an alert.
 - Self-check: a scheduled report that could not be delivered is listed for 48 hours, with where to find it, not until the job's next run.
