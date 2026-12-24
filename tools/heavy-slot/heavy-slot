@@ -70,7 +70,7 @@ def tickets():
 
 
 QUICK = int(os.environ.get("HEAVY_SLOT_QUICK") or 300)   # seconds a --quick run may take
-FIRST = os.environ.get("HEAVY_SLOT_FIRST") or os.path.expanduser("~/agents/heavy-slot-first")
+FIRST = os.path.expanduser("~/agents/heavy-slot-first")
 
 
 def first_card(cwd, path=FIRST):
