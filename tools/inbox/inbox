@@ -4,7 +4,8 @@ No model calls.
 
   inbox setup                create the forum channel and one post per person (idempotent; ids saved in the config)
   inbox digest               post each person's full list in their post (daily cron), mentioning them once
-  inbox new                  post only items that became theirs since the last run (cron every 10 min; silent if none)
+  inbox new                  post only items that became theirs since the last run (cron every 10 min; silent if none);
+                             also asks again about blockers, and reports offline CI runners (config, see below)
   inbox show [KEY]           print what would be posted, without posting
   inbox note KEY... < FILE   post a one-off note (stdin) in these people's posts, mentioning each once
   inbox --selftest
@@ -13,16 +14,22 @@ Config ~/agents/inbox/config.json:
   {"guild": "...", "category": "...", "forum": null, "profile": "<PM profile for pending-human's repo>",
    "default": "<key of the person who gets items with no named owner>",
    "focus": "<optional regex on titles: matching PRs and cards are the current focus and come first>",
+   "reask_hours": <optional: ask again about a blocker nobody answered for this long, by day, at most this often>,
+   "runners": <optional: {"repo": "owner/name", "owner": "<person key>", "channel": "<id>"}: a self-hosted CI runner that
+              goes offline becomes this person's action item, in the channel (once per outage) and in their inbox>,
    "people": [{"key": "...", "name": "...", "discord": "<user id>", "aliases": ["..."], "github": ["..."], "post": null}]}
+A blocker is a question in the current focus, or one whose card holds up other open cards; backlog questions are not.
 Items come from `pending-human` (Kanban cards waiting on people, with their latest reason) and open PRs that need a
 person (assignees and review requests by GitHub login). A card belongs to everyone whose alias or <@id> appears in
 its reason (the waiting-on-people rule writes "waiting on <person> for <what>"); a card naming nobody goes to the
 default person under "Needs an owner". The bot token is read from the sealed credential and never printed."""
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -68,7 +75,7 @@ def api(tok, method, path, body=None):
             raise
 
 
-LATER = re.compile(r"post-?launch|after (?:the )?launch|backlog prioriti[sz]ation", re.I)
+LATER = re.compile(r"^deferred\b|post-?launch|after (?:the )?launch|backlog prioriti[sz]ation", re.I)
 WAIT = re.compile(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", re.I)
 
 
@@ -282,7 +289,7 @@ def group_same(entries, min_n=3):
 FULL_LIST_WDAY = 0   # Monday: the morning post lists everything; other days only the current work (18 Dec)
 
 
-def render(person, items, guild, full, repo_url=None, people=(), today=None, collapse=True):
+def render(person, items, guild, full, repo_url=None, people=(), today=None, collapse=True, title=None):
     today = today or time.localtime()
     if full and collapse and today.tm_wday != FULL_LIST_WDAY:
         # Questions outside the current focus (config "focus") stay on their cards; on other mornings they are one line,
@@ -303,7 +310,7 @@ def render(person, items, guild, full, repo_url=None, people=(), today=None, col
     if not entries:
         return f"{me} Nothing is waiting on you today." if full else ""
     order = sorted(entries, key=lambda e: (e["priority"] if e["priority"] < 3 else 3, not e["golive"], -e["count"], -(e["hours"] or 0)))
-    first = order if not full else order[:DO_FIRST]
+    first = order if not (full or title) else order[:DO_FIRST]
     rest = [e for e in order if e not in first]
 
     def block(i, e):
@@ -318,7 +325,8 @@ def render(person, items, guild, full, repo_url=None, people=(), today=None, col
 
     total = sum(e["count"] for e in entries)
     if not full:
-        return f"{me} **New for you** ({len(entries)}):\n\n" + "\n\n".join(block(i + 1, e) for i, e in enumerate(first))
+        return (f"{me} **{title or 'New for you'}** ({len(entries)}):\n\n" + "\n\n".join(block(i + 1, e) for i, e in enumerate(first))
+                + (f"\n\n-# {len(rest)} more in your morning list." if rest else ""))
     shared = [n for e in entries for n in e["with"]]
     top = max(set(shared), key=shared.count) if shared else None
     if top and shared.count(top) * 2 >= len(entries):
@@ -372,7 +380,6 @@ def chunks(text, n=1900):
 def wait_from_comments(db_path, cards):
     """A card created blocked keeps a placeholder reason ("initial_status") while its worker names the wait in a
     comment: use the newest comment that says "waiting on/for <who>" as the reason for such cards."""
-    import sqlite3
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         for c in cards:
@@ -409,6 +416,71 @@ def append_recorded_waits(out, conf, repo):
 
 def new_items(items, seen):
     return [i for i in items if not i.get("recorded_wait") and i["id"] not in seen]
+
+
+DAY = range(9, 21)      # local hours in which people are asked again or told about a runner
+RUNNER_MIN = 30 * 60    # a runner offline for less than this is a restart, not an outage
+
+
+def holding_up(db_path):
+    """Cards with an open card behind them."""
+    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+        return {r[0] for r in db.execute("select distinct l.parent_id from task_links l join tasks t on t.id = l.child_id "
+                                         "where t.status not in ('done', 'archived')")}
+
+
+def blockers(items, held, hours):
+    """Unanswered for `hours`, and either current-focus work or a card other cards wait behind; never post-launch backlog."""
+    return [i for i in items if (i.get("hours") or 0) >= hours and not i.get("later")
+            and (i.get("priority", 3) < 3 or i["id"] in held)]
+
+
+def reask_due(conf, state, key, now):
+    """True by day, once `reask_hours` have passed since this person last got a list, a new question or a re-ask."""
+    last = max(state.get(k, {}).get(key, 0) for k in ("_last_new", "_last_digest", "_last_reask"))
+    return bool(conf.get("reask_hours")) and time.localtime(now).tm_hour in DAY and now - last >= conf["reask_hours"] * 3600
+
+
+def offline_runners(repo):
+    """Names of the repo's offline self-hosted runners, or None when GitHub can't be asked (keep what we knew)."""
+    try:
+        r = subprocess.run([f"{H}/.local/bin/gh", "api", f"repos/{repo}/actions/runners"], capture_output=True, text=True, timeout=30)
+        return [x["name"] for x in json.loads(r.stdout)["runners"] if x["status"] == "offline"] if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return None
+
+
+def runner_items(names, state, now):
+    """Action items for runners offline over RUNNER_MIN. state["_runners"] = {name: {"since", "told"}}; back online clears it."""
+    known = state.setdefault("_runners", {})
+    if names is not None:
+        for n in [n for n in known if n not in names]:
+            del known[n]
+        for n in names:
+            known.setdefault(n, {"since": now})
+    return [{"id": f"runner-{n}-{int(r['since'])}", "title": f"CI runner {n} is offline",
+             "summary": "Ask: Can you bring it back online? Why: Until then checks run on slower or paid machines. "
+                        "Nothing to reply: this closes by itself when it is back.",
+             "hours": (now - r["since"]) / 3600, "link": None, "thread": None, "owner_missing": False, "priority": 0, "runner": n}
+            for n, r in sorted(known.items()) if now - r["since"] >= RUNNER_MIN]
+
+
+def add_runner_items(items, conf, state, now):
+    """Puts them in the owner's list, in place of a card that asks for the same runner."""
+    c = conf.get("runners")
+    if not c:
+        return []
+    down = runner_items(offline_runners(c["repo"]), state, now)
+    names = [d["runner"] for d in down]
+    items[c["owner"]] = down + [i for i in items[c["owner"]] if not any(n in i["title"] for n in names)]
+    return down
+
+
+def runner_notice(discord, item):
+    since = time.strftime("%d %b %H:%M", time.localtime(time.time() - item["hours"] * 3600))
+    return (f"<@{discord}> **Action item: bring the CI runner {item['runner']} back online.** It has been offline since {since}.\n"
+            "Until then checks run on slower or paid machines. Nothing to reply: this closes by itself when it is back. "
+            "It is in your inbox too.")
 
 
 def gather(conf):
@@ -567,14 +639,25 @@ def main(args):
             print(f"noted in {p['key']}'s inbox")
         return
     items = gather(conf)
+    now = time.time()
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    down = add_runner_items(items, conf, state, now)
     if cmd == "show":
         for p in conf["people"]:
             if not args[1:] or p["key"] in args[1:]:
                 extra = stalled_summary(items, conf["people"], conf["default"]) if p["key"] == conf["default"] else ""
                 print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True, conf.get('_repo'), conf['people'], collapse=False)}{extra}\n")
         return
-    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     tok = None
+    if cmd == "new" and time.localtime(now).tm_hour in DAY:
+        for d in down:
+            if not state["_runners"][d["runner"]].get("told"):
+                owner = next(p["discord"] for p in conf["people"] if p["key"] == conf["runners"]["owner"])
+                tok = tok or token()
+                api(tok, "POST", f"/channels/{conf['runners']['channel']}/messages",
+                    {"content": runner_notice(owner, d), "allowed_mentions": {"users": [owner]}})
+                state["_runners"][d["runner"]]["told"] = now
+    held = holding_up(f"{H}/.hermes/kanban.db") if cmd == "new" and conf.get("reask_hours") else set()
     for p in conf["people"]:
         mine = items[p["key"]]
         seen = set(state.get(p["key"], []))
@@ -591,8 +674,14 @@ def main(args):
         if text and p.get("post") and (cmd == "digest" or (fresh and seen is not None and p["key"] in state)):
             tok = tok or token()
             post(tok, p, text)
-            if cmd == "new":
-                last[p["key"]] = time.time()
+            state.setdefault("_last_new" if cmd == "new" else "_last_digest", {})[p["key"]] = now
+        elif cmd == "new" and p.get("post") and not fresh and reask_due(conf, state, p["key"], now):
+            again = blockers(mine, held, conf["reask_hours"])
+            if again:
+                tok = tok or token()
+                post(tok, p, render(p, again, conf["guild"], False, conf.get("_repo"), conf["people"],
+                                    title="Still waiting on you, and it holds up other work"))
+                state.setdefault("_last_reask", {})[p["key"]] = now
         # a new question the digest left out as "older" was not shown yet: keep it new, so the next note carries it
         hidden = {i["id"] for i in fresh if i.get("priority", 3) >= 3} if collapse and time.localtime().tm_wday != FULL_LIST_WDAY else set()
         state[p["key"]] = sorted(i["id"] for i in mine if i["id"] not in hidden)
@@ -643,6 +732,21 @@ def selftest():
     summ = stalled_summary({"a": [], "b": [{"hours": 100}, {"hours": 10}]}, people, "a")
     assert "B: 1 item(s) waiting 3+ days, oldest 4 days" in summ, summ
     assert stalled_summary({"a": [], "b": [{"hours": 5}]}, people, "a") == ""
+    # asking again: blockers only, by day, not sooner than reask_hours after the last list, note or re-ask
+    old = [mk(1, 1, 7), mk(2, 3, 90), mk(3, 3, 90), mk(4, 1, 2), dict(mk(5, 4, 90), later=True)]
+    assert [i["id"] for i in blockers(old, {"c3", "c5"}, 6)] == ["c1", "c3"]
+    noon, conf = time.mktime(time.strptime("2026-12-24 12:00", "%Y-%m-%d %H:%M")), {"reask_hours": 6}
+    assert reask_due(conf, {}, "b", noon) and not reask_due({}, {}, "b", noon) and not reask_due(conf, {}, "b", noon + 10 * 3600)
+    assert not reask_due(conf, {"_last_digest": {"b": noon - 3600}}, "b", noon)
+    assert reask_due(conf, {"_last_digest": {"b": noon - 9000 * 3}, "_last_reask": {"a": noon}}, "b", noon)
+    again = render(me, [mk(n, 1, 9) for n in range(6)], "g", False, people=[me], title="Still waiting on you")
+    assert again.startswith("<@9> **Still waiting on you** (6):") and again.endswith("-# 2 more in your morning list."), again
+    st = {}                                                  # a runner: quiet for 30 min, kept when GitHub fails, cleared when back
+    assert runner_items(["pi"], st, noon) == [] and runner_items(None, st, noon + 60) == []
+    it = runner_items(None, st, noon + 3600)
+    assert [i["runner"] for i in it] == ["pi"] and it[0]["hours"] == 1 and "bring it back online?" in render(me, it, "g", False, people=[me])
+    assert runner_items([], st, noon + 7200) == [] and st["_runners"] == {}
+    assert runner_notice("9", it[0]).startswith("<@9> **Action item: bring the CI runner pi back online.**")
     return _selftest_orig()
 
 
@@ -683,7 +787,7 @@ def _selftest_orig():
     assert the_ask("Blocked — needs the four answers: provider, account.") == "Blocked — needs the four answers:"
     assert the_ask("waiting on Owner for " + "x " * 200).endswith("…") and len(the_ask("waiting on Owner for " + "x " * 200)) <= 220
     assert out["a"][2]["summary"] == "Waiting on devops1 for the provider."
-    import sqlite3, tempfile
+    import tempfile
     with tempfile.TemporaryDirectory() as d:
         dbp = f"{d}/k.db"
         db = sqlite3.connect(dbp)
