@@ -675,10 +675,10 @@ class CheckWakes(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.wakes), 2, self.wakes)
 
-    def test_run_wake_needs_every_named_run_done_and_a_fresh_complete_result(self):
+    def test_run_wake_needs_a_fresh_complete_result(self):
         self.since = time.time() - 60
         self.reason = 'Waiting on runs repo-issue-8 and repo-issue-9-r2 to finish. SCHEDULED_UNTIL=2099-01-01T00:00:00Z'
-        self.run_file('repo-issue-8', 'DONE')
+        self.run_file('repo-issue-8', 'DONE', age=-3600)   # finished before the park: not news while the other runs
         self.run_file('repo-issue-9-r2', 'QUEUED')
         self.run_file('repo-issue-9', 'DONE')   # a different run whose name is a prefix of a named one
         self.tick()
@@ -694,6 +694,28 @@ class CheckWakes(unittest.TestCase):
         self.assertEqual(len(self.wakes), 1, self.wakes)
         self.assertIn('repo-issue-9-r2 (result written)', self.wakes[0])
         self.assertNotIn('repo-issue-9 ', self.wakes[0])
+
+    def test_each_of_several_named_runs_wakes_the_card_as_it_finishes(self):
+        # 24 Dec: a card parked on three independent runs slept an hour after the first one ended
+        self.since = time.time() - 60
+        self.reason = 'Waiting on runs repo-issue-8 and repo-issue-9-r2. SCHEDULED_UNTIL=2099-01-01T00:00:00Z'
+        self.run_file('repo-issue-8', 'RUNNING')
+        self.run_file('repo-issue-9-r2', 'QUEUED')
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        self.run_file('repo-issue-8', 'DONE')
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.assertIn('repo-issue-8 (DONE)', self.wakes[0])
+        self.assertNotIn('repo-issue-9-r2', self.wakes[0])
+        self.since = time.time() + 1   # re-parked with the same reason: the finished run is old news
+        self.tick()
+        self.assertEqual(len(self.wakes), 1, self.wakes)
+        self.run_file('repo-issue-9-r2', 'DONE', age=5)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.wakes), 2, self.wakes)
+        self.assertIn('repo-issue-9-r2 (DONE)', self.wakes[1])
 
     def test_qa_label_does_not_answer_a_wait_for_a_persons_yes(self):
         view = {'state': 'OPEN', 'headRefOid': HEAD, 'reviewDecision': '', 'comments': [], 'reviews': [],

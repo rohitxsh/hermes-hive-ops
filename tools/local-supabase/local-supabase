@@ -3,7 +3,7 @@
 # Synthetic data only; never point this at a hosted project or use customer data.
 #   local-supabase start <repo-dir>   start on a helper-owned loopback bridge; RAM minimum 3000 MB
 #   local-supabase status <repo-dir>  allowlisted local API/public key/mailbox fields (JSON; no privileged keys)
-#   local-supabase code <email>       newest synthetic 6-digit code from the loopback test mailbox
+#   local-supabase code <email>       newest synthetic 6- or 8-digit code from the loopback test mailbox
 #   local-supabase run <repo-dir> -- <cmd...>  run cmd (e.g. supabase/scripts/check.sh, db reset) on the owned network
 #   local-supabase stop <repo-dir>    stop only the owned stack and delete its disposable volumes/network
 #   local-supabase --cli-version     version of the caller-selected CLI (or VM default); no stack access
@@ -108,8 +108,8 @@ q = urllib.parse.urlencode({'query': f'to:"{email}"', 'limit': 1})
 msgs = get('/api/v1/search?' + q).get('messages') or []
 if not msgs: sys.exit('no message in the local test mailbox')
 m = get('/api/v1/message/' + urllib.parse.quote(msgs[0]['ID'], safe=''))
-codes = re.findall(r'(?<![A-Za-z0-9])(\d{6})(?![A-Za-z0-9])', (m.get('Text') or '') + ' ' + re.sub(r'<[^>]+>', ' ', m.get('HTML') or ''))
-if not codes: sys.exit('newest message has no 6-digit code')
+codes = re.findall(r'(?<![A-Za-z0-9])(\d{6}|\d{8})(?![A-Za-z0-9])', (m.get('Text') or '') + ' ' + re.sub(r'<[^>]+>', ' ', m.get('HTML') or ''))
+if not codes: sys.exit('newest message has no 6- or 8-digit code')
 print(codes[0])
 PY
 }
@@ -170,7 +170,7 @@ case "$cmd" in
     esac ;;
   code) [ -n "$arg" ] || { usage; exit 2; }; code_for "$arg" ;;
   --selftest)
-    [ "$(printf 'Your code is 123456\n' | grep -oE '[0-9]{6}')" = 123456 ] && grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" || exit 1
+    grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" || exit 1
     # Edge runtime: left out unless the repo enables it and has a function to serve.
     arg=$(mktemp -d); trap 'rm -rf "$arg"' EXIT
     mkdir -p "$arg/supabase/functions/f"; conf="$arg/supabase/config.toml"
@@ -181,6 +181,29 @@ case "$cmd" in
     for t in 'project_id = "x"' $'[edge_runtime]\nenabled = false'; do
       printf '%s\n' "$t" > "$conf"
       grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime not enabled' >&2; exit 1; }
+    done
+    # Codes: 6 or 8 digits (otp_length), read from a fake loopback mailbox; other lengths are not codes.
+    python3 - "$arg/port" <<'PY' &
+import http.server, json, sys, urllib.parse
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path.endswith('/search'): d = {'messages': [{'ID': urllib.parse.parse_qs(u.query)['query'][0].split('"')[1].split('@')[0]}]}
+        else: d = {'Text': '', 'HTML': '<p>Your code is <strong>%s</strong></p>' % u.path.rsplit('/', 1)[1]}
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(d).encode())
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as f: f.write('%d\n' % s.server_port)
+s.serve_forever()
+PY
+    mailbox=$!; trap 'kill "$mailbox" 2>/dev/null || true; rm -rf "$arg"' EXIT
+    for _ in $(seq 50); do [ -s "$arg/port" ] && break; sleep 0.1; done
+    MAILPIT="http://127.0.0.1:$(cat "$arg/port")"
+    for c in 123456 12345678; do
+      [ "$(code_for "$c@example.test")" = "$c" ] || { echo "selftest: code $c not read" >&2; exit 1; }
+    done
+    for c in 1234567 123456789; do
+      ! code_for "$c@example.test" >/dev/null 2>&1 || { echo "selftest: $c taken as a code" >&2; exit 1; }
     done
     echo 'local-supabase selftest ok' ;;
   *) usage; [ -z "$cmd" ] || [ "$cmd" = -h ] || [ "$cmd" = --help ] || exit 2 ;;

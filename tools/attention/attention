@@ -29,6 +29,7 @@
                              wakes them all. A parked card naming a detached run (`claude-runs/<name>` or the bare name)
                              wakes when a teammate files `admin: unblock <card> <what cleared it>` (not past a person
                              or a hold), and once that run's .status leaves RUNNING/QUEUED, or its .json is complete and newer than the park
+                             (several runs named: as each one finishes)
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
@@ -1074,7 +1075,8 @@ RUN_BUSY = {"RUNNING", "QUEUED", "PENDING", "WAITING", "STARTING"}
 
 def finished_runs(reason, since, folder=None):
     """[(name, state, mtime)] for the detached coding runs a park names (a `claude-runs/<name>` path, or a bare <name>
-    that has a .status/.json file there), once every one of them has finished; [] while any is running or unknown.
+    that has a .status/.json file there): all of them once every one has finished, else those that finished after the
+    park (24 Dec: a card on three independent runs slept an hour after the first ended); [] when none did.
     Finished: <name>.status (written by the run's .run.sh wrapper) holds anything but RUNNING/QUEUED; without a status
     file, <name>.json was written after the park and its last line is complete JSON (claude --output-format json)."""
     folder = folder or f"{H}/.local/state/claude-runs"
@@ -1087,23 +1089,24 @@ def finished_runs(reason, since, folder=None):
     # bare names: run names look like "<repo>-issue-N-r1"; a short or one-word stem would match ordinary words
     names |= {s for s in stems if len(s) >= 8 and "-" in s and s in reason
               and re.search(rf"(?<![\w.-]){re.escape(s)}(?![\w-])", reason)}
-    out = []
+    out, busy = [], False
     for name in sorted(names):
         status, result = f"{folder}/{name}.status", f"{folder}/{name}.json"
         try:
             if os.path.exists(status):
                 word = (open(status).read().split() or ["RUNNING"])[0]
                 if word.upper() in RUN_BUSY:
-                    return []
-                out.append((name, word, os.path.getmtime(status)))
+                    busy = True
+                else:
+                    out.append((name, word, os.path.getmtime(status)))
             elif os.path.exists(result) and os.path.getmtime(result) > (since or 0):
                 json.loads((open(result).read().strip().splitlines() or [""])[-1])
                 out.append((name, "result written", os.path.getmtime(result)))
             else:
-                return []
+                busy = True
         except (OSError, ValueError):
-            return []
-    return out
+            busy = True
+    return [r for r in out if r[2] > (since or 0)] if busy else out
 
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
@@ -1453,7 +1456,8 @@ def pr_resume():
                 continue
             names = ", ".join(f"{n} ({word})" for n, word, _ in runs)
             rc, out = resume_card(t, f"Resumed automatically: the detached run it waited for has finished: {names}. "
-                                     f"Read its result and carry on.")
+                                     f"Read its result and carry on. If the card still needs another run, park again "
+                                     f"naming only the runs that have not finished.")
             if rc == 0:
                 done[t["id"]] = t["since"]
                 state["run_woken"] = (state["run_woken"] + [run_key])[-500:]

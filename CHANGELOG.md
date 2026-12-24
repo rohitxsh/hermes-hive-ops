@@ -5,6 +5,11 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention`: a card parked on several coding runs wakes as each one finishes, not only when all are done.
+- `local-supabase code` reads 8-digit sign-in codes as well as 6-digit ones.
+- Kanban patch: a filler reason such as "placeholder" is refused when a card is parked; nothing would ever wake that card.
+- `outbound-guard`: five three-digit issue numbers in a read-only `gh` loop no longer count as a card number.
+- Rule 15: private GitHub images are downloaded before they are looked at; the vision tools can't open their links.
 - `heavy-slot`: a card listed as `<id> first` goes ahead of every other long run, for the one card a chain of others waits for.
 - `coding-run start`: when every coding slot is taken, the run queues and starts by itself, first come, first served. It used to be refused, and parked cards kept losing their place.
 - Tested on Hermes Agent v1.1.0; every local patch applies unchanged.
