@@ -33,6 +33,7 @@
   attention --selftest
 State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
 memory; only expiry dates are cached."""
+import contextlib
 import datetime as dt
 import glob
 import hashlib
@@ -1367,6 +1368,29 @@ def pages_terminal_outcome(spec, get=pages_api):
     return None
 
 
+NO_CHECKS = "No repository-required checks are configured"
+
+
+def fix_contracts(conn):
+    """A parked card whose merged PR can never meet its completion contract, because the repository has no required
+    checks: make the contract local-only, as Hermes' own refusal advises, and wake the card so its owner can close it."""
+    rows = conn.execute("""select t.id, t.completion_contract, (select payload from task_events e where e.task_id = t.id
+        and e.kind = 'pr_acceptance' order by e.id desc limit 1) from tasks t
+        where t.status in ('scheduled', 'blocked') and t.completion_contract like 'https://github.com/%/pull/%'""").fetchall()
+    for tid, pr, payload in rows:
+        if not str(json.loads(payload or "{}").get("detail", "")).startswith(NO_CHECKS):
+            continue
+        rc, out = run(["gh", "pr", "view", pr, "--json", "state", "--jq", ".state"])
+        if rc or out.strip() != "MERGED":
+            continue
+        with conn:
+            conn.execute("update tasks set completion_contract = 'local-only' where id = ? and completion_contract = ?", (tid, pr))
+        rc, _ = run([f"{H}/.local/bin/hermes", "kanban", "unblock", tid, "--reason",
+                     "Resumed automatically: the completion contract is now local-only (the PR is merged and the "
+                     "repository has no required checks). Complete the card."])
+        print(f"{'🔧' if rc == 0 else '⚠️'} {tid}: completion contract set to local-only{'' if rc == 0 else ', but it did not wake'}")
+
+
 def pr_resume():
     db = f"{H}/.hermes/kanban.db"
     if not os.path.exists(db):
@@ -1384,6 +1408,11 @@ def pr_resume():
     APPROVAL_CARDS.clear()
     ci_changed = False
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    try:
+        with contextlib.closing(sqlite3.connect(db, timeout=10)) as rw:
+            fix_contracts(rw)
+    except (sqlite3.Error, ValueError) as e:   # never at the cost of the wakes below
+        print(f"attention: completion contracts not checked: {e}", file=sys.stderr)
     limits = load("config.json", {}).get("model_wake_limits", {})
     active = model_slots(c) if limits else {}
     repo = load("config.json", {}).get("default_repo", "")
@@ -1935,6 +1964,17 @@ def selftest():
                      "('u', 'scheduled', '{\"reason\": \"after https://github.com/o/r/pull/9\"}');")
     assert owns_pr(oc, "u", "team-dev", "o/r", "88") and not owns_pr(oc, "u", "team-dev", "o/r", "9")
     assert not owns_pr(oc, "u", "team-dev", "o/r", "8")
+    # a merged PR in a repository without required checks: contract corrected, card woken; an open PR is left alone
+    fc, woke, real_run = sqlite3.connect(":memory:"), [], globals()["run"]
+    fc.executescript("create table tasks(id, status, completion_contract); create table task_events(id integer primary key, task_id, kind, payload);")
+    for n, why in ((1, NO_CHECKS + "; x"), (2, NO_CHECKS), (3, "Required checks failed")):
+        fc.execute("insert into tasks values (?, 'scheduled', ?)", (f"t_{n}", f"https://github.com/o/r/pull/{n}"))
+        fc.execute("insert into task_events(task_id, kind, payload) values (?, 'pr_acceptance', ?)", (f"t_{n}", json.dumps({"detail": why})))
+    globals()["run"] = lambda cmd, **k: (0, "OPEN" if cmd[3].endswith("/2") else "MERGED") if cmd[0] == "gh" else (woke.append(cmd[3]) or 0, "")
+    with contextlib.redirect_stdout(None):
+        fix_contracts(fc)
+    globals()["run"] = real_run
+    assert woke == ["t_1"] and [r[0] == "local-only" for r in fc.execute("select completion_contract from tasks order by id")] == [True, False, False]
     # pr-resume: dev asks for review, QA passes and parks the card, a person approves -> back to dev, then resumed;
     # a FOCUS HOLD card with an approved PR stays parked
     h0, H = H, tempfile.mkdtemp(dir=D)
