@@ -12,7 +12,8 @@ a check that needs under 5 minutes: it goes ahead of all other runs and is stopp
 30 s waited 35-48 min behind 20-minute prechecks). One quick check may also run beside a long run while at least 5 GB
 of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
-kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority. Tickets of
+kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority, and so does any run that
+has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
 queued, and removes it afterwards (a check that refuses a used checkout failed only after hours in the queue, 23 Dec);
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out or a newer --fresh run of the same
@@ -81,6 +82,13 @@ def first_card(cwd, path=FIRST):
         return False
     cwd = cwd.rstrip("/") + "/"
     return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
+
+
+AGED = 8 * 3600   # seconds after which a normal run joins the priority group, keeping its arrival time
+
+
+def moves_up(cwd, queued, path=FIRST):
+    return time.time() - queued >= AGED or first_card(cwd, path)
 
 
 def room_beside(need_mb=None):
@@ -191,7 +199,7 @@ def main(argv):
     cwd = os.getcwd()
     queued = time.time()
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
-    fd = acquire(priority, wait, promoted=lambda: first_card(cwd), quick=quick, note=note)   # a card listed after it queued still moves up
+    fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note)   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran", file=sys.stderr)
         return 75
@@ -278,6 +286,7 @@ def selftest():
         assert not first_card("/h/.hermes/kanban/workspaces/t_bbbb2222/src", os.path.join(d, "first"))
         assert not first_card("/h/.hermes/kanban/workspaces/t_aaaa1111x/src", os.path.join(d, "first"))
         assert not first_card("/anything", os.path.join(d, "missing"))
+        assert moves_up("/anything", time.time() - AGED - 1) and not moves_up("/anything", time.time(), os.path.join(d, "missing"))
         holder = acquire(False, 5)
         assert holder is not None
         QUICK_FREE_MB = 0                                     # memory free: one quick check runs beside, a second waits
