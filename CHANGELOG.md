@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `patches/update-hermes.sh`: the restart after an update waits at most 30 minutes, then happens anyway. A gateway left on the old version made new card workers crash.
 - `kanban-doctor`: ready cards aren't reported as stuck while dispatch is paused for a gateway restart.
 - `kanban-github`: a card note that times out no longer stops the sync; it is sent on the next run.
 - Rule 08: agents raise dev and test limits themselves while the worst case stays inside a free allowance, with a hard cap below it.

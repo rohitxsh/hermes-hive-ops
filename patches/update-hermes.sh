@@ -106,10 +106,12 @@ for t in md-pdf discord-send; do echo "  $t selftest: $(cd /tmp && $t --selftest
 
 # 6. graceful restart only when every patch check passes; otherwise leave the gateway on the old code and say so
 if [ -z "$bad" ] && [ "$ok" = "$n" ]; then
-  sudo -n systemd-run --unit hermes-restart-idle --collect $H/.local/bin/hermes-restart-idle --webui 2>&1 | tail -1 | sed 's/^/  /'
-  restart="Graceful restart queued (hermes-restart-idle)."
+  # --force: the restart must happen. Card workers start from the new files and the old gateway can refuse them (24 Dec,
+  # v1.0.8 -> v1.1.0: the restart gave up after an hour of chat turns and 24 cards crashed).
+  sudo -n systemd-run --unit hermes-restart-idle --collect $H/.local/bin/hermes-restart-idle --webui --max-wait 1800 --max-wait-kanban 1800 --force 2>&1 | tail -1 | sed 's/^/  /'
+  restart="Restart queued (hermes-restart-idle; waits up to 30 min for running work, then restarts anyway)."
 else
-  echo "  NOT restarting: patch checks $ok/$n (failing:$bad). Port them, then queue hermes-restart-idle."
+  echo "  NOT restarting: patch checks $ok/$n (failing:$bad). Port them, then queue hermes-restart-idle --force soon: new cards may crash until the gateway runs the new version."
   restart="NOT restarted: patch checks $ok/$n, failing:$bad."
 fi
 printf '%s
