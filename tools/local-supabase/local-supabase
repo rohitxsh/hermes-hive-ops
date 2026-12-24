@@ -17,9 +17,11 @@ export PATH="$HOME/.local/bin:$PATH"
 # Always trimmed; storage-api, imgproxy and edge-runtime follow the repo's settings (see excludes()).
 EXCLUDE_BASE=studio,realtime,logflare,vector,supavisor,postgres-meta
 MIN_MB=${LOCAL_SUPABASE_MIN_MB:-3000}
+WAIT=${LOCAL_SUPABASE_WAIT:-420}   # seconds start waits for another stack or for memory: longer than a heavy-slot --quick run
 MAILPIT=${LOCAL_SUPABASE_MAILPIT:-http://127.0.0.1:54324}
 cmd=${1:-}; arg=${2:-}
 running() { docker ps -a --format '{{.Names}}' | grep -E '^supabase_' || true; }
+free_mb() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
 usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
 require_cli() {
   [ -f "$cli" ] && [ -x "$cli" ] || { echo 'local-supabase: no executable Supabase CLI on PATH or in ~/.local/bin' >&2; exit 127; }
@@ -143,11 +145,20 @@ case "$cmd" in
     # Serialize this helper's lifecycle; native CLI users must still coordinate the shared VM slot.
     mkdir -p "$HOME/.cache/local-supabase"
     exec 9>"$HOME/.cache/local-supabase/lifecycle.lock"
-    flock -n 9 || { echo 'another local-supabase lifecycle command is active' >&2; exit 3; }
+    # start holds the lock only while the VM is free: the other stack's owner needs it to stop.
+    until=$((SECONDS + WAIT))
+    if [ "$cmd" = start ]; then
+      while ! flock -n 9 || [ -n "$(running)" ] || [ "$(free_mb)" -lt "$MIN_MB" ]; do
+        flock -u 9
+        [ "$SECONDS" -lt "$until" ] || break
+        sleep 3
+      done
+    fi
+    flock -w "$WAIT" 9 || { echo 'another local-supabase lifecycle command is active' >&2; exit 3; }
     case "$cmd" in
       start)
-        r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM); contact its owner:\n%s\n' "$r" >&2; exit 3; }
-        avail=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+        r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM) and did not stop in time; contact its owner:\n%s\n' "$r" >&2; exit 3; }
+        avail=$(free_mb)
         [ "$avail" -ge "$MIN_MB" ] || { echo "only ${avail} MB RAM available (needs ${MIN_MB}); wait or use CI" >&2; exit 4; }
         [ -z "$(docker volume ls --format '{{.Name}}' | grep -F "_$project" || true)" ] || { echo 'existing project volumes; refusing to reuse unknown data' >&2; exit 5; }
         # Refuse reuse: a failed prior run must be stopped with its original repo/config first.
@@ -182,6 +193,13 @@ case "$cmd" in
       printf '%s\n' "$t" > "$conf"
       grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime not enabled' >&2; exit 1; }
     done
+    # start waits for another stack to stop: 3 = it never did, 4 = it did and the next check (memory) ran
+    h="$arg/home"; mkdir -p "$h/.local/bin"; printf 'project_id = "x"\n' > "$conf"
+    printf '#!/bin/sh\n[ "$1" = ps ] && [ ! -e "$HOME/gone" ] && echo supabase_db_other\nexit 0\n' > "$h/.local/bin/docker"
+    printf '#!/bin/sh\n' > "$h/.local/bin/supabase"; chmod +x "$h/.local/bin/"*
+    start() { rc=0; HOME="$h" LOCAL_SUPABASE_WAIT=$1 LOCAL_SUPABASE_MIN_MB=99999999 bash "$0" start "$arg" 2>/dev/null || rc=$?; }
+    start 1; [ "$rc" = 3 ] || { echo "selftest: started beside another stack ($rc)" >&2; exit 1; }
+    (sleep 1; touch "$h/gone") & start 5; [ "$rc" = 4 ] || { echo "selftest: did not wait for the other stack ($rc)" >&2; exit 1; }
     # Codes: 6 or 8 digits (otp_length), read from a fake loopback mailbox; other lengths are not codes.
     python3 - "$arg/port" <<'PY' &
 import http.server, json, sys, urllib.parse
