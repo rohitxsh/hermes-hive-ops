@@ -80,7 +80,7 @@ class ProjectSnapshot(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(calls, [first[0], changed[0]] * 2)
         self.assertFalse(out)
-        self.assertIn('aborted before any mutation (fail closed): project items: missing or changing totalCount', err[-1])
+        self.assertIn('aborted before any mutation (fail closed): project items: totalCount changed between pages', err[-1])
 
     def test_missing_count_or_bad_page_is_not_retried(self):
         start = ('items', None)
@@ -104,7 +104,7 @@ class ProjectSnapshot(unittest.TestCase):
         rc, calls, out, err = self.run_sync([(start, connection(1, node)),
             (nested, {'node': {'labels': connection(3, {'name': 'qa-passed'})}})])
         self.assertEqual((rc, calls, out), (1, [start, nested], []))
-        self.assertIn('labels: missing or changing totalCount', err[0])
+        self.assertIn('labels: totalCount changed between pages', err[0])
 
     def test_fresh_view_during_prewrite_recheck_cancels_stale_move(self):
         start = ('items', None)

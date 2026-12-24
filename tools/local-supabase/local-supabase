@@ -14,8 +14,8 @@ cli=$(type -P supabase || true)
 cli=${cli:-$default_cli}
 [[ "$cli" = /* ]] || cli="$PWD/$cli"
 export PATH="$HOME/.local/bin:$PATH"
-# Always trimmed; storage-api and imgproxy follow the repo's [storage] settings (see excludes()).
-EXCLUDE_BASE=studio,realtime,edge-runtime,logflare,vector,supavisor,postgres-meta
+# Always trimmed; storage-api, imgproxy and edge-runtime follow the repo's settings (see excludes()).
+EXCLUDE_BASE=studio,realtime,logflare,vector,supavisor,postgres-meta
 MIN_MB=${LOCAL_SUPABASE_MIN_MB:-3000}
 MAILPIT=${LOCAL_SUPABASE_MAILPIT:-http://127.0.0.1:54324}
 cmd=${1:-}; arg=${2:-}
@@ -38,13 +38,17 @@ PY
 }
 excludes() {
   # storage-api runs when [storage] enabled (CLI default true); imgproxy only with image_transformation enabled.
+  # edge-runtime runs only when [edge_runtime] enabled = true is set and a supabase/functions/*/index.ts exists (saves RAM).
   python3 - "$arg/supabase/config.toml" "$EXCLUDE_BASE" <<'PY'
-import sys, tomllib
-with open(sys.argv[1], 'rb') as f: s = tomllib.load(f).get('storage') or {}
+import pathlib, sys, tomllib
+with open(sys.argv[1], 'rb') as f: c = tomllib.load(f)
+s = c.get('storage') or {}
 x = sys.argv[2].split(',')
 storage = s.get('enabled', True) is True
 if not storage: x.append('storage-api')
 if not storage or (s.get('image_transformation') or {}).get('enabled') is not True: x.append('imgproxy')
+functions = any(pathlib.Path(sys.argv[1]).parent.glob('functions/*/index.ts'))
+if (c.get('edge_runtime') or {}).get('enabled') is not True or not functions: x.append('edge-runtime')
 print(','.join(x))
 PY
 }
@@ -166,6 +170,18 @@ case "$cmd" in
     esac ;;
   code) [ -n "$arg" ] || { usage; exit 2; }; code_for "$arg" ;;
   --selftest)
-    [ "$(printf 'Your code is 123456\n' | grep -oE '[0-9]{6}')" = 123456 ] && grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" && echo 'local-supabase selftest ok' ;;
+    [ "$(printf 'Your code is 123456\n' | grep -oE '[0-9]{6}')" = 123456 ] && grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" || exit 1
+    # Edge runtime: left out unless the repo enables it and has a function to serve.
+    arg=$(mktemp -d); trap 'rm -rf "$arg"' EXIT
+    mkdir -p "$arg/supabase/functions/f"; conf="$arg/supabase/config.toml"
+    printf '[edge_runtime]\nenabled = true\n' > "$conf"
+    grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime without functions' >&2; exit 1; }
+    touch "$arg/supabase/functions/f/index.ts"
+    x=$(excludes); [ -n "$x" ] && ! grep -q edge-runtime <<< "$x" || { echo 'selftest: edge-runtime enabled' >&2; exit 1; }
+    for t in 'project_id = "x"' $'[edge_runtime]\nenabled = false'; do
+      printf '%s\n' "$t" > "$conf"
+      grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime not enabled' >&2; exit 1; }
+    done
+    echo 'local-supabase selftest ok' ;;
   *) usage; [ -z "$cmd" ] || [ "$cmd" = -h ] || [ "$cmd" = --help ] || exit 2 ;;
 esac

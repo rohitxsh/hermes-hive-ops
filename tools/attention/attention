@@ -621,6 +621,8 @@ def ci_finished(prs):
 
 PR_VIEWS = {}   # "repo#N" -> gh pr view of this pr-resume run (pr_approved's read or merge_ready's own), None if unreadable
 MERGE_FIELDS = "isDraft,headRefOid,reviewDecision,mergeStateStatus,latestReviews,statusCheckRollup"
+# The PM picking a backlog item is a manual event, not approval of the PR cited as background.
+PM_SELECTION = re.compile(r"\s*waiting (?:on|for) (?:the )?(?:\w+ )?PM(?:\s*\([\w-]+\))? to explicitly select\b", re.I)
 # the card waits for someone else to merge the PR: the merged-PR path wakes it, a merely CLEAN PR would only cost a re-park
 MERGE_WAIT = re.compile(r"(?:\bPR\s*#\d+|[\w.-]+/[\w.-]+#\d+|(?<![\w/])#\d+|/pull/\d+|\bthe PR)\s+(?:to\s+(?:be\s+)?merged?"
                         r"|must\s+(?:be\s+)?merged?|(?:is|was|gets|has(?:\s+been)?)\s+merged|merges)\b", re.I)
@@ -1383,14 +1385,19 @@ def pr_resume():
     active = model_slots(c) if limits else {}
     repo = load("config.json", {}).get("default_repo", "")
     waiting = kanban_waiting()
+    pm_author = load("config.json", {}).get("pm_author", "pm")
     for t in waiting:
+        # In the PM's explicit no-go park, PR citations are evidence, not wake conditions.
+        if t["status"] == "scheduled" and t["who"] == pm_author and re.match(r"\s*PM NO-GO:", t["reason"] or ""):
+            t["prs"] = []
+            continue
         # only the PR the wait names (reason or title): a PR merely mentioned in the body or comments woke unrelated cards
         t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], repo)
     pages_wait = load("config.json", {}).get("private_pages_event_wait")
     asks = wake_asks()
     for t in waiting:
         if (done.get(t["id"]) == t["since"] or (t["reason"] or "").startswith("FOCUS HOLD")
-                or newer_focus_hold(c, t, load("config.json", {}).get("pm_author", "pm"))):
+                or PM_SELECTION.match(t["reason"] or "") or newer_focus_hold(c, t, pm_author)):
             continue
         if pages_wait_matches(t, pages_wait):
             if model_wake_ok(t, limits, active):
@@ -1504,7 +1511,8 @@ def pr_resume():
             continue
         if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
             first_wait = re.split(r"\.(?:\s|$)", wait_part(reason), maxsplit=1)[0]
-            rounds = [(cid, url) for slug, num in prs
+            # a verdict wakes the card only for the PR its current wait names; later references are downstream work
+            rounds = [(cid, url) for slug, num in (pr_refs(first_wait, first_wait, repo) or prs)
                       if not any(not (nums := re.findall(r"(?:#|/pull/)(\d+)", m[0])) or num in nums
                                  for m in MERGE_WAIT.finditer(first_wait))
                       and (owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num))

@@ -3,7 +3,7 @@ TARGET = os.environ.get('HELPER', os.path.join(os.path.dirname(os.path.abspath(_
 
 class HelperTest(unittest.TestCase):
     def test_start_establishes_loopback_before_cli(self):
-        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as td:
+        with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             bins = root / '.local/bin'; bins.mkdir(parents=True)
             repo = root / 'repo'; (repo / 'supabase').mkdir(parents=True)

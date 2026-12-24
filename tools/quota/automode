@@ -13,7 +13,6 @@ import datetime
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 
@@ -84,9 +83,19 @@ def loop_job(profile):
 def install_gate(profile):
     """Put the monitor script where Hermes looks for it; a profile's own version stays."""
     scripts = os.path.join(q.profile_home(profile), "scripts")
-    if not os.path.exists(os.path.join(scripts, GATE)):
-        os.makedirs(scripts, exist_ok=True)
-        shutil.copy(os.path.join(os.path.dirname(os.path.realpath(__file__)), GATE), scripts)
+    target = os.path.join(scripts, GATE)
+    if os.path.lexists(target):
+        return
+    os.makedirs(scripts, exist_ok=True)
+    source = os.path.join(os.path.dirname(os.path.realpath(__file__)), GATE)
+    try:
+        with open(target, "x", encoding="utf-8") as gate:
+            gate.write("#!/usr/bin/env python3\n# wrapper: runs the source in place (setup/install.sh)\n"
+                       f"import runpy, sys\nsys.argv[0] = {source!r}\n"
+                       'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+    except FileExistsError:
+        return
+    os.chmod(target, 0o755)
 
 
 def set_flag(profile, enabled):
