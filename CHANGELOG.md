@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: a card listed as `<id> first` goes ahead of every other long run, for the one card a chain of others waits for.
 - `coding-run start`: when every coding slot is taken, the run queues and starts by itself, first come, first served. It used to be refused, and parked cards kept losing their place.
 - Tested on Hermes Agent v1.1.0; every local patch applies unchanged.
 - `heavy-slot`: a long run that has waited 15 minutes goes before further quick checks; a steady stream of quick checks could keep every long run out.

@@ -15,7 +15,8 @@ has waited 15 minutes, and 15 minutes have passed since the last long run ended,
 checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority, and so does any run that
-has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). Tickets of
+has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). A card listed as "<id> first"
+goes ahead of every other long run: for the one card that a chain of others waits for. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
 queued, and removes it afterwards (a check that refuses a used checkout failed only after hours in the queue, 23 Dec);
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out or a newer --fresh run of the same
@@ -75,15 +76,17 @@ QUICK = int(os.environ.get("HEAVY_SLOT_QUICK") or 300)   # seconds a --quick run
 FIRST = os.path.expanduser("~/agents/heavy-slot-first")
 
 
-def first_card(cwd, path=FIRST):
+def first_card(cwd, path=FIRST, lead=False):
     """True when cwd is inside a kanban workspace of a card listed in ~/agents/heavy-slot-first (one card id per
-    line, # comments): the owner's current focus goes ahead of other normal runs (20 Dec)."""
+    line, # comments): the owner's current focus goes ahead of other normal runs (20 Dec). lead: only a card marked
+    "<id> first"."""
     try:
         ids = [l.split("#")[0].strip() for l in open(path)]
     except OSError:
         return False
     cwd = cwd.rstrip("/") + "/"
-    return any(i and f"/kanban/workspaces/{i}/" in cwd for i in ids)
+    ids = [i.split() for i in ids if i]
+    return any(f"/kanban/workspaces/{i[0]}/" in cwd and (not lead or i[1:] == ["first"]) for i in ids)
 
 
 AGED = 8 * 3600   # seconds after which a normal run joins the priority group, keeping its arrival time
@@ -103,6 +106,15 @@ def room_beside(need_mb=None):
     return free >= (QUICK_FREE_MB if need_mb is None else need_mb) * 1024
 
 
+LEAD = 86400   # seconds a "first" card's ticket is dated back: longer than any other ticket has waited
+
+
+def waited(arrived):
+    """(seconds a long run's ticket has really waited, whether its card is marked "first")."""
+    s = time.time() - arrived / 1e9
+    return (s - LEAD, True) if s > LEAD else (s, False)
+
+
 LONG_DUE = 900   # seconds quick checks may keep going first while a long run waits
 
 
@@ -118,8 +130,8 @@ def last_long_end():
 
 def long_due():
     """True when a waiting long run must go before further quick checks."""
-    waiting = [t[1] / 1e9 for t in tickets() if t[1] >= 10**17]
-    return bool(waiting) and time.time() - max(min(waiting), last_long_end()) >= LONG_DUE
+    waits = [waited(t[1])[0] for t in tickets() if t[1] >= 10**17]
+    return bool(waits) and min(max(waits), time.time() - last_long_end()) >= LONG_DUE
 
 
 def busy(fd):
@@ -132,7 +144,7 @@ def busy(fd):
     return False
 
 
-def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note=""):
+def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note="", lead=False):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
     while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
     A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
@@ -140,7 +152,7 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
     move behind the long ones (group 2) until it has started."""
     os.makedirs(QUEUE, exist_ok=True)
     pid = pid or os.getpid()
-    name = f"{0 if priority else 1}-{time.time_ns() // (1000 if quick else 1)}-{pid}"
+    name = f"{0 if priority else 1}-{(time.time_ns() - lead * LEAD * 10**9) // (1000 if quick else 1)}-{pid}"
     path = os.path.join(QUEUE, name)
     with open(path, "w") as fh:
         fh.write(note)
@@ -202,7 +214,8 @@ def main(argv):
     if argv[:1] == ["--status"]:
         for prio, arrived, pid, _ in tickets():
             quick = arrived < 10**17   # microseconds, see acquire()
-            print(f"{'quick' if quick else 'normal' if prio else 'priority'} pid={pid} waiting {time.time() - arrived / (1e6 if quick else 1e9):.0f}s")
+            s, lead = (time.time() - arrived / 1e6, False) if quick else waited(arrived)
+            print(f"{'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {s:.0f}s")
         return 0
     usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
     quick, priority, fresh, wait, max_run = False, False, None, 86400, None
@@ -237,7 +250,8 @@ def main(argv):
     cwd = os.getcwd()
     queued = time.time()
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
-    fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note)   # a card listed after it queued still moves up
+    fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note,
+                 lead=not quick and first_card(cwd, lead=True))   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran. Queue it again yourself, this needs no admin", file=sys.stderr)
         return 75
@@ -324,6 +338,10 @@ def selftest():
         assert not first_card("/h/.hermes/kanban/workspaces/t_bbbb2222/src", os.path.join(d, "first"))
         assert not first_card("/h/.hermes/kanban/workspaces/t_aaaa1111x/src", os.path.join(d, "first"))
         assert not first_card("/anything", os.path.join(d, "missing"))
+        open(os.path.join(d, "lead"), "w").write("t_aaaa1111  # focus\nt_bbbb2222 first  # a chain waits for it\n")
+        for card, lead in (("t_aaaa1111", False), ("t_bbbb2222", True)):
+            assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"))
+            assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"), lead=True) == lead
         assert moves_up("/anything", time.time() - AGED - 1) and not moves_up("/anything", time.time(), os.path.join(d, "missing"))
         holder = acquire(False, 5)
         assert holder is not None
@@ -336,23 +354,24 @@ def selftest():
         assert acquire(True, 0.2, poll=0.05, quick=True) is None
         order = []
 
-        def waiter(tag, prio, delay, quick=False):
+        def waiter(tag, prio, delay, quick=False, lead=False):
             time.sleep(delay)
-            fd = acquire(prio, 10, pid=os.getpid(), poll=0.05, quick=quick)
+            fd = acquire(prio, 10, pid=os.getpid(), poll=0.05, quick=quick, lead=lead)
             order.append(tag)
             time.sleep(0.1)
             os.close(fd)
 
         ts = [threading.Thread(target=waiter, args=("normal", False, 0.0)),
               threading.Thread(target=waiter, args=("priority", True, 0.2)),
-              threading.Thread(target=waiter, args=("quick", True, 0.3, True))]
+              threading.Thread(target=waiter, args=("quick", True, 0.3, True)),
+              threading.Thread(target=waiter, args=("first", True, 0.4, False, True))]
         for t in ts:
             t.start()
-        time.sleep(0.5)
-        os.close(holder)          # release: quick, then priority, go first despite arriving later
+        time.sleep(0.7)
+        os.close(holder)          # release: quick, first, then priority go first despite arriving later
         for t in ts:
             t.join()
-        assert order == ["quick", "priority", "normal"], order
+        assert order == ["quick", "first", "priority", "normal"], order
         os.close(acquire(False, 0.2, poll=0.05))   # free again
         for ended, first in ((None, "long"), (time.time(), "quick")):   # a long run that is due goes before quick checks,
             if ended:                                                   # but not right after another long run
