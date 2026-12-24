@@ -16,7 +16,7 @@ LOADER.exec_module(send)
 
 class KnownTargetsTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.path.expanduser("~/.hermes/cache/scratch"))
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
         self.home_patch = patch.object(send, "HOME", str(self.home))

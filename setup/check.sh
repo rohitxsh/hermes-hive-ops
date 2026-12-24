@@ -1,6 +1,7 @@
 #!/bin/bash
 # Repository checks, run locally or in CI (.github/workflows/checks.yml):
-#   setup/check.sh            syntax of every shell and Python file, shellcheck errors, standalone selftests
+#   setup/check.sh            syntax of every shell and Python file, shellcheck errors, standalone selftests,
+#                             regression tests (tools/*/test_*.py)
 # Selftests run with an empty HOME, so nothing on this machine is read or changed. Ones that need a live Hermes
 # install (a hermes-agent checkout, its runtime packages, Chromium, installed copies) are skipped by name below.
 set -uo pipefail
@@ -64,5 +65,19 @@ for f in $files; do
   rm -rf "$home"
 done
 note "== $ran selftests passed"
+note "== regression tests"
+ran=0
+for f in $files; do
+  case "$f" in tools/*/test_*.py) ;; *) continue ;; esac
+  [ -f "$f" ] || continue
+  home=$(mktemp -d)
+  if out=$(HOME="$home" timeout 300 python3 "$f" 2>&1 </dev/null); then
+    ran=$((ran + 1))
+  else
+    note "FAIL $f"; printf '%s\n' "$out" | tail -n 15; fail=1
+  fi
+  rm -rf "$home"
+done
+note "== $ran regression tests passed"
 [ "$fail" = 0 ] && note "all checks passed" || note "checks failed"
 exit "$fail"

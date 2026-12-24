@@ -5,6 +5,14 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- The repository checks also run the tools' regression tests; three had gone stale unnoticed.
+- `hermes ops-rules apply` also updates each profile's own copy of the rule files, so an edit to a shared rule no longer leaves stale copies behind.
+- `coding-run` leaves the hosted Supabase account token out of every run.
+- `local-supabase` starts the Edge Function runtime only when the project enables it and has a function.
+- `kanban-github`: a title about a "seller card" is no longer mistaken for a board card.
+- `inbox`: `recorded_waits` in the config shows an already asked question in someone's full inbox without a new notice.
+- `attention`: a PM's `PM NO-GO:` park, or a card waiting for the PM to select it, does not wake on the pull requests it cites; a QA verdict wakes a card only for the pull request its wait names.
+- `automode` installs its monitor as a launcher of the shared script, so a later fix reaches every profile.
 - `pr-model`: every pull request description says which model, at which effort, wrote it, taken from the run records.
 - `attention`: a card parked with "Waiting for <card id> ..." wakes when that card finishes; the id was read as a person's name.
 - `attention`: a QA verdict that asks for changes wakes the waiting card also when QA edits its earlier comment instead of posting a new one.

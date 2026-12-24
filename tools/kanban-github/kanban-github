@@ -64,7 +64,8 @@ def sanitize(text):
 
 PUBLIC_INTERNAL = re.compile(
     r"\bt_[A-Za-z0-9_]+\b|(?:~|/home/[\w.-]+)/|"
-    r"\b(?:kanban|cards?|boards?|handoff\w*|parent|children|child|successors?|predecessors?|"
+    # "seller card" is a product screen, not a Kanban card: it turned issue titles into the fallback
+    r"\b(?:kanban|(?<!\bseller )cards?|boards?|handoff\w*|parent|children|child|successors?|predecessors?|"
     r"PM|queue\w*|dispatch\w*|workers?|workspace\w*|routing|triage|lanes?|"
     r"agent\w*|reassign\w*|reopen.review|final.PM|run\s*\d+|comment\s*\d+|AC\s*\d+)\b|"
     r"#(?:assistant|pm|design|architect|devops|dev|qa|growth|ops)\b|<[@#]",
@@ -864,6 +865,9 @@ def selftest():
     assert same_work_issues({"title": "Delete it", "body": "#11"}, issues, {}) == []  # no code: titles must match
     assert same_work_issues({"title": "GO-LIVE · check x", "body": "on tracker #3"}, [{"number": 3, "title": "GO-LIVE · tracker"}], {}) == []
     assert sanitize("See t_1234abcd and ~/work/x/docs/a.md in the Kanban card") == "See and in the task task"
+    assert public_text("Design: the seller card, \"How buyers see you\"") and public_text("Seller cards on every listing")
+    assert not public_text("Close the card") and not public_text("seller card: see the parent card")
+    assert not public_text("reseller card") and not public_text("seller kanban card")
     assert status_for("scheduled", "", "waiting on founder1 for facts", people) == "Awaiting Human Approval"
     assert status_for("scheduled", "", "waiting on capacity after v1.0", people) == "Paused"
     assert status_for("scheduled", "", "waiting on capacity after v1.0 (guard off the path, owner2 2026-11-09)", people) == "Paused"

@@ -241,6 +241,8 @@ def shape(items, person, people, repo_url):
         if it["id"].startswith("pr"):
             e["topic"] = it["title"]
             e["link"] = f"[PR #{it['id'][2:]}]({it['link']})"
+        elif n and it.get("recorded_wait"):
+            e["link"] = f"[#{n}]({it['link']})"
         elif n and repo_url:
             e["link"] = f"[#{n}]({repo_url}/issues/{n})"
         elif it.get("link"):
@@ -387,6 +389,28 @@ def wait_from_comments(db_path, cards):
     return cards
 
 
+def append_recorded_waits(out, conf, repo):
+    """Show previously delivered decisions without taking over a card's operational wait."""
+    if not repo:
+        return
+    target = rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)#issuecomment-([1-9]\d*)"
+    for record in conf.get("recorded_waits", []):
+        if not isinstance(record, dict):
+            continue
+        owner, link, title, summary = (record.get(k) for k in ("owner", "link", "title", "summary"))
+        if not all(isinstance(v, str) and v.strip() for v in (owner, link, title, summary)) or owner not in out:
+            continue
+        match = re.fullmatch(target, link)
+        if not match or any(issue_no(it) == int(match[1]) for it in out[owner] if not it["id"].startswith("pr")):
+            continue
+        out[owner].append(dict(id=f"recorded-{match[2]}", title=title, summary=summary, link=link,
+                               hours=None, thread=None, owner_missing=False, priority=1, recorded_wait=True))
+
+
+def new_items(items, seen):
+    return [i for i in items if not i.get("recorded_wait") and i["id"] not in seen]
+
+
 def gather(conf):
     ph = load_pending_human()
     db_path = f"{H}/.hermes/kanban.db"
@@ -405,6 +429,7 @@ def gather(conf):
     out = items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
     for key, it in route_requests(admin_requests(), conf["people"], conf["default"]):
         out.setdefault(key, []).append(it)
+    append_recorded_waits(out, conf, repo)
     return out
 
 
@@ -553,7 +578,7 @@ def main(args):
     for p in conf["people"]:
         mine = items[p["key"]]
         seen = set(state.get(p["key"], []))
-        fresh = [i for i in mine if i["id"] not in seen]
+        fresh = new_items(mine, seen)
         collapse = cmd == "digest" and bool(conf.get("focus"))   # without a focus nothing counts as "older"
         text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"], collapse=collapse)
         if cmd == "digest" and p["key"] == conf["default"]:

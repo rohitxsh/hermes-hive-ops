@@ -22,6 +22,7 @@ Selftest:  python3 __init__.py --selftest
 from __future__ import annotations
 
 import argparse
+import filecmp
 import fnmatch
 import glob
 import json
@@ -147,6 +148,28 @@ def run(action: str, dry: bool = False, root: str | None = None, dirs=None) -> l
     return changed
 
 
+def sync_copies(root: str | None = None, src: str | None = None) -> list[str]:
+    """Copy the shared plugin's rule files to the profiles' own copies, which are re-applied at gateway start."""
+    root = root or _root()
+    src = src or os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
+    if os.path.realpath(src) != os.path.realpath(os.path.join(root, "plugins", "ops-core", "rules")):
+        return []                                    # running from a profile's own copy: that one is not the source
+    names, done = {n for n in os.listdir(src) if n.endswith(".md")}, []
+    for dst in sorted(glob.glob(os.path.join(root, "profiles", "*", "plugins", "ops-core", "rules"))):
+        if os.path.realpath(dst) == os.path.realpath(src):
+            continue
+        old = {n for n in os.listdir(dst) if n.endswith(".md")}
+        new = [n for n in names if n not in old
+               or not filecmp.cmp(os.path.join(src, n), os.path.join(dst, n), shallow=False)]
+        for n in new:
+            shutil.copy2(os.path.join(src, n), dst)
+        for n in old - names:
+            os.remove(os.path.join(dst, n))
+        if new or old - names:
+            done.append(dst.split(os.sep)[-4])
+    return done
+
+
 def _cli_setup(p):
     p.add_argument("action", choices=["apply", "check", "show"])
     p.add_argument("profile", nargs="?", help="for show")
@@ -157,6 +180,8 @@ def _cli(args) -> int:
     if args.action == "show":
         print(block_for(args.profile or "default", load_rules(), leads(), coders()) or "(no rules apply)")
         return 0
+    if args.action == "apply" and not args.dry_run and (copies := sync_copies()):
+        print(f"synced the rule files of {len(copies)} profile(s): " + ", ".join(copies))
     changed = run(args.action, args.dry_run)
     verb = "would update" if args.action == "check" or args.dry_run else "updated"
     print(f"{verb} {len(changed)} SOUL(s)" + (": " + ", ".join(changed) if changed else ""))
@@ -502,6 +527,13 @@ def _selftest():
         os.makedirs(f"{d}/profiles/studio")
         open(f"{d}/profiles/studio/.env", "w").write("DISCORD_ALLOWED_USERS=1\nDISCORD_ALLOWED_ROLES='55, 56'\n")
         assert profile_users("studio", d) == {"1", "role:55", "role:56"} and profile_users("none", d) == set()
+    with tempfile.TemporaryDirectory() as d:                                                    # one shared source, exact copies
+        src, dst = f"{d}/plugins/ops-core/rules", f"{d}/profiles/acme/plugins/ops-core/rules"
+        os.makedirs(src), os.makedirs(dst)
+        for path, text in ((f"{src}/1.md", "new"), (f"{dst}/1.md", "old"), (f"{dst}/gone.md", "x"), (f"{dst}/keep.txt", "x")):
+            open(path, "w").write(text)
+        assert sync_copies(d, src) == ["acme"] and sync_copies(d, src) == [] and sync_copies(d, dst) == []
+        assert open(f"{dst}/1.md").read() == "new" and sorted(os.listdir(dst)) == ["1.md", "keep.txt"]
     print("selftest ok")
 
 
