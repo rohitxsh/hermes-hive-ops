@@ -16,7 +16,7 @@ checks (24 Dec: about 45 quick checks in an hour let no long run start). The def
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority, and so does any run that
 has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). A card listed as "<id> first"
-goes ahead of every other long run: for the one card that a chain of others waits for. Tickets of
+goes ahead of every other run, long or quick: for the one card that a chain of others waits for. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
 queued, and removes it afterwards (a check that refuses a used checkout failed only after hours in the queue, 23 Dec);
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out or a newer --fresh run of the same
@@ -110,7 +110,7 @@ LEAD = 86400   # seconds a "first" card's ticket is dated back: longer than any 
 
 
 def waited(arrived):
-    """(seconds a long run's ticket has really waited, whether its card is marked "first")."""
+    """(seconds a ticket (arrival in ns) has really waited, whether its card is marked "first")."""
     s = time.time() - arrived / 1e9
     return (s - LEAD, True) if s > LEAD else (s, False)
 
@@ -214,8 +214,8 @@ def main(argv):
     if argv[:1] == ["--status"]:
         for prio, arrived, pid, _ in tickets():
             quick = arrived < 10**17   # microseconds, see acquire()
-            s, lead = (time.time() - arrived / 1e6, False) if quick else waited(arrived)
-            print(f"{'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {s:.0f}s")
+            s, lead = waited(arrived * 1000 if quick else arrived)
+            print(f"{'quick-first' if quick and lead else 'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {s:.0f}s")
         return 0
     usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
     quick, priority, fresh, wait, max_run = False, False, None, 86400, None
@@ -251,7 +251,7 @@ def main(argv):
     queued = time.time()
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
     fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note,
-                 lead=not quick and first_card(cwd, lead=True))   # a card listed after it queued still moves up
+                 lead=first_card(cwd, lead=True))   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran. Queue it again yourself, this needs no admin", file=sys.stderr)
         return 75
@@ -364,14 +364,15 @@ def selftest():
         ts = [threading.Thread(target=waiter, args=("normal", False, 0.0)),
               threading.Thread(target=waiter, args=("priority", True, 0.2)),
               threading.Thread(target=waiter, args=("quick", True, 0.3, True)),
-              threading.Thread(target=waiter, args=("first", True, 0.4, False, True))]
+              threading.Thread(target=waiter, args=("first", True, 0.4, False, True)),
+              threading.Thread(target=waiter, args=("quick first", True, 0.5, True, True))]
         for t in ts:
             t.start()
-        time.sleep(0.7)
-        os.close(holder)          # release: quick, first, then priority go first despite arriving later
+        time.sleep(0.8)
+        os.close(holder)          # release: quick (the "first" card's before others), first, then priority go first
         for t in ts:
             t.join()
-        assert order == ["quick", "first", "priority", "normal"], order
+        assert order == ["quick first", "quick", "first", "priority", "normal"], order
         os.close(acquire(False, 0.2, poll=0.05))   # free again
         for ended, first in ((None, "long"), (time.time(), "quick")):   # a long run that is due goes before quick checks,
             if ended:                                                   # but not right after another long run
