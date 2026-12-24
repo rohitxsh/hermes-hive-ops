@@ -1106,7 +1106,7 @@ def finished_runs(reason, since, folder=None):
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
 ROLE_WAIT = re.compile(r"\bwaiting (?:on|for) (?:the )?(?:[a-z]+-)?(?:dev|devops|qa|pm|architect|architecture|design|growth|ops|"
-                       r"admin|assistant)\b", re.I)
+                       r"admin|assistant|t_[0-9a-f]{8})\b", re.I)
 
 
 def finished_cards(conn, tid, reason):
@@ -1781,6 +1781,7 @@ def selftest():
     mem.execute("create table tasks (id text, status text)")
     mem.executemany("insert into tasks values (?, ?)", [("t_aaaaaaaa", "done"), ("t_bbbbbbbb", "scheduled"), ("t_cccccccc", "archived")])
     assert finished_cards(mem, "t_dddddddd", "Waiting for DevOps to verify; recovery card t_aaaaaaaa should wake this card") == [("t_aaaaaaaa", "done")]
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa to finish QA on PR #5.") == [("t_aaaaaaaa", "done")]   # a card id is no person (24 Dec)
     assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa and t_bbbbbbbb to finish") == []          # one still open
     assert finished_cards(mem, "t_dddddddd", "waiting on Priya for the result of t_aaaaaaaa") == []              # a person's answer
     assert finished_cards(mem, "t_dddddddd", "Waiting for PR #5. On wake: read t_aaaaaaaa") == []                # names it only after the wait

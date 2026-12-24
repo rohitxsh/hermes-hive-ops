@@ -6,6 +6,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 ## Unreleased
 
 - `pr-model`: every pull request description says which model, at which effort, wrote it, taken from the run records.
+- `attention`: a card parked with "Waiting for <card id> ..." wakes when that card finishes; the id was read as a person's name.
 - `attention`: a QA verdict that asks for changes wakes the waiting card also when QA edits its earlier comment instead of posting a new one.
 - `kanban-github`: a person's comment or close on an issue also reaches the other cards waiting on a person for that issue, and tells the agent to stop naming whoever was asked first.
 - `kanban-github`: assignment changes copied to a card name the person who made them, not the assignee (GitHub lists the assignee as the actor).
