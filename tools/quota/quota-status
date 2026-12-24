@@ -11,7 +11,8 @@
                                    check that exact model, including its Fable weekly limit
 The two CLI gates also say paused while "max_coding_runs" detached runs (default 3; ~/agents/quota-caps.json) are
 RUNNING in ~/.local/state/claude-runs, with a retry time 30 minutes out: at a quota reset every parked coding card
-wakes at once, and a dozen parallel runs used a whole 5-hour window before the usage reading caught up.
+wakes at once, and a dozen parallel runs used a whole 5-hour window before the usage reading caught up. When only the
+slots are full, `coding-run start` queues the run itself (first come, first served).
 Options: --profile NAME (default: the calling agent's profile), --fresh (re-read usage instead of the
 few-minute cache). Usage nobody can read counts as available.
 """
@@ -96,6 +97,7 @@ def count_coding_runs(procs):
     return n
 
 
+QUEUE_HINT = ", or run `coding-run start` now: it queues for the next free slot, then park on its claude-runs/<name>"
 QUEUE_IDLE = 15 * 60   # a waiter that hasn't polled for this long has left the queue
 
 
@@ -122,6 +124,9 @@ def caller_waiter(runs_dir=RUNS_DIR, pid=None, proc=_proc):
         for a in argv[1:3]:
             if a.endswith(".sh") and os.path.dirname(os.path.realpath(os.path.join(cwd, a))) == root:
                 return f"{cur}:{start}:{os.path.basename(a)}"
+        # a run that `coding-run start` queued because every slot was taken (2026-12-24)
+        if len(argv) == 4 and os.path.basename(argv[1]) == "coding-run" and argv[2] == "_exec":
+            return f"{cur}:{start}:{argv[3]}"
         if ppid <= 1 or ppid == cur:
             return None
         cur = ppid
@@ -206,8 +211,8 @@ def coding_runs_free(limit, runs_dir=RUNS_DIR, now=None, live=None, me=None, que
     retry = (dt.datetime.fromtimestamp(now).astimezone() + dt.timedelta(minutes=30)).isoformat(timespec="seconds")
     if n < limit:
         return False, (f"{n} coding runs are running and {ahead} queued run(s) are ahead of this one "
-                       f"(limit {limit}; first come, first served); retry after {retry}")
-    return False, f"{n} coding runs are already running (limit {limit}); retry after {retry}"
+                       f"(limit {limit}; first come, first served); retry after {retry}{QUEUE_HINT}")
+    return False, f"{n} coding runs are already running (limit {limit}); retry after {retry}{QUEUE_HINT}"
 
 
 def selftest():
@@ -250,6 +255,10 @@ def selftest():
     assert caller_waiter("/runs", pid=8, proc=fp) == "7:5:w-1.sh"
     assert caller_waiter("/runs", pid=10, proc=fp) == "9:5:w-2.sh"   # relative script path, resolved via cwd
     assert caller_waiter("/runs", pid=11, proc=fp) is None              # a script elsewhere joins no queue
+    fake[12] = (1, 5, ["python3", "/home/u/agents/src/coding-run/coding-run", "_exec", "issue-7"], "/")
+    fake[13] = (1, 5, ["python3", "/home/u/.local/bin/coding-run", "start", "issue-7", "--cwd", "/"], "/")
+    assert caller_waiter("/runs", pid=12, proc=fp) == "12:5:issue-7"    # queued by coding-run
+    assert caller_waiter("/runs", pid=13, proc=fp) is None               # the start command itself waits behind the queue
     procs = {1: (0, ["systemd"]),
              10: (1, ["flock", "-w", "7200", "/x/mythos.lock", "claude", "-p", "Run"]), 11: (10, ["claude", "-p", "Run"]),
              20: (1, ["bash"]), 21: (20, ["claude", "-p", "Run"]),
