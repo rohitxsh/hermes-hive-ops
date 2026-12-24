@@ -144,9 +144,11 @@ def busy(fd):
     return False
 
 
-def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note="", lead=False):
+def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note="", lead=False,
+            leads=lambda: False):
     """Returns the open lock fd once this ticket is first and the lock is free, or None on timeout. promoted() is asked
-    while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec).
+    while a normal ticket waits: True moves it to the priority group, keeping its arrival time (23 Dec). leads()
+    is asked too: True dates the ticket back like one queued with lead (25 Dec).
     A quick ticket carries its arrival in microseconds, so it sorts ahead of every priority ticket (ns), also for
     waiters that started with an older copy of this file. When the lock is free and a long run is due, quick tickets
     move behind the long ones (group 2) until it has started."""
@@ -162,6 +164,11 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
         while True:
             if name.startswith("1-") and promoted():
                 name = "0" + name[1:]
+                os.replace(path, os.path.join(QUEUE, name))
+                path = os.path.join(QUEUE, name)
+            if not lead and leads():
+                lead, (group, arrived, _) = True, name.split("-")
+                name = f"{group}-{int(arrived) - LEAD * 10**9 // (1000 if quick else 1)}-{pid}"
                 os.replace(path, os.path.join(QUEUE, name))
                 path = os.path.join(QUEUE, name)
             if quick:
@@ -251,7 +258,8 @@ def main(argv):
     queued = time.time()
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
     fd = acquire(priority, wait, promoted=lambda: moves_up(cwd, queued), quick=quick, note=note,
-                 lead=first_card(cwd, lead=True))   # a card listed after it queued still moves up
+                 lead=first_card(cwd, lead=True),
+                 leads=lambda: first_card(cwd, lead=True))   # a card listed after it queued still moves up
     if fd is None:
         print(f"heavy-slot: no slot within {wait}s; nothing ran. Queue it again yourself, this needs no admin", file=sys.stderr)
         return 75
@@ -393,8 +401,14 @@ def selftest():
             assert order == ["quick"] and tickets() == [], order
         os.unlink(os.path.join(d, "heavy-slot.log"))
         listed = []                                           # a waiter listed while it waits moves up
-        assert acquire(False, 0.2, poll=0.05, promoted=lambda: listed.append([t[0] for t in tickets()]) or True) is not None
+        os.close(acquire(False, 0.2, poll=0.05, promoted=lambda: listed.append([t[0] for t in tickets()]) or True))
         assert listed == [[1]] and tickets() == [], listed
+        for quick in (False, True):                           # and to the front once it is marked "first"
+            old = os.path.join(QUEUE, f"0-{(time.time_ns() - 3600 * 10**9) // (1000 if quick else 1)}-{os.getppid()}")
+            open(old, "w").close()
+            assert acquire(True, 0.2, poll=0.05, quick=quick) is None
+            os.close(acquire(True, 1, poll=0.05, quick=quick, leads=lambda: True))
+            os.unlink(old)
         open(os.path.join(QUEUE, "0-1-999999"), "w").close()  # dead pid ticket is dropped
         assert all(t[2] != 999999 for t in tickets())
         t0 = time.monotonic()                                 # a hung command is stopped at max-run, children too
