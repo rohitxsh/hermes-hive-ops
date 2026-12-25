@@ -266,6 +266,7 @@ def start(a):
 def launch(argv, cwd, name):
     """Start the detached child in its own systemd user scope when possible, so restarting the gateway (whose
     cgroup the caller lives in) doesn't kill the run (21 Dec: a restart left a precheck "RUNNING" forever).
+    OOMPolicy=continue: a test killed for lack of memory fails alone instead of ending the whole run (25 Dec).
     Falls back to a plain new session when systemd-run --user isn't usable. Returns (process, scope unit or None)."""
     import time
     env = child_env()
@@ -273,7 +274,8 @@ def launch(argv, cwd, name):
     unit = "coding-run-" + re.sub(r"[^A-Za-z0-9_.-]", "-", name)[:80] + f"-{int(time.time())}"
     kw = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     if shutil.which("systemd-run", path=PATH) and not os.environ.get("CODING_RUN_NO_SCOPE"):
-        child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit] + argv, env=env, **kw)
+        child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "OOMPolicy=continue",
+                                  "--unit", unit] + argv, env=env, **kw)
         time.sleep(1)
         if child.poll() is None or child.returncode == 0:
             return child, unit + ".scope"

@@ -281,7 +281,7 @@ def group_same(entries, min_n=3):
             out.append(e)
         elif g[0] is e:
             out.append(dict(e, topic=f"{len(g)} items: " + "; ".join(short(x["topic"], 50) for x in g), grouped=True,
-                            count=sum(x["count"] for x in g), link=next((x["link"] for x in g if x["link"]), None),
+                            count=sum(x["count"] for x in g), link=next((x["link"] for x in g if x["link"]), ""),
                             hours=max((x["hours"] or 0) for x in g) or None, missing=any(x["missing"] for x in g)))
     return out
 
@@ -525,6 +525,8 @@ def route_requests(reqs, people, default):
             ask = ask[:1].upper() + ask[1:]   # the person's own list says what to do, not "Waiting on <them> to ..."
             for k in hit:
                 out.append((k, dict(it, summary=ask, priority=1)))
+        elif re.match(r"no (?:person|human|one) (?:is )?needed\b", note, re.I):
+            continue   # the note opens by saying nobody is needed and names no one it waits on (25 Dec)
         else:
             out.append((default, dict(it, summary="Needs you: " + first_sentence(note)) if note else it))
     return out
@@ -710,6 +712,9 @@ def selftest():
         routed = route_requests([dict(base, note="Waiting on Sam to add the secret name to the inventory.")], ppl, "r")
         assert routed[0][0] == "am" and routed[0][1]["summary"].startswith("Add the secret name"), routed
         assert route_requests([dict(base, note="Existing decision updated; no new ask.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No person needed (replaces the 20 Dec wait on Sam). PR in QA.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No person needed for A. Waiting on Sam to do B.")], ppl, "r")[0][0] == "am"
+        assert route_requests([dict(base, note="Tests pass, no person needed there; approve the cost.")], ppl, "r")[0][0] == "r"
         assert route_requests([dict(base, note="")], ppl, "r")[0] == ("r", dict(base))
     later = items_from([{"id": "c1", "title": "HG1-B1 backlog", "status": "scheduled",
                          "reason": "waiting on Bee for separate post-launch backlog prioritization."}],
@@ -726,6 +731,8 @@ def selftest():
     txt = render(me, [mk(1, 1, 5), mk(2, 3, 200), mk(3, 3, 100)], "g", True, people=[me], today=fri)
     assert "Item 1" in txt and "Item 2" not in txt and "2 older questions outside the current work (oldest 8 days)" in txt, txt
     assert "Item 2" in render(me, [mk(1, 1, 5), mk(2, 3, 200)], "g", True, people=[me], today=mon)
+    nolink = render(me, [dict(mk(n, 1, 5), summary="Waiting on Bee for the same answer.") for n in range(3)], "g", False, people=[me])
+    assert "3 items: " in nolink, nolink                                      # a group without any link renders (25 Dec crash)
     only_old = render(me, [mk(2, 3, 200)], "g", True, people=[me], today=fri)
     assert only_old.startswith("<@9> Nothing in the current work") and "1 older question outside" in only_old, only_old
     people = [{"key": "a", "name": "A", "discord": "1"}, {"key": "b", "name": "B", "discord": "2"}]

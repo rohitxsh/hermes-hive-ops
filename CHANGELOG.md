@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: when a machine runs out of memory, the test run is stopped first, not the scheduled jobs and card workers. `coding-run`: a test stopped for lack of memory fails alone instead of ending the whole coding run.
+- `issue-digest`: a note about an earlier occurrence no longer hides the same problem when it returns weeks later.
+- `quota-status --gate --codex-cli`: also pauses on the shared account's recorded refusal, not only on the profile's own.
+- `inbox`: a group of questions without any link no longer crashes the digest, and a note that opens with "no person needed" isn't listed as a question.
+- Self-check: a job that `automode off` paused on purpose isn't reported. `install-devtools.sh` lists ImageMagick with the base tools.
+- New patch `vision-shrunk-hint-apply.py`: when a tall or wide picture was shrunk too far to read, the vision tool tells the agent to look again piece by piece.
 - `attention pr-resume`: a parked card whose wait names an `admin: unblock` request as its wake is woken by that request even when the text also says something is on hold.
 - Rule 79: an agent that finds a teammate's parked card is waiting for something that can't work, such as a broken run, now wakes that card instead of only commenting.
 - `automode status`: asked for the default profile, it also names the profiles where auto mode is on, so its OFF is not taken for the whole machine.

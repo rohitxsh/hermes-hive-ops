@@ -13,7 +13,7 @@ if want base; then echo "== Base command-line tools agents reach for (from the d
   # from 14 days of agent runs on two VMs (30 Nov 2026): sqlite3, psql, fd, uv, pytest, PyMuPDF and friends were missing
   miss=""
   for c in sqlite3:sqlite3 rg:ripgrep fdfind:fd-find tree:tree psql:postgresql-client shellcheck:shellcheck yq:yq \
-           pipx:pipx pdfinfo:poppler-utils ffmpeg:ffmpeg; do command -v "${c%%:*}" >/dev/null || miss="$miss ${c#*:}"; done
+           pipx:pipx pdfinfo:poppler-utils ffmpeg:ffmpeg convert:imagemagick; do command -v "${c%%:*}" >/dev/null || miss="$miss ${c#*:}"; done
   for m in pytest:python3-pytest fitz:python3-fitz bs4:python3-bs4 PIL:python3-pil pandas:python3-pandas \
            matplotlib:python3-matplotlib yaml:python3-yaml; do /usr/bin/python3 -c "import ${m%%:*}" 2>/dev/null || miss="$miss ${m#*:}"; done
   [ -n "$miss" ] && echo "  run: sudo apt-get install -y$miss" || echo "  all present"
