@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Local Hermes patch (2026-12-25): say when a shrunk image is too small to read. vision_analyze halves a tall or wide
 image until its long side is at most 1568 px, so a full-page phone screenshot (360x8960) reaches the model 64 px wide.
-The scale note gave only the coordinate factors, and agents judged UI checks on it (Toolbit: 22 of 34 shrunk images in
+The scale note gave only the coordinate factors, and agents judged UI checks on it (one project: 22 of 34 shrunk images in
 a week). The note now also tells the agent to look again in pieces with `region`, which keeps full resolution.
 Idempotent; `--check` only reports; `--test` checks the patched function. Re-run after `hermes update`."""
 import shutil
