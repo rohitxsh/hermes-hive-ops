@@ -339,7 +339,18 @@ def main(argv):
         return code
     finally:
         log_run(queued, got, cwd, code)   # before the slot frees: waiters read the end of a long run from the log
+        hint = quick_hint(quick, got - queued, time.time() - got)
+        if hint:
+            print(hint, file=sys.stderr, flush=True)
         os.close(fd)
+
+
+def quick_hint(quick, waited_s, ran_s):
+    """What to tell a run that queued as a long one and was short (25 Dec: 99 of them waited 111 h in three days)."""
+    if quick or waited_s < 600 or ran_s > QUICK - 15:
+        return ""
+    return (f"heavy-slot: this waited {waited_s / 60:.0f} min and ran {ran_s:.0f} s. Queue the next run of it with --quick "
+            f"(up to {QUICK} s, goes ahead of long runs)")
 
 
 def log_run(queued, got, cwd, code):
@@ -428,6 +439,8 @@ def selftest():
             assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"), lead=True) == lead
         assert moves_up("/anything", time.time() - AGED - 1) and not moves_up("/anything", time.time(), os.path.join(d, "missing"))
         assert in_coding_cli({"CLAUDECODE": "1"}) and in_coding_cli({"CODEX_CI": "1"}) and not in_coding_cli({"HOME": "/h"})
+        assert "--quick" in quick_hint(False, 5000, 120) and not quick_hint(True, 5000, 120)
+        assert not quick_hint(False, 5, 120) and not quick_hint(False, 5000, 900)
         assert quick_ahead(2**30, os.getcwd()) == 0
         os.makedirs(QUEUE, exist_ok=True)
         for n, mine in ((time.time_ns() // 1000, True), (time.time_ns(), False)):   # a long run's ticket doesn't count
