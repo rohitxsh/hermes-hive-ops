@@ -368,9 +368,19 @@ def run_fresh(cmd, max_run, top, commit, prefix):
         shutil.rmtree(tree, ignore_errors=True)
 
 
+def oom_first():
+    """In the child: when the VM runs out of memory, the kernel stops this test run, not the scheduled jobs and card
+    workers (25 Dec: a 13 GB compile survived while four small workers, which carry 1000, were killed)."""
+    try:
+        with open("/proc/self/oom_score_adj", "w") as fh:
+            fh.write("1000")
+    except OSError:
+        pass   # the run matters more than its place in that order
+
+
 def run_capped(cmd, max_run, grace=30, cwd=None):
     """The command's exit code, or 124 after stopping it once it ran longer than max_run seconds."""
-    p = subprocess.Popen(cmd, start_new_session=True, cwd=cwd)   # own process group: the stop reaches its children too
+    p = subprocess.Popen(cmd, start_new_session=True, cwd=cwd, preexec_fn=oom_first)   # own process group: the stop reaches its children too
     try:
         return p.wait(timeout=max_run)
     except SystemExit:   # heavy-slot itself was stopped (SIGTERM): never leave the command running without the slot
@@ -484,6 +494,7 @@ def selftest():
         t0 = time.monotonic()                                 # a hung command is stopped at max-run, children too
         assert run_capped(["sh", "-c", "sleep 30 & sleep 30"], 1, grace=1) == 124 and time.monotonic() - t0 < 10
         assert run_capped(["sh", "-c", "exit 3"], 5) == 3
+        assert run_capped(["sh", "-c", "sh -c 'test $(cat /proc/self/oom_score_adj) = 1000'"], 5) == 0   # children too
         pidf = os.path.join(d, "pid")                         # stopping heavy-slot stops the command it runs
         hs = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--", "sh", "-c", f"echo $$ > {pidf}; exec sleep 60"],
                               env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s2")))

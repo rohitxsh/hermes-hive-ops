@@ -38,6 +38,13 @@ def codex_cli_allowed(windows):
     return True, ""
 
 
+def codex_cli_gate(profile_windows, account_windows):
+    """The profile's own reading, then the account's recorded refusal: ChatGPT is untracked, so a profile that hasn't
+    hit the limit itself reads "unknown" while the shared account is used up (25 Dec). Below 100% stays allowed."""
+    ok, why = codex_cli_allowed(profile_windows)
+    return codex_cli_allowed(q.used_up(account_windows)) if ok else (ok, why)
+
+
 RUNS_DIR = os.path.expanduser("~/.local/state/claude-runs")
 STALE = 6 * 3600   # a RUNNING status older than this is a leftover of a killed run
 
@@ -271,6 +278,8 @@ def selftest():
     assert not codex_cli_allowed(w(100.0))[0] and "used up" in codex_cli_allowed(w(100.0))[1]
     assert not codex_cli_allowed(w(99.0))[0]          # too close to start a run
     assert codex_cli_allowed(w(10.0)) == (True, "") and codex_cli_allowed(None) == (True, "")   # unreadable = available
+    assert not codex_cli_gate(None, w(100.0))[0] and not codex_cli_gate(w(100.0), None)[0]
+    assert codex_cli_gate(None, w(99.0))[0] and codex_cli_gate(None, None)[0]   # only a refusal counts, not a high reading
     print("selftest ok")
 
 
@@ -308,7 +317,7 @@ def main():
     getu = q.profile_usage(home, raw_usage, models=[a.model] if a.model else None)
 
     if a.gate and a.codex_cli:
-        ok, why = codex_cli_allowed(getu("openai-codex"))
+        ok, why = codex_cli_gate(getu("openai-codex"), raw_usage("openai-codex"))
         if ok:
             ok, why = coding_runs_free(max_coding_runs(), me=caller_waiter(), queue=True)
         print("ok" if ok else f"paused: {why}")

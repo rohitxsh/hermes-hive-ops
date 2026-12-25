@@ -384,7 +384,7 @@ def escalate(state, handled, now):
             continue
         r["escalated"] = now
         h = handled.get(r.get("id"))
-        if r.get("resolved_at") or r.get("known") or (h and h.get("reopened", 0) >= r.get("reopened", 0)):
+        if r.get("resolved_at") or r.get("known") or covers(h, r):
             continue  # closed, known, or the handler dealt with it (it tells the owner itself when they're needed)
         out.append(f"- `{r['id']}` {', '.join(r['profiles'])} · {r['level']}{' (back again)' if r.get('reopened') else ''} "
                    f"{r['source']}: {r['sample'][:220]}")
@@ -423,6 +423,24 @@ def load_handled():
         return {}
 
 
+def covers(h, r):
+    """Whether handled note h is about this occurrence of r. A record is deleted after KEEP_DAYS and starts again at
+    reopened 0 when the message returns; a note older than the record's first sighting is about the earlier one."""
+    if not h or h.get("reopened", 0) < r.get("reopened", 0):
+        return False
+    ts = h.get("ts")
+    if ts is None and h.get("at"):  # notes from before 25 Dec 2026 have only "MM-DD HH:MM"
+        now = datetime.datetime.now()
+        try:
+            at = datetime.datetime.strptime(f"{now.year}-{h['at']}", "%Y-%m-%d %H:%M")
+            if at > now + datetime.timedelta(days=1):
+                at = at.replace(year=now.year - 1)
+            ts = at.timestamp()
+        except ValueError:
+            return True
+    return ts is None or ts + 60 >= r.get("first", 0)
+
+
 def pending(state, handled):
     """Open alert-level issues the assistant hasn't handled since they last (re)opened; stable text for the monitor."""
     out = []
@@ -430,7 +448,7 @@ def pending(state, handled):
         if r.get("resolved_at") or r.get("known") or r["level"] not in ALERT:
             continue
         h = handled.get(r.get("id"))
-        if h and h.get("reopened", 0) >= r.get("reopened", 0):
+        if covers(h, r):
             continue
         # attention answers most wake requests within 5 minutes without a model; what is left comes here
         if "admin: unblock t_" in str(r.get("sample")) and time.time() - r.get("last", 0) < 420:
@@ -469,7 +487,7 @@ def render(state, now):
                 "|---|---|---|---|---|---|---|" + ("---|" if resolved else "") + "---|"]
         for r in rows:
             h = handled.get(r.get("id")) if not resolved else None
-            note = f"[assistant: {h['outcome']}] " if h and h.get("reopened", 0) >= r.get("reopened", 0) else ""
+            note = f"[assistant: {h['outcome']}] " if covers(h, r) else ""
             msg = note + r["sample"].replace("|", "\\|").replace("\n", " ")[:300]
             how = f"{stamp(r['resolved_at'])}: {r.get('resolved_how', '')} | ".replace("\n", " ") if resolved else ""
             out.append(f"| {r.get('id', '')} | {stamp(r['last'])} | {stamp(r['first'])} | {r['count']} | {', '.join(r['profiles'])} | "
@@ -547,7 +565,7 @@ issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
             return
         if len(args) < 3 or args[2] not in OUTCOMES:
             sys.exit("issues handled <id> " + "|".join(OUTCOMES) + ' "note"')
-        handled[r["id"]] = {"outcome": args[2], "note": " ".join(args[3:]), "at": stamp(time.time()),
+        handled[r["id"]] = {"outcome": args[2], "note": " ".join(args[3:]), "at": stamp(time.time()), "ts": time.time(),
                             "reopened": r.get("reopened", 0)}
         write_atomic(HANDLED, json.dumps(handled, indent=1))
         if args[2] in ("fixed", "transient"):
@@ -700,6 +718,14 @@ def selftest():
     assert not any("| WARNING |" in line or "plugins" in line for line in pending(s, {}))
     s["issues"]["REPORTED|tools|x"]["reopened"] = 1                      # came back after being handled
     assert any(line.startswith(rid) for line in pending(s, {rid: {"outcome": "asked", "reopened": 0}}))
+    # a note from before the record was deleted and recreated does not hide the new occurrence
+    s["issues"]["REPORTED|tools|x"]["reopened"] = 0
+    first = s["issues"]["REPORTED|tools|x"]["first"]
+    for old in ({"ts": first - 40 * 86400}, {"at": stamp(time.time() - 40 * 86400)}):
+        rec = {"id": rid, "first": time.time() if "at" in old else first}
+        assert not covers({"outcome": "transient", "reopened": 0, **old}, rec)
+    assert any(line.startswith(rid) for line in pending(s, {rid: {"outcome": "transient", "reopened": 0, "ts": first - 86400}}))
+    assert not any(line.startswith(rid) for line in pending(s, {rid: {"outcome": "asked", "reopened": 0, "ts": first + 5}}))
     # escalation: a new alert waits ESCALATE_AFTER; handled or closed ones are never posted, unhandled ones once
     e = {}
     new = ("ERROR|z|bang", "ERROR", "z", "team", "bang", now)

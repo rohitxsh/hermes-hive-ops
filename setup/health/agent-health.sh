@@ -367,6 +367,11 @@ try:  # the quota guard pauses jobs itself and resumes them when the limit reset
     ok |= {v.get("id") for v in json.load(open(f"{H}/.hermes/quota-guard.json")).get("paused", {}).values()}
 except (OSError, ValueError, AttributeError):
     pass
+def auto_off(jobs_file):
+    try:
+        return json.load(open(os.path.join(os.path.dirname(os.path.dirname(jobs_file)), "auto-mode.json"))).get("enabled") is False
+    except (OSError, ValueError, AttributeError):
+        return False
 out = []
 for f in [f"{H}/.hermes/cron/jobs.json"] + glob.glob(f"{H}/.hermes/profiles/*/cron/jobs.json"):
     try:
@@ -374,6 +379,8 @@ for f in [f"{H}/.hermes/cron/jobs.json"] + glob.glob(f"{H}/.hermes/profiles/*/cr
     except (OSError, ValueError):
         continue
     for j in js:
+        if j.get("name") == "Auto mode" and auto_off(f):  # `automode off` pauses this job on purpose
+            continue
         if j.get("state") == "paused" and j.get("id") not in ok:
             out.append(f"{f.split('/')[-3].replace('.hermes', 'default')} {j.get('id')} '{(j.get('name') or '')[:40]}'")
 print("; ".join(out))
