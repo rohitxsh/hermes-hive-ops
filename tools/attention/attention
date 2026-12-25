@@ -1110,6 +1110,26 @@ def finished_runs(reason, since, folder=None):
     return [r for r in out if r[2] > (since or 0)] if busy else out
 
 
+def failed_runs(tid, since, folder=None):
+    """[(name, state, mtime)] for detached runs started in this card's workspace that failed after it parked, named in
+    the park or not (25 Dec: a card parked on one run, and its failed release check went unread for an hour). Stopped,
+    timed-out-in-queue and replaced runs (exit 75 or 126 and up) don't count."""
+    folder, out = folder or f"{H}/.local/state/claude-runs", []
+    try:
+        fresh = [f for f in os.listdir(folder) if f.endswith(".status") and os.path.getmtime(f"{folder}/{f}") > (since or 0)]
+    except OSError:
+        return []
+    for f in sorted(fresh):
+        try:
+            word = open(f"{folder}/{f}").read().split()
+            code = int(word[1]) if word[:1] == ["DONE"] else 0
+            if 0 < code < 126 and code != 75 and f"/workspaces/{tid}/" in json.load(open(f"{folder}/{f[:-7]}.spec"))["cwd"] + "/":
+                out.append((f[:-7], f"failed, exit {code}", os.path.getmtime(f"{folder}/{f}")))
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            continue
+    return out
+
+
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
 ROLE_WAIT = re.compile(r"\bwaiting (?:on|for) (?:the )?(?:[a-z]+-)?(?:dev|devops|qa|pm|architect|architecture|design|growth|ops|"
                        r"admin|assistant|t_[0-9a-f]{8})\b", re.I)
@@ -1478,13 +1498,13 @@ def pr_resume():
                 print(f"🔋 {t['id']} ({t['who']}) resumed: {back}")
             continue
         # a detached Claude Code/Codex run the park names has finished: wake once per run instead of polling on a timer
-        runs = finished_runs(t["reason"], t["since"]) if t["status"] == "scheduled" else []
+        runs = (finished_runs(t["reason"], t["since"]) or failed_runs(t["id"], t["since"])) if t["status"] == "scheduled" else []
         run_key = f"{t['id']}:" + ",".join(f"{n}@{int(m)}" for n, _, m in runs)
         if runs and run_key not in state.setdefault("run_woken", []):
             if not model_wake_ok(t, limits, active):
                 continue
             names = ", ".join(f"{n} ({word})" for n, word, _ in runs)
-            rc, out = resume_card(t, f"Resumed automatically: the detached run it waited for has finished: {names}. "
+            rc, out = resume_card(t, f"Resumed automatically: a detached run of this card has finished: {names}. "
                                      f"Read its result and carry on. If the card still needs another run, park again "
                                      f"naming only the runs that have not finished.")
             if rc == 0:
@@ -1810,7 +1830,20 @@ def renewal_cmd(args):
     print("ok")
 
 
+def selftest_failed_runs():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, state, card in (("a-full", "DONE 1", "t_aaaa1111"), ("a-ok", "DONE 0", "t_aaaa1111"), ("a-old", "DONE 143", "t_aaaa1111"),
+                                  ("a-now", "RUNNING 2026", "t_aaaa1111"), ("b-full", "DONE 1", "t_bbbb2222")):
+            open(f"{d}/{name}.status", "w").write(state)
+            json.dump({"cwd": f"/h/workspaces/{card}"}, open(f"{d}/{name}.spec", "w"))
+        open(f"{d}/no-spec.status", "w").write("DONE 1")
+        assert [r[0] for r in failed_runs("t_aaaa1111", 1, d)] == ["a-full"]
+        assert failed_runs("t_aaaa1111", 9e10, d) == [] == failed_runs("t_aaaa1111", 1, f"{d}/none")
+
+
 def selftest():
+    selftest_failed_runs()
     import tempfile
     tmp = tempfile.mkdtemp(); os.makedirs(f"{tmp}/profiles/team-qa/logs/process-output")
     open(f"{tmp}/profiles/team-qa/logs/process-output/proc_aaaaaaaaaaaa.exit", "w").write("0\n")
