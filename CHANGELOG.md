@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: a run that waited long and then took under five minutes is told to use `--quick` next time. In three days 99 such runs had waited 111 hours.
 - `heavy-slot`: a test that a Claude Code or Codex run is waiting for queues with the priority runs. Two such runs sat three hours behind other work, each holding a coding slot, and one also a lock that a third run needed.
 - `coding-run list` and `coding-run log NAME`: agents kept trying them.
 - `ghx`: `GH_REPO` works as documented, a default repository can be set in `~/agents/ghx-default-repo`, and `--limit` means `--last`.
