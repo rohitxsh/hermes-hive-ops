@@ -18,6 +18,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot --quick`: further quick checks from one folder let other cards' checks go in between, so a test file split into many quick runs no longer holds up everyone else.
 - `heavy-slot`: a card listed as `<id> first` goes ahead of every other run, long or quick, for the one card a chain of others waits for. A run that is already waiting moves up too.
 - `coding-run start`: when every coding slot is taken, the run queues and starts by itself, first come, first served. It used to be refused, and parked cards kept losing their place.
+- `attention`: a card parked on one run also wakes when another detached run from its own workspace fails. A failed release check went unread for an hour because its card named a different run.
 - Tested on Hermes Agent v1.1.0; every local patch applies unchanged.
 - `heavy-slot`: a long run that has waited 15 minutes goes before further quick checks; a steady stream of quick checks could keep every long run out.
 - `workspace-clean`: removes old browser-test temp folders, and a stray `adb` or `Xvfb` server no longer keeps a finished card's folder.
