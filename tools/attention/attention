@@ -1177,6 +1177,7 @@ def finished_procs(reason, who, root=None):
 WAKE_ASK = re.compile(r"\s*admin: ?unblock (t_[0-9a-f]{8})\b[\s:.,\u2014-]*(.*)", re.S)
 WAKE_LATER = re.compile(r"(?:when|once|after|until)\b", re.I)      # the wait is not over yet
 HELD = re.compile(r"\bAsk:|\bhold\b|\bheld\b|\bdeferred\b|\bno automatic wake\b", re.I)
+WAKE_NAMED = re.compile(r"\badmin:? unblock\b", re.I)            # the park itself names a teammate's request as its wake
 PERSON_NAMED = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Engineer|Architect|Growth|Independent|Claude|Codex|Hermes|"
                           r"Git|Actions|Supabase)\w*\b)[A-Z][a-z]+\b")
 
@@ -1207,8 +1208,9 @@ def asked_wake(t, asks):
     a model run and about 5 minutes (23 Dec). The woken agent checks the claim itself and parks again if it is wrong."""
     who, why, at = asks.get(t["id"], ("", "", 0))
     reason = t["reason"] or ""
+    held = HELD.search(reason) and ("Ask:" in reason or not WAKE_NAMED.search(reason))
     if (t["status"] != "scheduled" or at <= (t["since"] or 0) or who == "default" or not in_scope(t["who"], who)
-            or HELD.search(reason) or PERSON_NAMED.search(reason)):
+            or held or PERSON_NAMED.search(reason)):
         return None
     return who, why
 
@@ -2118,10 +2120,11 @@ def selftest():
     at = asks["t_aaaaaaaa"][2]
     card = lambda reason, since=at - 60, who="team-dev", status="scheduled": {"id": "t_aaaaaaaa", "who": who, "since": since,
                                                                              "reason": reason, "status": status}
-    for ok in ("Waiting for Engineering's baseline PR", "Waiting for the DevOps recovery receipt", "waiting on QA round 2"):
+    for ok in ("Waiting for Engineering's baseline PR", "Waiting for the DevOps recovery receipt", "waiting on QA round 2",
+               "The pass stays ON HOLD. Waiting for the DevOps finding; DevOps wakes this card with an admin unblock"):
         assert asked_wake(card(ok), asks) == ("team-qa", "PR merged"), ok
     for no in ("waiting on Sam for approval of PR #5", "Runs done; also waiting on Sam for the key", "GO-LIVE hold: resume later",
-               "waiting on the team. Ask: which one?"):
+               "waiting on the team. Ask: which one?", "On hold, waiting on Sam; QA files an admin unblock"):
         assert asked_wake(card(no), asks) is None, no
     ac = sqlite3.connect(":memory:")
     ac.executescript("create table tasks(id, assignee); create table task_events(id integer primary key, task_id, kind, payload, created_at);"

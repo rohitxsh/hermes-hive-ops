@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention pr-resume`: a parked card whose wait names an `admin: unblock` request as its wake is woken by that request even when the text also says something is on hold.
 - Rule 79: an agent that finds a teammate's parked card is waiting for something that can't work, such as a broken run, now wakes that card instead of only commenting.
 - `automode status`: asked for the default profile, it also names the profiles where auto mode is on, so its OFF is not taken for the whole machine.
 - `md-pdf`: redesigned pages (page numbers, bookmarks, a contents box in long documents, coloured callouts, right-aligned number columns), ` ```mermaid ` and ` ```infographic ` (AntV Infographic) blocks drawn offline, and `-o name.png` for a chat picture. `md-pdf --templates` says which infographic suits what. Message rule: up to four visuals in one answer when each shows something different.
