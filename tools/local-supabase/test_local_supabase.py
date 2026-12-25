@@ -36,7 +36,7 @@ fi
                 self.assertIn('unsafe non-loopback', result.stderr)
                 self.assertIn('stop --workdir', (root / 'cli-calls').read_text())
                 self.assertIn('network rm', (root / 'docker-calls').read_text())
-            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**os.environ, 'HOME': td, 'LOCAL_SUPABASE_MIN_MB': '999999999'}, capture_output=True, text=True)
+            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**os.environ, 'HOME': td, 'LOCAL_SUPABASE_MIN_MB': '999999999', 'LOCAL_SUPABASE_WAIT': '1'}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 4, result.stderr)
 
     def test_mailbox_refuses_nonloopback_and_credentials(self):
