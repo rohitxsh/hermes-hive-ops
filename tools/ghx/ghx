@@ -11,15 +11,18 @@ of context. Nothing here is lost: every shortened item is marked and names the e
   ghx checks PR|SHA [-R owner/repo]       head commit and each check's result, failing and pending first
   ghx --selftest
 
-The repo defaults to the current directory's GitHub remote (gh's own rule) or GH_REPO.
+The repo is -R, the one in the link, GH_REPO, the current directory's GitHub remote (gh's own rule), or the one named in
+~/agents/ghx-default-repo (for a machine that works on one repository: card workspaces have no remote).
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 
 BODY_CHARS = 1500
+DEFAULT_REPO = os.path.expanduser("~/agents/ghx-default-repo")
 
 
 def gh(*args):
@@ -39,7 +42,15 @@ def repo_of(a):
     m = re.search(r"github\.com/([^/]+/[^/]+)/", a.target)
     if m:
         return m.group(1)
-    return gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+    if os.environ.get("GH_REPO"):   # `gh repo view` ignores it
+        return os.environ["GH_REPO"].removeprefix("github.com/")
+    r = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], capture_output=True, text=True)
+    if r.returncode == 0:
+        return r.stdout.strip()
+    try:
+        return open(DEFAULT_REPO).read().strip()
+    except OSError:
+        sys.exit(f"ghx: no repository here, add -R owner/repo ({r.stderr.strip()[:200]})")
 
 
 def first_line(body):
@@ -122,6 +133,10 @@ def cmd_checks(a):
 
 
 def selftest():
+    a = argparse.Namespace(repo=None, target="7")
+    os.environ["GH_REPO"] = "github.com/o/r"
+    assert repo_of(a) == "o/r" and repo_of(argparse.Namespace(repo="x/y", target="7")) == "x/y"
+    del os.environ["GH_REPO"]
     issue = {"number": 7, "title": "T", "state": "open", "labels": [{"name": "x"}], "html_url": "u", "body": "b" * 2000}
     cs = [{"id": i, "created_at": f"2026-12-0{i}T10:00:00Z", "user": {"login": "a"}, "html_url": f"c{i}",
            "body": f"**Line {i}** detail\nmore"} for i in range(1, 6)]
@@ -149,7 +164,7 @@ def main():
         s.add_argument("target")
         s.add_argument("-R", "--repo")
         if name == "thread":
-            s.add_argument("--last", type=int, default=3)
+            s.add_argument("--last", "--limit", type=int, default=3)
             s.add_argument("--since")
             s.add_argument("--body", action="store_true")
     a = ap.parse_args()

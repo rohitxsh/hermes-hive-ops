@@ -17,7 +17,8 @@ has waited 15 minutes, and 15 minutes have passed since the last long run ended,
 checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
 kanban workspace of a card listed in ~/agents/heavy-slot-first (one id per line) queue as priority, and so does any run that
-has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran). A card listed as "<id> first"
+has waited 8 hours (24 Dec: a check waited 6 h twice behind priority runs and never ran), and a run a coding CLI is
+waiting for (25 Dec: two coding runs sat 3 h in the queue, each holding a coding slot, one of them a lock others needed). A card listed as "<id> first"
 goes ahead of every other run, long or quick: for the one card that a chain of others waits for. Tickets of
 dead processes are removed. --fresh runs the command in a new worktree of the commit checked out when the run was
 queued, and removes it afterwards (a check that refuses a used checkout failed only after hours in the queue, 23 Dec);
@@ -89,6 +90,12 @@ def first_card(cwd, path=FIRST, lead=False):
     cwd = cwd.rstrip("/") + "/"
     ids = [i.split() for i in ids if i]
     return any(f"/kanban/workspaces/{i[0]}/" in cwd and (not lead or i[1:] == ["first"]) for i in ids)
+
+
+def in_coding_cli(env=os.environ):
+    """True inside a Claude Code or Codex run, which keeps its coding slot while it waits here. `coding-run` drops
+    these for the detached runs it starts."""
+    return any(env.get(k) for k in ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI"))
 
 
 AGED = 8 * 3600   # seconds after which a normal run joins the priority group, keeping its arrival time
@@ -311,7 +318,7 @@ def main(argv):
         print("heavy-slot: nested invocation would wait on itself; use one heavy-slot wrapper", file=sys.stderr)
         return 2
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    priority = priority or first_card(os.getcwd())
+    priority = priority or first_card(os.getcwd()) or in_coding_cli()
     cwd = os.getcwd()
     queued = time.time()
     note = f"{fresh[0]}\n{cmd}" if fresh else ""
@@ -420,6 +427,7 @@ def selftest():
             assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"))
             assert first_card(f"/h/.hermes/kanban/workspaces/{card}/src", os.path.join(d, "lead"), lead=True) == lead
         assert moves_up("/anything", time.time() - AGED - 1) and not moves_up("/anything", time.time(), os.path.join(d, "missing"))
+        assert in_coding_cli({"CLAUDECODE": "1"}) and in_coding_cli({"CODEX_CI": "1"}) and not in_coding_cli({"HOME": "/h"})
         assert quick_ahead(2**30, os.getcwd()) == 0
         os.makedirs(QUEUE, exist_ok=True)
         for n, mine in ((time.time_ns() // 1000, True), (time.time_ns(), False)):   # a long run's ticket doesn't count

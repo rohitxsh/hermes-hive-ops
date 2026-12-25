@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: a test that a Claude Code or Codex run is waiting for queues with the priority runs. Two such runs sat three hours behind other work, each holding a coding slot, and one also a lock that a third run needed.
+- `coding-run list` and `coding-run log NAME`: agents kept trying them.
+- `ghx`: `GH_REPO` works as documented, a default repository can be set in `~/agents/ghx-default-repo`, and `--limit` means `--last`.
+- Rule 15: `session_search` finds only your own sessions.
 - `heavy-slot`: when a machine runs out of memory, the test run is stopped first, not the scheduled jobs and card workers. `coding-run`: a test stopped for lack of memory fails alone instead of ending the whole coding run.
 - `issue-digest`: a note about an earlier occurrence no longer hides the same problem when it returns weeks later.
 - `quota-status --gate --codex-cli`: also pauses on the shared account's recorded refusal, not only on the profile's own.
