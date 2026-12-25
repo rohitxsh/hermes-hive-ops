@@ -11,6 +11,8 @@ runs died with `claude: command not found` because PATH was missing).
   coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
   coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
                              interactive chat run it as one background terminal job with notify_on_complete
+  coding-run log NAME        the last 60 lines of the run's output (tail works too)
+  coding-run list            the runs that are queued or running now
   coding-run stop NAME       stop your own run (queued or running) and mark it DONE 143
   coding-run reap            mark RUNNING runs whose process is gone as DONE 125 so their cards wake (cron every 10 min)
   coding-run --selftest
@@ -44,11 +46,12 @@ PATH = f"{H}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
 NAME = re.compile(r"^[\w.-]{1,120}$")
 # Account-wide hosted credentials a run never needs: runs use the local stack, deploys go through branches
 DROP_ENV = ("SUPABASE_ACCESS_TOKEN",)
+CODING_CLI = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI")   # heavy-slot: "a coding CLI waits for this"; a detached run has none
 
 
 def child_env():
-    """The caller's environment for a run: ~/.local/bin on PATH, DROP_ENV left out."""
-    return {k: v for k, v in dict(os.environ, PATH=PATH).items() if k not in DROP_ENV}
+    """The caller's environment for a run: ~/.local/bin on PATH, DROP_ENV and CODING_CLI left out."""
+    return {k: v for k, v in dict(os.environ, PATH=PATH).items() if k not in DROP_ENV + CODING_CLI}
 
 
 def paths(name):
@@ -350,6 +353,23 @@ def status(name):
     return 0 if m and m.group(1) == "0" else 1
 
 
+def show_log(name):
+    """The last lines of whichever output file the run writes."""
+    p = paths(name)
+    files = [p[k] for k in ("log", "jsonl", "json", "stderr") if os.path.exists(p[k]) and os.path.getsize(p[k])]
+    print(state(name) or f"{name}: unknown")
+    for f in files[:1]:
+        with open(f, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(f) - 6000))
+            print(f"{f} (end):", *fh.read().decode(errors="replace").splitlines()[-60:], sep="\n")
+    return 0 if state(name) else 3
+
+
+def running():
+    out = [(os.path.getmtime(f), os.path.basename(f)[:-7]) for f in glob.glob(f"{RUNS}/*.status")]
+    return [f"{n}  {state(n)}" for _, n in sorted(out) if state(n).startswith("RUNNING")]
+
+
 def wait(name, timeout):
     import time
     end = time.time() + timeout
@@ -445,6 +465,9 @@ def selftest():
     json.dump({"engine": "cmd", "argv": ["sh", "-c", 'echo "tok=${SUPABASE_ACCESS_TOKEN-unset} keep=$CODING_RUN_KEEP"'], "cwd": d, "heavy": False}, open(paths("t3")["spec"], "w"))
     open(paths("t3")["status"], "w").write("RUNNING x\n")
     execute("t3")
+    os.environ["CLAUDECODE"] = "1"
+    assert "CLAUDECODE" not in child_env()
+    assert show_log("t3") == 0 and show_log("nope") == 3 and not any(r.startswith("t3 ") for r in running())
     assert "tok=unset keep=kept" in open(paths("t3")["log"]).read() and "SUPABASE_ACCESS_TOKEN" not in child_env()
     assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
     selftest_queue(d, spec)
@@ -460,6 +483,11 @@ def main():
         return execute(sys.argv[2])
     if sys.argv[1:2] == ["stop"] and len(sys.argv) == 3:
         sys.exit(stop(sys.argv[2]))
+    if sys.argv[1:2] in (["log"], ["tail"], ["logs"]) and len(sys.argv) >= 3:
+        sys.exit(show_log(sys.argv[2]))
+    if sys.argv[1:2] == ["list"]:
+        print("\n".join(running()) or "no coding runs are running")
+        return 0
     if sys.argv[1:2] == ["reap"]:
         for n in reap():
             print(f"reaped {n}: its process was gone; marked DONE 125")
