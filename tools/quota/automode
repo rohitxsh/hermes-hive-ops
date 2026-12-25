@@ -167,6 +167,9 @@ def status(profile):
     jstate = "none" if job is None else ("paused" if job.get("paused_at") or job.get("state") == "paused" else
                                          f"scheduled, next {str(job.get('next_run_at') or '')[11:16]}")
     print(f"Auto mode: {'ON' if auto else 'OFF'}{' (auto-mode caps always on)' if q.caps_always(home) else ''} ({profile}); loop job: {jstate}; quota: {'ok' if ok else 'paused: ' + why}")
+    if profile == "default":  # a shell without HERMES_HOME asks this one; its OFF says nothing about the teams
+        others = [name for name, h in q.profiles() if name != profile and q.auto_mode(h)]
+        print(f"Auto mode is ON for other profiles: {', '.join(others) or 'none'}")
 
 
 def main():
