@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `coding-run start`: Mythos runs go one at a time by themselves and wait in the queue. `coding-run exec` refuses a coding `claude -p`: agents had wrapped it in their own `flock`, so two runs could not write files or run tests.
 - `heavy-slot`: a quick check runs beside a long run from 4.2 GB of free memory, not 5 GB. An hour-long phone test left 4.5 GB and held up 25 quick checks.
 - `heavy-slot`: a run that waited long and then took under five minutes is told to use `--quick` next time. In three days 99 such runs had waited 111 hours.
 - `heavy-slot`: a test that a Claude Code or Codex run is waiting for queues with the priority runs. Two such runs sat three hours behind other work, each holding a coding slot, and one also a lock that a third run needed.

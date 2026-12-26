@@ -25,7 +25,8 @@ outlives a scheduled run. Before starting it asks `quota-status --gate --claude-
 --model when given): paused refuses (exit 3) unless --no-gate. When only the coding-run slots are full, the run is
 QUEUED instead (24 Dec: a card was woken 5 times and lost the slot each time): it starts by itself, first come, first
 served, and its status says "RUNNING waiting for slot/gate" until then, so park on it as usual. If quota runs out or
-24 h pass while it waits, it ends as DONE 75 without starting. A NAME still running is refused (exit 4). --heavy
+24 h pass while it waits, it ends as DONE 75 without starting. Mythos coding runs take ~/.local/state/mythos.lock
+themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4). --heavy
 runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
 """
 import argparse
@@ -143,6 +144,13 @@ def summarize(spec, p, rc):
 
 WAITING = "RUNNING waiting for slot/gate"   # quota-status doesn't count a status starting like this as a run
 QUEUE_POLL, QUEUE_MAX = 30, 24 * 3600
+MYTHOS_LOCK = f"{H}/.local/state/mythos.lock"
+
+
+def codes_without_access(argv):
+    """`claude -p` through exec has no write or test permissions; only a read-only review (plan mode) belongs there."""
+    text = " ".join(argv)
+    return bool(re.search(r"(^|[\s/])claude\s+(-\S+\s+)*-p\b", text)) and not re.search(r"--permission-mode[ =]plan\b", text)
 
 
 def slots_full(why):
@@ -167,10 +175,30 @@ def wait_for_slot(spec, p):
         time.sleep(QUEUE_POLL)
 
 
+def mythos_lock(spec, p):
+    """One Mythos coding run at a time. Returns the open lock file; the lock lasts until it is closed or the run ends."""
+    if spec["engine"] != "claude" or "mythos" not in (spec.get("model") or ""):
+        return None
+    import fcntl
+    lock = open(MYTHOS_LOCK, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        with open(p["status"], "w") as fh:
+            fh.write(f"{WAITING} (another Mythos run)\n")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spec["queued"] = not spec["no_gate"]   # quota may have changed meanwhile: ask again
+        if spec["no_gate"]:
+            with open(p["status"], "w") as fh:
+                fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    return lock
+
+
 def execute(name):
     """Runs in the detached child: the engine, then the summary and DONE status."""
     p = paths(name)
     spec = json.load(open(p["spec"]))
+    lock = mythos_lock(spec, p)  # noqa: F841 (held until this function returns)
     if spec.get("queued"):
         why = wait_for_slot(spec, p)
         if why:
@@ -225,6 +253,10 @@ def start(a):
         sys.exit("coding-run: NAME may hold only letters, digits, dot, dash and underscore")
     if not os.path.isdir(a.cwd):
         sys.exit(f"coding-run: --cwd {a.cwd} is not a directory")
+    if codes_without_access(getattr(a, "argv", None) or []):
+        sys.exit("coding-run: `claude -p` through exec can't write files or run tests. To code, use `coding-run start NAME --cwd DIR "
+                 "--prompt-file FILE --model M --effort LEVEL` (it takes the Mythos lock itself); for a read-only review add "
+                 "`--permission-mode plan`.")
     if getattr(a, "argv", None) is None and (a.prompt is None) == (a.prompt_file is None):
         sys.exit("coding-run: give exactly one of --prompt or --prompt-file")
     os.makedirs(RUNS, exist_ok=True)
@@ -425,6 +457,31 @@ def selftest_queue(d, spec):
     os.remove(gatef)
 
 
+def selftest_mythos(d, spec):
+    """A second Mythos run waits for the first; other models don't; exec refuses a coding `claude -p`."""
+    import fcntl
+    import threading
+    global MYTHOS_LOCK
+    MYTHOS_LOCK = f"{d}/mythos.lock"
+    sp, p = dict(spec, model="claude-mythos-5-2"), paths("m1")
+    open(p["prompt"], "w").write("do it")
+    json.dump(sp, open(p["spec"], "w"))
+    open(p["status"], "w").write("RUNNING x\n")
+    held = open(MYTHOS_LOCK, "a")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    assert mythos_lock(dict(spec, model="claude-opus-5-6"), p) is None
+    t = threading.Thread(target=execute, args=("m1",))
+    t.start()
+    t.join(1)
+    assert t.is_alive() and state("m1").startswith(WAITING), state("m1")
+    held.close()
+    t.join(20)
+    assert state("m1") == "DONE 0", state("m1")
+    assert codes_without_access(["flock", "x.lock", "claude", "-p", "do it", "--permission-mode", "acceptEdits"])
+    assert codes_without_access(["bash", "-c", "flock x.lock claude -p < prompt.md"])
+    assert not codes_without_access(["claude", "-p", "--permission-mode", "plan"]) and not codes_without_access(["flutter", "test"])
+
+
 def selftest():
     global RUNS, PATH
     d = tempfile.mkdtemp()
@@ -471,6 +528,7 @@ def selftest():
     assert "tok=unset keep=kept" in open(paths("t3")["log"]).read() and "SUPABASE_ACCESS_TOKEN" not in child_env()
     assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
     selftest_queue(d, spec)
+    selftest_mythos(d, spec)
     selftest_reap(d)
     shutil.rmtree(d)
     print("coding-run selftest: ok")
