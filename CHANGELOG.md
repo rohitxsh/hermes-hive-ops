@@ -12,6 +12,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `workspace-clean` trims the Dart analyzer's cache: entries unused for 7 days (`WORKSPACE_DART_DAYS`). It had grown to 5 GB in four weeks.
 - `outbound-guard`: `+9199999` test phone numbers no longer count as Aadhaar numbers.
 - `discord-fetch --help` and `report-issue --help` print the help and exit 0; agents saw an error.
+- Rule 89: a scored check that can no longer reach its pass mark goes to a decision, not to another run.
 - Rule 15 names the everyday replacements for inline scripts and `git branch -D`, which unattended runs refuse. The checks are unchanged.
 - `kanban-github`: its map file is written to disk before it replaces the old one, so a power cut can no longer leave it empty. Add `~/agents/kanban-github/map.json` to `~/agents/backup-extras.txt`: the nightly backup did not hold it. A failed board field update is retried.
 - `coding-run start`: Mythos runs go one at a time by themselves and wait in the queue. `coding-run exec` refuses a coding `claude -p`: agents had wrapped it in their own `flock`, so two runs could not write files or run tests.
