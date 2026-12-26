@@ -389,7 +389,9 @@ def gh_retryable(args, err):
     # issue create does several requests; even a dial failure might be in a post-create request.
     if tuple(args[:2]) == ("issue", "create"):
         return False
-    return bool(GH_PRE_SEND.search(err)) or (bool(GH_TRANSIENT.search(err)) and gh_read_only(args))
+    # project item-edit sets one field to a fixed value, so repeating one that already landed changes nothing.
+    safe = gh_read_only(args) or tuple(args[:2]) == ("project", "item-edit")
+    return bool(GH_PRE_SEND.search(err)) or (bool(GH_TRANSIENT.search(err)) and safe)
 
 
 def gh(*args, check=True):
@@ -570,14 +572,21 @@ def repair_titles(conf, repairs):
 
 
 def save_sync_map(mp):
-    """Publish a whole sync map without exposing partial create checkpoints."""
+    """Publish a whole sync map and make the checkpoint durable before returning."""
     checkpoint = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=D,
                                          prefix=".map-create-", delete=False) as out:
             checkpoint = out.name
             json.dump(mp, out, indent=1)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(checkpoint, f"{D}/map.json")
+        directory = os.open(D, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         if checkpoint is not None and os.path.exists(checkpoint):
             os.unlink(checkpoint)
