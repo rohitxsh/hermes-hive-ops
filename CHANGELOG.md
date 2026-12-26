@@ -5,6 +5,14 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `coding-run/claude-credential-guard.py` (new): a Claude Code hook that refuses shell commands naming Claude Code's own sign-in file, after a coding run opened it to look up an expiry date. `--install` adds the hook and matching read denies to `~/.claude/settings.json` and keeps everything else; `setup/install.sh --steps tools` runs it. It stops accidents, not code that wants the file.
+- `heavy-slot`: a stopped run that uses Supabase gets SIGINT and up to 60 s first, so its script can remove its own database stack. A test stack that a run still leaves behind is removed, unless a fixture script is running.
+- `local-supabase start` waits for its fixed ports and names the program that holds one, instead of failing halfway.
+- `attention`: a card with two separate "Waiting for" card clauses wakes when the first one finishes. It slept until both were done.
+- `workspace-clean` trims the Dart analyzer's cache: entries unused for 7 days (`WORKSPACE_DART_DAYS`). It had grown to 5 GB in four weeks.
+- `outbound-guard`: `+9199999` test phone numbers no longer count as Aadhaar numbers.
+- `discord-fetch --help` and `report-issue --help` print the help and exit 0; agents saw an error.
+- Rule 15 names the everyday replacements for inline scripts and `git branch -D`, which unattended runs refuse. The checks are unchanged.
 - `kanban-github`: its map file is written to disk before it replaces the old one, so a power cut can no longer leave it empty. Add `~/agents/kanban-github/map.json` to `~/agents/backup-extras.txt`: the nightly backup did not hold it. A failed board field update is retried.
 - `coding-run start`: Mythos runs go one at a time by themselves and wait in the queue. `coding-run exec` refuses a coding `claude -p`: agents had wrapped it in their own `flock`, so two runs could not write files or run tests.
 - `heavy-slot`: a quick check runs beside a long run from 4.2 GB of free memory, not 5 GB. An hour-long phone test left 4.5 GB and held up 25 quick checks.

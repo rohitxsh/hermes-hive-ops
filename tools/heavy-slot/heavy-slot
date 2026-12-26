@@ -25,7 +25,11 @@ queued, and removes it afterwards (a check that refuses a used checkout failed o
 uncommitted changes are refused before queueing. Exits 75 when the wait runs out or a newer --fresh run of the same
 command from the same checkout is queued (nothing ran), else the command's exit code.
 A command still running after --max-run seconds (default 5400) is stopped (TERM, then KILL 30 s later) and heavy-slot
-exits 124, so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
+exits 124 (a run that names Supabase gets SIGINT and up to 60 s first, so that a Python fixture removes its stack;
+26 Dec: TERM ended one without its cleanup and the stack left behind blocked later runs), so one hung build can't hold the slot for everyone (a stuck flutter build held it 40+ min on 5 Dec).
+When a Supabase run ends, a throwaway fixture stack it left behind is removed (26 Dec: a run's own `timeout
+--kill-after` killed a fixture during its cleanup). Only stacks named <any>phone-fixture-<hex> and created during that
+run, and only while no fixture script is running.
 A command with a --full argument (the whole release check, about 2 h) gets 10800 s.
 Every run that got the slot adds a line to ~/.local/state/heavy-slot.log: end time, seconds waited, seconds run, folder,
 exit code.
@@ -33,6 +37,7 @@ exit code.
 import signal
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,6 +81,8 @@ def tickets():
 
 
 QUICK = int(os.environ.get("HEAVY_SLOT_QUICK") or 300)   # seconds a --quick run may take
+FIXTURES = os.environ.get("HEAVY_SLOT_FIXTURES") or "local_supabase/"   # folder of the fixture scripts
+INT_GRACE = 60   # seconds a stopped Supabase run gets to remove its stack
 FIRST = os.path.expanduser("~/agents/heavy-slot-first")
 
 
@@ -132,7 +139,7 @@ def last_long_end():
     try:
         with open(os.path.join(STATE, "heavy-slot.log")) as fh:
             rows = [line.split("\t") for line in fh]
-        return max((time.mktime(time.strptime(r[0], "%Y-%m-%d %H:%M:%S")) for r in rows if int(r[2]) > QUICK + 35), default=0)
+        return max((time.mktime(time.strptime(r[0], "%Y-%m-%d %H:%M:%S")) for r in rows if int(r[2]) > QUICK + INT_GRACE + 40), default=0)
     except (OSError, ValueError, IndexError):
         return 0
 
@@ -334,10 +341,17 @@ def main(argv):
         print("heavy-slot: a newer run of this command from this checkout is queued; nothing ran", file=sys.stderr)
         return 75
     got, code = time.time(), "stopped"
+    stack = uses_supabase(cmd)
+    try:
+        before = fixture_stacks() if stack else set()
+    except (OSError, subprocess.TimeoutExpired):
+        stack = False   # what was there before is unknown, so remove nothing afterwards
     try:
         code = run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
         return code
     finally:
+        if stack:
+            sweep(before)
         log_run(queued, got, cwd, code)   # before the slot frees: waiters read the end of a long run from the log
         hint = quick_hint(quick, got - queued, time.time() - got)
         if hint:
@@ -359,6 +373,57 @@ def log_run(queued, got, cwd, code):
             f.write(f"{time.strftime('%F %T')}\t{got - queued:.0f}\t{time.time() - got:.0f}\t{cwd}\t{code}\n")
     except OSError as e:   # a full disk must not change the check's result
         print(f"heavy-slot: run not logged: {e}", file=sys.stderr)
+
+
+def docker(*args):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise OSError(f"docker {args[0]}: {r.stderr.strip()[:200]}")
+    return r.stdout.split()
+
+
+def fixture_running():
+    """True when a tool/local_supabase script runs anywhere (one waiting in this queue has heavy-slot in its command)."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline") as fh:
+                args = fh.read().split("\0")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "python" in os.path.basename(args[0]) and any(FIXTURES in a for a in args) \
+                and not any(a.endswith("heavy-slot") for a in args):
+            return True
+    return False
+
+
+def fixture_stacks():
+    """Names of the throwaway fixture stacks that exist now, from their database containers."""
+    names = docker("ps", "-a", "--filter", "name=supabase_db_", "--format", "{{.Names}}")
+    return {n[len("supabase_db_"):] for n in names if re.fullmatch(r"supabase_db_[a-z0-9-]*phone-fixture-[0-9a-f]{12,24}", n)}
+
+
+def sweep(before):
+    """Remove the fixture stacks this run left behind: those not in `before`. The caller still holds the stack lock."""
+    try:
+        for project in sorted(fixture_stacks() - before):
+            if fixture_running():
+                print(f"heavy-slot: {project} left alone, a fixture script is running", file=sys.stderr)
+                return
+            label = f"label=com.supabase.cli.project={project}"
+            ids = docker("ps", "-aq", "--filter", label) + docker("ps", "-aq", "--filter", f"name=^{project}-gotrue$")
+            docker("rm", "-f", *ids)
+            volumes = docker("volume", "ls", "-q", "--filter", label)
+            if volumes:
+                docker("volume", "rm", *volumes)
+            networks = [n.partition("|") for n in docker("network", "ls", "--format", "{{.ID}}|{{.Labels}}")]
+            networks = [i for i, _, labels in networks if any(
+                x == f"local-supabase.project={project}" or x.endswith(f"phone-fixture={project}") for x in labels.split(","))]
+            if networks:
+                docker("network", "rm", *networks)
+            print(f"heavy-slot: removed the local Supabase stack this run left behind ({project}). Give the fixture's own "
+                  "timeout a --kill-after of 60 s or more, or none: heavy-slot stops it cleanly", file=sys.stderr, flush=True)
+    except (OSError, subprocess.TimeoutExpired) as e:   # the check's result matters more than the cleanup
+        print(f"heavy-slot: leftover stack not removed: {e}", file=sys.stderr)
 
 
 def git(*args, cwd=None):
@@ -388,7 +453,9 @@ def run_fresh(cmd, max_run, top, commit, prefix):
 
 def oom_first():
     """In the child: when the VM runs out of memory, the kernel stops this test run, not the scheduled jobs and card
-    workers (25 Dec: a 13 GB compile survived while four small workers, which carry 1000, were killed)."""
+    workers (25 Dec: a 13 GB compile survived while four small workers, which carry 1000, were killed).
+    SIGINT works again too: a shell's background job starts with it ignored, and run_capped may stop it that way."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
         with open("/proc/self/oom_score_adj", "w") as fh:
             fh.write("1000")
@@ -398,19 +465,28 @@ def oom_first():
 
 def run_capped(cmd, max_run, grace=30, cwd=None):
     """The command's exit code, or 124 after stopping it once it ran longer than max_run seconds."""
+    ask = INT_GRACE if uses_supabase(cmd, cwd) else 0
     p = subprocess.Popen(cmd, start_new_session=True, cwd=cwd, preexec_fn=oom_first)   # own process group: the stop reaches its children too
     try:
         return p.wait(timeout=max_run)
     except SystemExit:   # heavy-slot itself was stopped (SIGTERM): never leave the command running without the slot
-        stop_group(p, grace)
+        stop_group(p, grace, ask)
         raise
     except subprocess.TimeoutExpired:
         print(f"heavy-slot: command still running after {max_run}s; stopping it so the slot frees", file=sys.stderr)
-        stop_group(p, grace)
+        stop_group(p, grace, ask)
         return 124
 
 
-def stop_group(p, grace):
+def stop_group(p, grace, ask=0):
+    """ask: seconds to wait after SIGINT, which runs a Python command's finally blocks (TERM doesn't), before TERM."""
+    if ask:
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+            p.wait(timeout=ask)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+    # TERM also ends what the command left behind in its group
     for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
         try:
             os.killpg(p.pid, sig)
@@ -425,7 +501,8 @@ def stop_group(p, grace):
 
 def selftest():
     import threading
-    global STATE, LOCK, QUEUE, QUICK_FREE_MB
+    global STATE, LOCK, QUEUE, QUICK_FREE_MB, INT_GRACE
+    INT_GRACE = 5
     with tempfile.TemporaryDirectory() as d:
         STATE, LOCK, QUEUE = d, os.path.join(d, "heavy-tests.lock"), os.path.join(d, "q")
         open(os.path.join(d, "first"), "w").write("t_aaaa1111  # focus\n")
@@ -516,6 +593,26 @@ def selftest():
         assert run_capped(["sh", "-c", "sleep 30 & sleep 30"], 1, grace=1) == 124 and time.monotonic() - t0 < 10
         assert run_capped(["sh", "-c", "exit 3"], 5) == 3
         assert run_capped(["sh", "-c", "sh -c 'test $(cat /proc/self/oom_score_adj) = 1000'"], 5) == 0   # children too
+        fixture = os.path.join(d, "supabase_fixture.py")      # a stopped Supabase run cleans up, also behind a .sh script
+        open(fixture, "w").write("import sys, time\ntry:\n    open(sys.argv[1] + '.up', 'w').close(); time.sleep(60)\n"
+                                 "finally:\n    time.sleep(0.5); open(sys.argv[1], 'w').close()\n")
+        wrapper = os.path.join(d, "fixture.sh")
+        open(wrapper, "w").write(f"{sys.executable} {fixture} $1\necho not reached > $1.next\n")
+        for n, c in enumerate(([sys.executable, fixture], ["bash", wrapper])):
+            out = os.path.join(d, f"cleaned{n}")
+            assert run_capped([*c, out], 2, grace=1) == 124
+            assert os.path.exists(out + ".up") and os.path.exists(out) and not os.path.exists(out + ".next"), c
+        out = os.path.join(d, "cleaned-bg")                   # also when heavy-slot is a shell's background job, and is stopped itself
+        bg = subprocess.Popen(["sh", "-c", f"{sys.executable} {os.path.abspath(__file__)} -- {sys.executable} {fixture} {out} & echo $!; wait"],
+                              env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s6")), stdout=subprocess.PIPE, text=True)
+        hs_pid = int(bg.stdout.readline())
+        while not os.path.exists(out + ".up"):
+            time.sleep(0.05)
+        os.kill(hs_pid, signal.SIGTERM)
+        bg.wait(timeout=20)
+        assert os.path.exists(out), "no cleanup when heavy-slot was stopped"
+        t0 = time.monotonic()                                 # one that ignores SIGINT is still stopped
+        assert run_capped(["sh", "-c", "trap '' INT; sleep 60", "supabase"], 1, grace=1) == 124 and time.monotonic() - t0 < INT_GRACE + 10
         pidf = os.path.join(d, "pid")                         # stopping heavy-slot stops the command it runs
         hs = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--", "sh", "-c", f"echo $$ > {pidf}; exec sleep 60"],
                               env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s2")))
@@ -567,6 +664,38 @@ def selftest():
         first.terminate()
         first.wait(timeout=20)
         assert subprocess.run([*me, "exit 7", "supabase"], env=env).returncode == 7
+        fake = os.path.join(d, "bin")                         # a stack left by a Supabase run is removed, others are not
+        os.makedirs(fake)
+        calls, mine, other = os.path.join(d, "calls"), "app-phone-fixture-" + "a" * 12, "app-phone-fixture-" + "b" * 12
+        with open(os.path.join(fake, "docker"), "w") as fh:
+            fh.write(f"""#!/bin/sh
+echo "$*" >> {calls}
+case "$*" in
+  *supabase_db_*) echo supabase_db_{other}; echo supabase_db_app-dev; [ ! -e {d}/left ] || echo supabase_db_{mine};;
+  "network ls"*) echo "net1|x.phone-fixture={mine}"; echo "net2|a=b,local-supabase.project={mine}"; echo "net3|x.phone-fixture={other}"; echo "net4|";;
+  *{mine}*) echo id-$1;;
+esac
+""")
+        os.chmod(os.path.join(fake, "docker"), 0o755)
+        env = dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s7"), HEAVY_SLOT_FIXTURES=os.path.join(d, "local_supabase/"), PATH=fake + os.pathsep + os.environ["PATH"])
+        script = os.path.join(d, "leaves.sh")
+        open(script, "w").write(f"# supabase\ntouch {d}/left\nexit 137\n")
+        busy_now = os.path.join(d, "local_supabase")          # nothing is removed while a fixture script runs
+        os.makedirs(busy_now)
+        open(os.path.join(busy_now, "x.py"), "w").write("import time\ntime.sleep(60)\n")
+        live = subprocess.Popen([sys.executable, os.path.join(busy_now, "x.py")])
+        time.sleep(0.5)
+        run = [sys.executable, os.path.abspath(__file__), "--", "bash", script]
+        r = subprocess.run(run, env=env, capture_output=True, text=True)
+        assert r.returncode == 137 and "left alone" in r.stderr and "rm -f" not in open(calls).read(), r
+        live.kill()
+        live.wait()
+        os.unlink(os.path.join(d, "left"))
+        r = subprocess.run(run, env=env, capture_output=True, text=True)
+        did = open(calls).read()
+        assert r.returncode == 137 and "removed the local" in r.stderr, r
+        assert "rm -f id-ps id-ps" in did and "volume rm id-volume" in did and "network rm net1 net2\n" in did, did
+        assert other not in did and "prune" not in did, did
         assert "usage" in slot("--bogus", "true").stderr
         open(os.path.join(repo, "sub", "f"), "w").write("two")
         assert "uncommitted" in slot("--fresh", "--", "true").stderr

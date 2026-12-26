@@ -53,6 +53,8 @@ def get(url, tok=None):
 def main(args):
     if args[:1] == ["--selftest"]:
         return selftest()
+    if args in (["--help"], ["-h"]):
+        return print(__doc__)
     if len(args) != 2:
         sys.exit(__doc__)
     channel, message = parse(args[0])

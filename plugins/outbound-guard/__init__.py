@@ -104,6 +104,12 @@ def _stamp_tail(text, m):
     return bool(nxt and re.fullmatch(r"\d{8}", g[-8:]) and _date_stamp(g[-8:] + "-" + nxt.group(1)))
 
 
+def _test_phone(text, m):
+    """True for a synthetic Indian test phone range written as one E.164 number: '+91' '99999' and five digits, no separators.
+    The same digits without the '+', or spaced, are still checked."""
+    return text[:m.start()].endswith("+") and bool(re.fullmatch(r"9199999\d{5}", m.group()))
+
+
 def _issue_loop(text, m):
     """True for the number list of a read-only loop over exactly five 3-digit GitHub issues or PRs, e.g.
     'for n in 342 348 356 388 389; do gh issue view $n; done' (15 digits, can pass as a card number). The command may
@@ -127,7 +133,8 @@ def find(text, public_patterns=None):
         if m.span() in public:
             continue
         d = re.sub(r"\D", "", m.group())
-        if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()) and not _stamp_tail(text, m):
+        if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()) \
+                and not _stamp_tail(text, m) and not _test_phone(text, m):
             out.append(("Aadhaar number", f"********{d[-4:]}"))
     for m in PAN.finditer(text):
         out.append(("PAN", f"{m.group()[:2]}*******{m.group()[-1]}"))
@@ -308,4 +315,9 @@ if __name__ == "__main__":
     assert find("342 348 356 388 389") and find(_l.replace("342 348 356 388 389", "342348356388389"))   # elsewhere: checked
     assert find(_l.replace("issue view", "issue comment")) and find(_l + "; curl https://x")             # sends: checked
     assert find(_l + "; gh issue comment 5 -b hi") and find(_l + " # 4111 1111 1111 1111")
+    _p = next(p for p in (f"9199999{i:05d}" for i in range(100)) if _verhoeff(p))   # a test phone that passes Verhoeff
+    assert find(f'"phone":"+{_p}"') == [] and pre_tool_call("terminal", {"command": f"curl -d phone=+{_p} http://127.0.0.1"}) is None
+    assert find(f"aadhaar {_p}") and find(f"+{_p[:4]} {_p[4:8]} {_p[8:]}")            # no '+', or spaced 4 4 4: checked
+    _q = next(p for p in (f"9198765{i:05d}" for i in range(100)) if _verhoeff(p))
+    assert find(f"+{_q}") and find(f"+{_p} aadhaar 2341 2341 2346")                  # other numbers: checked
     print("selftest ok")

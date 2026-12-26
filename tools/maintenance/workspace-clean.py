@@ -28,7 +28,9 @@ of old Hermes and plugin versions once nothing has used them for a day, and remo
 names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Since
 19 Dec it also removes dated backup copies (`*.bak*`, `*.orig*`, `*.pre-<date>*` files in ~/agents and ~/.hermes/scripts,
 not in config-history or backups) older than BAK_DAYS (default 7), coding-run logs in ~/.local/state/claude-runs older
-than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Prints one summary line when it freed space; `--dry-run` lists what it
+than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Since 26 Dec it also trims the Dart
+analyzer's cache (~/.dartServer/.analysis-driver, rebuilt on demand): entries neither read nor written for DART_DAYS
+(default 7). Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
@@ -37,6 +39,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,6 +63,7 @@ GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
 DOCKER_DAYS = float(os.environ.get("WORKSPACE_DOCKER_DAYS", 2))
 BAK_DAYS = float(os.environ.get("WORKSPACE_BAK_DAYS", 7))
 RUNLOG_DAYS = float(os.environ.get("WORKSPACE_RUNLOG_DAYS", 14))
+DART_DAYS = float(os.environ.get("WORKSPACE_DART_DAYS", 7))
 BAK = re.compile(r"\.(bak|orig)([-._].*)?$|\.pre-[\w.-]*20\d{6}")  # dated copies agents leave beside an edit
 TEMP = re.compile(r"^(ci-[\w.-]+|.*\.tmp[\w.-]*|[\w.-]+-\d{8}-\d{4}\.[A-Za-z0-9]{6})$")  # local-CI runs, mktemp dirs
 RUN = re.compile(r"\d{4}")  # a date, time or run number in the name marks a per-run copy
@@ -337,6 +341,21 @@ def plan_files(now, home=H):
     return out
 
 
+def plan_dart(now, home=H):
+    """[(path, bytes)] of Dart analyzer cache entries nothing read or wrote for DART_DAYS (5 GB in four weeks, 26 Dec)."""
+    out = []
+    for root, _, files in os.walk(f"{home}/.dartServer/.analysis-driver"):
+        for f in files:
+            p = os.path.join(root, f)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and now - max(st.st_mtime, st.st_atime) > DART_DAYS * 86400:
+                out.append((p, st.st_size))
+    return out
+
+
 def docker_cache(dry=False):
     """Docker build cache older than 3 days and dangling images; tagged images (a local stack's) stay."""
     if dry or not shutil.which("docker"):
@@ -455,6 +474,12 @@ def selftest_files():
                    "agents/notes.pre-edit-20261201"], got
     _changed = real
     assert [os.path.relpath(p, d) for p, _ in plan_files(now, d)] == [".local/state/claude-runs/a.status"], "a fresh backup of an old file stays"
+    # Dart cache: only entries both unread and unwritten for a week go; other ~/.dartServer files stay
+    assert plan_dart(now, d) == []
+    c = f"{d}/.dartServer/.analysis-driver"; os.makedirs(f"{c}/ab")
+    for p, a, m in ((f"{c}/old", old, old), (f"{c}/ab/old2", old, old), (f"{c}/read", now, old), (f"{c}/new", now, now), (f"{d}/.dartServer/other", old, old)):
+        open(p, "w").close(); os.utime(p, (a, m))
+    assert sorted(os.path.basename(p) for p, _ in plan_dart(now, d)) == ["old", "old2"]
     shutil.rmtree(d)
 
 
@@ -503,6 +528,19 @@ def main():
             pass
     if nf:
         print(f"{time.strftime('%F %T')} workspace-clean removed {nf} old backup copies and coding-run logs")
+    dart = plan_dart(now)
+    if dart and "--dry-run" in sys.argv:
+        print(f"would remove {len(dart)} Dart analyzer cache entries unused {DART_DAYS:g} days ({sum(b for _, b in dart) / 1e9:.1f} GB)")
+    elif dart:
+        nd = 0
+        for i, (p, _) in enumerate(dart, 1):
+            try:
+                os.remove(p); nd += 1
+            except OSError:
+                pass
+            if i % 2000 == 0:
+                time.sleep(0.5)  # small batches, so the disk stays responsive
+        print(f"{time.strftime('%F %T')} workspace-clean removed {nd} unused Dart analyzer cache entries")
     freed = free_bytes() - before
     if removed:  # removed worktrees leave stale entries in their main checkouts
         for git in glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git"):

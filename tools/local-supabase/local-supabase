@@ -54,6 +54,26 @@ if (c.get('edge_runtime') or {}).get('enabled') is not True or not functions: x.
 print(','.join(x))
 PY
 }
+busy_ports() {
+  # The stack's fixed host ports lie in the kernel's ephemeral range, so an ordinary outgoing connection can hold one
+  # (25 Dec 2026: a worker held 54324 and the mailbox could not start). Prints "<port> <holder>" for each one taken.
+  python3 - "$arg/supabase/config.toml" "${LOCAL_SUPABASE_PORTS-auto}" <<'PY'
+import socket, subprocess, sys, tomllib
+with open(sys.argv[1], 'rb') as f: c = tomllib.load(f)
+mail = c.get('local_smtp') or c.get('inbucket') or {}
+ports = [(c.get('api') or {}).get('port', 54321), (c.get('db') or {}).get('port', 54322)]
+if mail.get('enabled', True): ports.append(mail.get('port', 54324))
+if sys.argv[2] != 'auto': ports = [int(p) for p in sys.argv[2].split()]
+for p in ports:
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try: s.bind(('127.0.0.1', p)); s.listen()
+    except OSError:
+        try: who = subprocess.run(['ss', '-tanpH', 'sport = :%d' % p], capture_output=True, text=True).stdout
+        except OSError: who = ''
+        print(p, ' '.join(who.split()) or 'holder unknown')
+    finally: s.close()
+PY
+}
 owned() {
   local labels
   labels=$(docker network inspect --format '{{index .Labels "local-supabase.repo"}}|{{index .Labels "local-supabase.project"}}' "$network") || return 1
@@ -148,7 +168,7 @@ case "$cmd" in
     # start holds the lock only while the VM is free: the other stack's owner needs it to stop.
     until=$((SECONDS + WAIT))
     if [ "$cmd" = start ]; then
-      while ! flock -n 9 || [ -n "$(running)" ] || [ "$(free_mb)" -lt "$MIN_MB" ]; do
+      while ! flock -n 9 || [ -n "$(running)" ] || [ "$(free_mb)" -lt "$MIN_MB" ] || [ -n "$(busy_ports)" ]; do
         flock -u 9
         [ "$SECONDS" -lt "$until" ] || break
         sleep 3
@@ -160,6 +180,7 @@ case "$cmd" in
         r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM) and did not stop in time; contact its owner:\n%s\n' "$r" >&2; exit 3; }
         avail=$(free_mb)
         [ "$avail" -ge "$MIN_MB" ] || { echo "only ${avail} MB RAM available (needs ${MIN_MB}); wait or use CI" >&2; exit 4; }
+        busy=$(busy_ports); [ -z "$busy" ] || { printf 'a port this stack needs is still in use by another process; nothing was started:\n%s\n' "$busy" >&2; exit 8; }
         [ -z "$(docker volume ls --format '{{.Name}}' | grep -F "_$project" || true)" ] || { echo 'existing project volumes; refusing to reuse unknown data' >&2; exit 5; }
         # Refuse reuse: a failed prior run must be stopped with its original repo/config first.
         docker network create --driver bridge --label "local-supabase.repo=$arg" --label "local-supabase.project=$project" --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 "$network" >/dev/null
@@ -200,6 +221,14 @@ case "$cmd" in
     start() { rc=0; HOME="$h" LOCAL_SUPABASE_WAIT=$1 LOCAL_SUPABASE_MIN_MB=99999999 bash "$0" start "$arg" 2>/dev/null || rc=$?; }
     start 1; [ "$rc" = 3 ] || { echo "selftest: started beside another stack ($rc)" >&2; exit 1; }
     (sleep 1; touch "$h/gone") & start 5; [ "$rc" = 4 ] || { echo "selftest: did not wait for the other stack ($rc)" >&2; exit 1; }
+    # A held port is named and stops start with 8 before anything is created; a free one passes.
+    python3 -c 'import socket,sys,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); open(sys.argv[1],"w").write("%d\n"%s.getsockname()[1]); time.sleep(60)' "$arg/held" & holder=$!
+    for _ in $(seq 50); do [ -s "$arg/held" ] && break; sleep 0.1; done
+    held=$(cat "$arg/held"); rc=0
+    out=$(HOME="$h" LOCAL_SUPABASE_PORTS="$held" LOCAL_SUPABASE_WAIT=1 LOCAL_SUPABASE_MIN_MB=0 bash "$0" start "$arg" 2>&1) || rc=$?
+    kill "$holder"; wait "$holder" 2>/dev/null || true
+    [ "$rc" = 8 ] && grep -q "^$held " <<< "$out" || { echo "selftest: held port not reported ($rc)" >&2; exit 1; }
+    [ -z "$(LOCAL_SUPABASE_PORTS="$held" busy_ports)" ] || { echo 'selftest: free port reported busy' >&2; exit 1; }
     # Codes: 6 or 8 digits (otp_length), read from a fake loopback mailbox; other lengths are not codes.
     python3 - "$arg/port" <<'PY' &
 import http.server, json, sys, urllib.parse

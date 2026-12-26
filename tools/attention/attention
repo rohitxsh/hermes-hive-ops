@@ -1131,13 +1131,16 @@ def failed_runs(tid, since, folder=None):
 
 
 CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
+CARD_CLAUSE = re.compile(r"\b[Ww]aiting (?:on|for) (t_[0-9a-f]{8})\b(?!,? (?:and|&) t_)")
 ROLE_WAIT = re.compile(r"\bwaiting (?:on|for) (?:the )?(?:[a-z]+-)?(?:dev|devops|qa|pm|architect|architecture|design|growth|ops|"
                        r"admin|assistant|t_[0-9a-f]{8})\b", re.I)
 
 
 def finished_cards(conn, tid, reason):
-    """[(card, status)] for the other Kanban cards a park waits on, once every one of them is done or archived; [] while
-    any is open, or when the wait is on a person (their answer, not the card, is what it needs). A card that parked
+    """[(card, status)] for the other Kanban cards a park waits on, once every one of them is done or archived; while any
+    is open, only the finished ones that have their own "Waiting for t_X" clause next to another such clause (25 Dec: a
+    card on two independent QA verdicts slept after the first), so "Waiting for t_X and t_Y" needs both; [] when
+    the wait is on a person (their answer, not the card, is what it needs). A card that parked
     just after the card it waited for had finished sat idle for 3.5 days with nothing to wake it (15 Dec)."""
     w = wait_part(reason or "")
     if PERSON_WAIT.search(w.lower()) and not ROLE_WAIT.search(w):
@@ -1146,10 +1149,12 @@ def finished_cards(conn, tid, reason):
     out = []
     for i in ids:
         row = conn.execute("select status from tasks where id = ?", (i,)).fetchone()
-        if not row or row[0] not in ("done", "archived"):
-            return []
-        out.append((i, row[0]))
-    return out
+        if row and row[0] in ("done", "archived"):
+            out.append((i, row[0]))
+    if len(out) == len(ids):
+        return out
+    own = set(CARD_CLAUSE.findall(w)) - {tid}
+    return [r for r in out if r[0] in own] if len(own) > 1 else []
 
 
 PROC_ID = re.compile(r"\bproc_[0-9a-f]{12}\b")
@@ -1539,7 +1544,8 @@ def pr_resume():
                 continue
             names = ", ".join(i for i, _ in cards)
             rc, out = resume_card(t, f"Resumed automatically: the card it waited for is finished ({names}). "
-                                     f"Read its result and carry on.")
+                                     f"Read its result and carry on. If the card still needs another card, park again "
+                                     f"naming only the cards that have not finished.")
             if rc == 0:
                 done[t["id"]] = t["since"]
                 state["card_woken"] = (state["card_woken"] + [card_key])[-500:]
@@ -1859,6 +1865,10 @@ def selftest():
     assert finished_cards(mem, "t_dddddddd", "Waiting for DevOps to verify; recovery card t_aaaaaaaa should wake this card") == [("t_aaaaaaaa", "done")]
     assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa to finish QA on PR #5.") == [("t_aaaaaaaa", "done")]   # a card id is no person (24 Dec)
     assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa and t_bbbbbbbb to finish") == []          # one still open
+    two = "Waiting for t_aaaaaaaa to give QA's recheck on PR #5. Also waiting: claude-runs/x-1 and Waiting for t_bbbbbbbb to give QA's verdict on PR #6. On wake, read t_cccccccc"
+    assert finished_cards(mem, "t_dddddddd", two) == [("t_aaaaaaaa", "done")]          # separate waits: the first to finish wakes it
+    assert finished_cards(mem, "t_dddddddd", two.replace("t_aaaaaaaa", "t_bbbbbbbb")) == []   # none finished
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_bbbbbbbb to land the fix from t_aaaaaaaa") == []   # one wait, the other is context
     assert finished_cards(mem, "t_dddddddd", "waiting on Priya for the result of t_aaaaaaaa") == []              # a person's answer
     assert finished_cards(mem, "t_dddddddd", "Waiting for PR #5. On wake: read t_aaaaaaaa") == []                # names it only after the wait
     assert finished_cards(mem, "t_aaaaaaaa", "Waiting for QA card t_cccccccc; this card is t_aaaaaaaa") == [("t_cccccccc", "archived")]

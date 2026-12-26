@@ -10,6 +10,9 @@ import json
 import os
 import sys
 
+if sys.argv[1:] in (["--help"], ["-h"]):
+    print(__doc__)
+    sys.exit()
 text = " ".join(sys.argv[1:]).strip()
 if not text and not sys.stdin.isatty():
     text = sys.stdin.read().strip()   # `report-issue <<'EOF' ... EOF` and pipes work too (17 Dec: 7 calls got the usage text)
