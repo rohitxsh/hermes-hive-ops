@@ -310,6 +310,39 @@ def superseded(note):
     return False
 
 
+def ancestor_holds_slot():
+    """Match actual locks in this queue scope, even through exec/env/shell wrappers."""
+    lock_ids = set()
+    for suffix in ("", ".quick", ".supabase"):
+        try:
+            st = os.stat(LOCK + suffix)
+        except OSError:
+            continue
+        lock_ids.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+    if not lock_ids:
+        return False
+    holders = set()
+    try:
+        with open("/proc/locks") as table:
+            for line in table:
+                fields = line.split()
+                if fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"] or len(fields) < 6:
+                    continue
+                major, minor, inode = fields[5].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) in lock_ids:
+                    holders.add(int(fields[4]))
+        pid = os.getppid()
+        while holders and pid > 1:
+            if pid in holders:
+                return True
+            with open(f"/proc/{pid}/stat") as stat:
+                pid = int(stat.read().rsplit(") ", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        # /proc may not be mounted, or an ancestor may have exited.
+        return False
+    return False
+
+
 def main(argv):
     if argv[:1] == ["--selftest"]:
         return selftest()
@@ -319,6 +352,9 @@ def main(argv):
             s, lead = waited(arrived * 1000 if quick else arrived)
             print(f"{'quick-first' if quick and lead else 'quick' if quick else 'first' if lead else 'normal' if prio else 'priority'} pid={pid} waiting {max(s, 0):.0f}s")
         return 0
+    if ancestor_holds_slot():
+        print("heavy-slot: nested invocation would wait on itself; use one heavy-slot wrapper", file=sys.stderr)
+        return 2
     usage = "usage: heavy-slot [--priority | --quick] [--fresh] [--wait SECONDS] [--max-run SECONDS] -- COMMAND [ARGS...]"
     quick, priority, fresh, wait, max_run = False, False, None, 86400, None
     while argv and argv[0].startswith("--") and argv[0] != "--":

@@ -194,6 +194,18 @@ def mythos_lock(spec, p):
     return lock
 
 
+def uses_heavy_slot(cmd):
+    """Recognize a direct slot or a slot launched by plain env assignments."""
+    i = 0
+    if os.path.basename(cmd[0]) == "env":
+        i = 1
+        if cmd[i:i + 1] == ["--"]:
+            i += 1
+        while i < len(cmd) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", cmd[i]):
+            i += 1
+    return i < len(cmd) and os.path.basename(cmd[i]) == "heavy-slot"
+
+
 def execute(name):
     """Runs in the detached child: the engine, then the summary and DONE status."""
     p = paths(name)
@@ -210,7 +222,7 @@ def execute(name):
             return
     cmd = command(spec, p)
     # a command that already goes through heavy-slot is not wrapped again (it waited on itself for 40 min, 23 Dec)
-    if spec.get("heavy") and os.path.basename(cmd[0]) != "heavy-slot" and shutil.which("heavy-slot", path=PATH):
+    if spec.get("heavy") and not uses_heavy_slot(cmd) and shutil.which("heavy-slot", path=PATH):
         cmd = ["heavy-slot", "--"] + cmd
     out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
     env = child_env()
@@ -527,6 +539,22 @@ def selftest():
     assert show_log("t3") == 0 and show_log("nope") == 3 and not any(r.startswith("t3 ") for r in running())
     assert "tok=unset keep=kept" in open(paths("t3")["log"]).read() and "SUPABASE_ACCESS_TOKEN" not in child_env()
     assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
+    slot = f"{bin_}/heavy-slot"
+    with open(slot, "w") as fh:
+        fh.write('#!/bin/sh\n[ -z "$SLOT_HELD" ] || exit 81\nexport SLOT_HELD=1\n'
+                 'while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+    os.chmod(slot, 0o755)
+    for label, argv in (
+        ("env-wrapped", ["env", f"PATH={PATH}", "heavy-slot", "--fresh", "--", "true"]),
+        ("env-delimiter", ["env", "--", "CHECK=1", slot, "--", "true"]),
+        ("direct", [slot, "--fresh", "--", "true"]),
+        ("plain", ["env", "CHECK=heavy-slot", "sh", "-c", 'test "$SLOT_HELD:$CHECK" = 1:heavy-slot']),
+    ):
+        run = paths(label)
+        with open(run["spec"], "w") as fh:
+            json.dump({"engine": "cmd", "argv": argv, "cwd": d, "heavy": True}, fh)
+        execute(label)
+        assert state(label) == "DONE 0", (label, state(label))
     selftest_queue(d, spec)
     selftest_mythos(d, spec)
     selftest_reap(d)
