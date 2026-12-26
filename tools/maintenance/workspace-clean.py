@@ -30,11 +30,16 @@ names) that no container uses and that are older than DOCKER_DAYS (default 2): t
 not in config-history or backups) older than BAK_DAYS (default 7), coding-run logs in ~/.local/state/claude-runs older
 than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Since 26 Dec it also trims the Dart
 analyzer's cache (~/.dartServer/.analysis-driver, rebuilt on demand): entries neither read nor written for DART_DAYS
-(default 7). Prints one summary line when it freed space; `--dry-run` lists what it
+(default 7). Once a night (the run before 06:00) it deletes local branches of the checkouts in ~/work whose GitHub PR is
+merged: only when that PR holds every commit of the branch, no worktree uses it and no open PR has its name. Each one is
+noted with its commit in ~/.local/state/branches-removed.log (`git branch NAME COMMIT` brings it back: the
+checkout is set to never prune old commits, which clones that borrow its objects need too).
+Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
 import glob
+import json
 import os
 import re
 import shutil
@@ -356,6 +361,59 @@ def plan_dart(now, home=H):
     return out
 
 
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=120)
+
+
+def merged_prs(repo):
+    """(merged {branch: [head commits]}, names with an open PR) from GitHub, or None when it can't be read."""
+    gh = shutil.which("gh", path=f"{H}/.local/bin:/usr/local/bin:/usr/bin")
+    merged, opened = {}, set()
+    for state, limit in (("open", 500), ("merged", 5000)):
+        try:
+            r = subprocess.run([gh or "gh", "pr", "list", "--state", state, "--limit", str(limit), "--json",
+                                "headRefName,headRefOid,isCrossRepository"], cwd=repo, capture_output=True, text=True, timeout=300)
+            prs = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            prs = None
+        if prs is None:
+            return None
+        for pr in prs:
+            if state == "open":
+                opened.add(pr["headRefName"])
+            elif not pr["isCrossRepository"]:
+                merged.setdefault(pr["headRefName"], []).append(pr["headRefOid"])
+    return merged, opened
+
+
+def plan_branches(repo, prs=merged_prs):
+    """[(branch, commit)] of local branches with nothing left to keep: a merged PR of that name holds all their commits."""
+    refs = _git(repo, "for-each-ref", "refs/heads", "--format=%(refname:short)%09%(objectname)%09%(worktreepath)").stdout
+    main = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").stdout.strip().partition("/")[2]
+    free = [(n, c) for n, c, tree in (l.split("\t") for l in refs.splitlines()) if not tree and n not in ("main", "master", main)]
+    found = prs(repo) if free else None
+    if not found:
+        return []
+    merged, opened = found
+    return [(n, c) for n, c in free if n not in opened and any(
+        c == head or _git(repo, "merge-base", "--is-ancestor", c, head).returncode == 0 for head in merged.get(n, []))]
+
+
+def clean_branches(repo, log, dry=False, prs=merged_prs):
+    done, found = 0, plan_branches(repo, prs)
+    # shared clones (.git/objects/info/alternates) read this checkout's objects: gc must not drop the branches' commits
+    if found and not dry and _git(repo, "config", "gc.pruneExpire", "never").returncode:
+        return 0
+    for name, commit in found:
+        if dry:
+            print(f"would delete branch {name} ({commit[:9]}) in {repo.replace(H, '~')}")
+            continue
+        with open(log, "a") as f:   # first, so a deleted branch always has its commit on record
+            f.write(f"{time.strftime('%F %T')}\t{repo}\t{name}\t{commit}\n")
+        done += _git(repo, "branch", "-D", "--", name).returncode == 0
+    return done
+
+
 def docker_cache(dry=False):
     """Docker build cache older than 3 days and dangling images; tagged images (a local stack's) stay."""
     if dry or not shutil.which("docker"):
@@ -483,6 +541,30 @@ def selftest_files():
     shutil.rmtree(d)
 
 
+def selftest_branches():
+    with tempfile.TemporaryDirectory() as d:
+        r, log = f"{d}/repo", f"{d}/log"
+        ids = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run(["git", "init", "-q", "-b", "main", r], check=True)
+        commit = lambda: (_git(r, *ids, "commit", "-q", "--allow-empty", "-m", "x"), _git(r, "rev-parse", "HEAD").stdout.strip())[1]
+        base = commit()
+        _git(r, "checkout", "-q", "-b", "done")
+        head = commit()
+        for name, at in (("behind", base), ("open", head), ("unknown", head), ("used", head), ("extra", head)):
+            _git(r, "branch", name, at)
+        _git(r, "checkout", "-q", "extra")
+        commit()                                                  # a commit its PR never had
+        _git(r, "checkout", "-q", "main")
+        _git(r, "worktree", "add", "-q", f"{d}/tree", "used")
+        prs = lambda repo: ({n: [head] for n in ("done", "behind", "open", "used", "extra", "main")}, {"open"})
+        assert sorted(plan_branches(r, prs)) == [("behind", base), ("done", head)], plan_branches(r, prs)
+        assert plan_branches(r, lambda repo: None) == []          # GitHub unreadable: delete nothing
+        assert clean_branches(r, log, prs=prs) == 2 and head in open(log).read()
+        left = _git(r, "for-each-ref", "refs/heads", "--format=%(refname:short)").stdout.split()
+        assert _git(r, "config", "gc.pruneExpire").stdout.strip() == "never"
+        assert left == ["extra", "main", "open", "unknown", "used"], left
+
+
 def free_bytes():
     st = os.statvfs(WS)
     return st.f_bavail * st.f_frsize
@@ -546,7 +628,15 @@ def main():
         for git in glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git"):
             subprocess.run(["git", "-C", os.path.dirname(git), "worktree", "prune"], capture_output=True)
         print(f"{time.strftime('%F %T')} workspace-clean freed {max(freed, 0) / 1e9:.1f} GB ({removed} folders)")
-    if "--dry-run" in sys.argv:
+    dry, branches = "--dry-run" in sys.argv, 0
+    if dry or time.localtime(now).tm_hour < 6:
+        for git in sorted(glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git")):
+            repo = os.path.dirname(git)
+            if os.path.isdir(git) and "github.com" in _git(repo, "remote", "get-url", "origin").stdout:
+                branches += clean_branches(repo, f"{H}/.local/state/branches-removed.log", dry)
+    if branches:
+        print(f"{time.strftime('%F %T')} workspace-clean deleted {branches} local branches whose PR is merged")
+    if dry:
         docker_volumes(time.time(), dry=True)
     if "--dry-run" not in sys.argv:
         # Each Hermes or plugin update leaves its old dependency environments (39 GB after the 28 Nov round); Hermes's
@@ -567,4 +657,4 @@ def main():
 
 
 if __name__ == "__main__":
-    (selftest(), selftest_files(), print("files selftest ok")) if "--selftest" in sys.argv else main()
+    (selftest(), selftest_files(), selftest_branches(), print("files selftest ok")) if "--selftest" in sys.argv else main()

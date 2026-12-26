@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `workspace-clean`: once a night it deletes local branches whose GitHub PR is merged, if the PR holds all their commits and no worktree uses them. One checkout had 512 branches, and agents may not force-delete them. Deleted names and commits go to `~/.local/state/branches-removed.log`.
 - `heavy-slot`: a command stopped at the quick limit queues as a normal run the next time the same folder starts it with `--quick`. In four days 82 runs were stopped there, many of them the same command again.
 - `attention`: green checks no longer wake a card that waits for another open card first, such as its QA card. A failed check still does. 39 of 138 such wakes in two days only parked again.
 - `issue-digest`: a wake request whose card resumed after the last digest run no longer starts the issue handler.
