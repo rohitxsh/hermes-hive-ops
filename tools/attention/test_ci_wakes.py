@@ -179,6 +179,18 @@ class CheckWakes(unittest.TestCase):
         self.assertEqual(len(self.wakes), 2)
         self.assertIn('1 passed', self.wakes[-1])
 
+    def test_card_named_first_holds_back_green_checks_until_it_closes(self):
+        import sqlite3
+        card = G['card_first']
+        db = sqlite3.connect(':memory:')
+        db.execute('create table tasks(id, status)')
+        db.executemany('insert into tasks values(?, ?)', [('t_aaaa1111', 'scheduled'), ('t_bbbb2222', 'done')])
+        t = {'id': 't_cccc3333', 'who': 'team-dev', 'reason': 'Waiting for t_aaaa1111 to finish QA and hosted checks for PR #49. Then merge.'}
+        self.assertTrue(card(db, t))
+        self.assertFalse(card(db, dict(t, who='team-qa')))
+        self.assertFalse(card(db, dict(t, reason=t['reason'].replace('aaaa1111', 'bbbb2222'))))
+        self.assertFalse(card(db, dict(t, reason='Waiting for hosted checks for PR #49. Then hand over to t_aaaa1111.')))
+
     def test_existing_approval_does_not_mask_later_hosted_result(self):
         self.approval = (True, 'approved in review at aaaaaaa review-event:1')
         self.tick()

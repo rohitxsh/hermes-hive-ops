@@ -451,7 +451,8 @@ def pending(state, handled):
         if covers(h, r):
             continue
         # attention answers most wake requests within 5 minutes without a model; what is left comes here
-        if "admin: unblock t_" in str(r.get("sample")) and time.time() - r.get("last", 0) < 420:
+        if "admin: unblock t_" in str(r.get("sample")) and (time.time() - r.get("last", 0) < 420
+                                                            or already_resumed(r["sample"], r["last"])):
             continue
         out.append(f"{r.get('id')} | {r['level']} | {', '.join(sorted(r['profiles']))} | {key.split('|', 1)[-1][:300]}")
     return out

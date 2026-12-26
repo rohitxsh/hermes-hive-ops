@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `heavy-slot`: a command stopped at the quick limit queues as a normal run the next time the same folder starts it with `--quick`. In four days 82 runs were stopped there, many of them the same command again.
+- `attention`: green checks no longer wake a card that waits for another open card first, such as its QA card. A failed check still does. 39 of 138 such wakes in two days only parked again.
+- `issue-digest`: a wake request whose card resumed after the last digest run no longer starts the issue handler.
+- Rule 59: how to call `kanban_schedule`, when a shared slot is free for the next card, and completing a card whose remaining gap belongs to another card.
 - `coding-run/claude-credential-guard.py` (new): a Claude Code hook that refuses shell commands naming Claude Code's own sign-in file, after a coding run opened it to look up an expiry date. `--install` adds the hook and matching read denies to `~/.claude/settings.json` and keeps everything else; `setup/install.sh --steps tools` runs it. It stops accidents, not code that wants the file.
 - `heavy-slot`: a stopped run that uses Supabase gets SIGINT and up to 60 s first, so its script can remove its own database stack. A test stack that a run still leaves behind is removed, unless a fixture script is running.
 - `local-supabase start` waits for its fixed ports and names the program that holds one, instead of failing halfway.

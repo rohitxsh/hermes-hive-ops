@@ -464,6 +464,17 @@ def holds_for_approval(reason, who):
     return approval_wait(reason) and not str(who or "").endswith("-qa")
 
 
+def card_first(conn, t):
+    """True while the park's first sentence waits for another card that is still open: green checks are that card's to
+    use, and its end wakes this one (26 Dec: 39 of 138 such wakes in two days only parked again). Never a QA card."""
+    if str(t.get("who") or "").endswith("-qa"):
+        return False
+    first = re.split(r"\.(?:\s|$)", wait_part(t["reason"]), maxsplit=1)[0]
+    ids = set(CARD_ID.findall(first)) - {t["id"]}
+    rows = [conn.execute("select status from tasks where id = ?", (i,)).fetchone() for i in ids]
+    return any(r and r[0] not in ("done", "archived") for r in rows)
+
+
 # "waiting on Sam for approval of PR #5": a named person's yes (roles and tools aren't people)
 PERSON_YES = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Architect|Growth|Claude|Codex|Hermes|Git|Actions|Supabase)\w*\b)"
                         r"[A-Z][a-z]+\b(?=[^.;]*\b(?:approv(?:e|al)|go-ahead|sign-?off|yes|review)\b)[^.;]*")
@@ -1610,9 +1621,9 @@ def pr_resume():
         if not (fb or approved) or (approved and used.get(t["id"]) == why):
             # A previously consumed approval must not mask a new hosted result.
             records = ci_finished(prs) if CI_WAIT.search(wait_part(reason)) else []
-            if holds_for_approval(reason, t.get("who")):
+            if holds_for_approval(reason, t.get("who")) or (records and card_first(c, t)):
                 # Green checks alone can't move a card that also waits for a person's approval: its approval wake
-                # brings it back. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
+                # brings it back; the same goes for a card that waits for another card. A failure still wakes it (3 Dec: 30 wake-and-repark runs in 3 days).
                 records = [r for r in records if ": FAILED " in r[0]]
             already = set(ci_seen.get(t["id"], []))
             before = set(already)

@@ -9,7 +9,8 @@ Plain `flock` wakes waiters in no particular order, so a short release-relevant 
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
 a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
-30 s waited 35-48 min behind 20-minute prechecks). One quick check may also run beside a long run while at least 4.2 GB
+30 s waited 35-48 min behind 20-minute prechecks). A command stopped at that limit queues as a normal run when the same
+folder starts it with --quick again within 3 days (26 Dec: 82 stops in four days, many of the same command). One quick check may also run beside a long run while at least 4.2 GB
 of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
 the command or a .sh script it starts) never run at once, quick or not: they share local project names and ports, and one
 stopped the other's database (25 Dec). Once a long run
@@ -36,6 +37,7 @@ exit code.
 """
 import signal
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -84,6 +86,27 @@ QUICK = int(os.environ.get("HEAVY_SLOT_QUICK") or 300)   # seconds a --quick run
 FIXTURES = os.environ.get("HEAVY_SLOT_FIXTURES") or "local_supabase/"   # folder of the fixture scripts
 INT_GRACE = 60   # seconds a stopped Supabase run gets to remove its stack
 FIRST = os.path.expanduser("~/agents/heavy-slot-first")
+
+
+def over_quick(key, over=None):
+    """True when this command was stopped at the quick limit in the last 3 days. over: True or False records or clears it."""
+    path = os.path.join(STATE, "heavy-slot-over.json")
+    try:
+        with open(path) as f:
+            seen = {k: t for k, t in json.load(f).items() if time.time() - t < 3 * 86400}
+    except (OSError, ValueError, AttributeError, TypeError):
+        seen = {}
+    if over is not None and (over or key in seen):
+        seen.pop(key, None)
+        if over:
+            seen[key] = time.time()
+        try:
+            with open(f"{path}.{os.getpid()}", "w") as f:
+                json.dump(seen, f)
+            os.replace(f.name, path)
+        except OSError as e:   # the check's result matters more than this note
+            print(f"heavy-slot: quick limit not noted: {e}", file=sys.stderr)
+    return key in seen
 
 
 def first_card(cwd, path=FIRST, lead=False):
@@ -303,7 +326,7 @@ def main(argv):
             priority = True
             argv = argv[1:]
         elif argv[0] == "--quick":
-            quick, priority, max_run = True, True, QUICK
+            quick = True
             argv = argv[1:]
         elif argv[0] == "--fresh":
             fresh = pin_commit()
@@ -319,6 +342,13 @@ def main(argv):
     cmd = argv[1:] if argv[:1] == ["--"] else argv
     if not cmd:
         sys.exit(usage)
+    key = "\n".join([os.getcwd(), *cmd])
+    if quick and over_quick(key):
+        quick = False
+        print(f"heavy-slot: this command was stopped at the {QUICK} s quick limit before, so it queues as a normal run. "
+              "Split it to keep it quick", file=sys.stderr, flush=True)
+    if quick:
+        priority, max_run = True, max_run or QUICK
     max_run = max_run or (10800 if "--full" in cmd else 5400)
     executable = shutil.which(cmd[0])
     if executable and os.path.realpath(executable) == os.path.realpath(__file__):
@@ -348,6 +378,10 @@ def main(argv):
         stack = False   # what was there before is unknown, so remove nothing afterwards
     try:
         code = run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
+        if quick and code == 124:
+            over_quick(key, True)
+        elif not quick and time.time() - got < QUICK - 15:
+            over_quick(key, False)
         return code
     finally:
         if stack:
@@ -697,6 +731,13 @@ esac
         assert "rm -f id-ps id-ps" in did and "volume rm id-volume" in did and "network rm net1 net2\n" in did, did
         assert other not in did and "prune" not in did, did
         assert "usage" in slot("--bogus", "true").stderr
+        env = dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s8"), HEAVY_SLOT_QUICK="1")   # over the quick limit once: normal next time
+        slow = [sys.executable, os.path.abspath(__file__), "--quick", "--", "sleep", "2"]
+        assert subprocess.run(slow, env=env, capture_output=True).returncode == 124
+        r = subprocess.run(slow, env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and "queues as a normal run" in r.stderr, r
+        r = subprocess.run(slow[:-1] + ["0"], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and "normal run" not in r.stderr, r   # another command stays quick
         open(os.path.join(repo, "sub", "f"), "w").write("two")
         assert "uncommitted" in slot("--fresh", "--", "true").stderr
     print("heavy-slot selftest ok")
