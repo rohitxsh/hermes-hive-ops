@@ -157,6 +157,8 @@ def status_for(status, kind, reason, people):
             return "Awaiting Human Approval"
         # a PM plan hold ("FOCUS HOLD (12 Nov): ...", "POST-LAUNCH: ...") is deferred work, not a pause
         return "Deferred" if re.match(r"\s*(?:FOCUS HOLD|POST-LAUNCH)\b", reason or "", re.I) else "Paused"
+    if status == "triage" and not kind:  # a follow-up nobody picked yet; one sent there by repeated blocks has a kind
+        return "Backlog"
     return STATUS.get(status)
 
 
@@ -900,6 +902,7 @@ def selftest():
     assert status_for("scheduled", "", "Parked; FOCUS HOLD later", people) == "Paused"  # only a reason that starts with it
     assert status_for("scheduled", "", "FOCUS HOLD: waiting on lead1 for facts", people) == "Awaiting Human Approval"
     assert status_for("blocked", "", "FOCUS HOLD: x", people) == "Blocked"
+    assert status_for("triage", "", "", []) == "Backlog" and status_for("triage", "capability", "", []) == "Blocked"
     assert board_status("Deferred", {"Deferred": "x", "Paused": "y"}) == "Deferred"
     assert board_status("Deferred", {"Paused": "y"}) == "Paused" and board_status("Ready", {"Paused": "y"}) == "Ready"
     names = {"gh-a": "Owner Two"}

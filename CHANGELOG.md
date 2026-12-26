@@ -12,6 +12,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `workspace-clean` trims the Dart analyzer's cache: entries unused for 7 days (`WORKSPACE_DART_DAYS`). It had grown to 5 GB in four weeks.
 - `outbound-guard`: `+9199999` test phone numbers no longer count as Aadhaar numbers.
 - `discord-fetch --help` and `report-issue --help` print the help and exit 0; agents saw an error.
+- `kanban-github`: a follow-up card in triage that nobody has picked shows as Backlog instead of Blocked. This matters with Hermes's own `kanban.auto_decompose: false`, where such cards wait for a person or a PM job to run `hermes kanban decompose ID`.
 - Rule 89: a scored check that can no longer reach its pass mark goes to a decision, not to another run.
 - Rule 15 names the everyday replacements for inline scripts and `git branch -D`, which unattended runs refuse. The checks are unchanged.
 - `kanban-github`: its map file is written to disk before it replaces the old one, so a power cut can no longer leave it empty. Add `~/agents/kanban-github/map.json` to `~/agents/backup-extras.txt`: the nightly backup did not hold it. A failed board field update is retried.
