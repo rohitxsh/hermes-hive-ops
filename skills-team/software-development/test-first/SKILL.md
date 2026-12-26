@@ -84,7 +84,14 @@ the file system. Prefer a real local or test database (the local Supabase stack)
 your own modules. To make boundaries easy to fake, pass the client in (dependency injection) and give it one method per
 operation (`sendReminder`, `chargeLateFee`) instead of one generic `request(endpoint, …)`.
 
+## 6. Trim tests without losing behavior
+
+1. Before deleting a case or collapsing a matrix, list its distinct user-visible assertions and map each to a retained test. Keep the geometry assertion when placement is the requirement; checking that the element exists or fits does not catch misalignment. Collapse repeated viewport and theme cases without removing the only assertion for a separate behavior.
+2. For a transition, assert the starting state before acting, then assert the change and any forbidden side effect. For invalid submit, start with focus on a different control, submit, then verify focus moved to the invalid field and no save occurred. An end-state focus check can pass without any focus transfer.
+3. Before renaming or removing a test, search tracked files for its old name (or a stable fragment if escaped in a regex) and its file path: `git grep -n -F -e "$OLD_TEST_NAME" -e "$TEST_FILE"`. Update retained selectors and their expectation fixtures together. If a local precheck or CI script selects tests by name, run that script's own tests too: a passing suite does not exercise the script that invokes it.
+
 ## For QA
 
 Check that each acceptance criterion is covered at an agreed seam, that no test is tied to internals or passes by
-construction, and that the test count is proportionate. Ask for removal of sprawl as you would for any other defect.
+construction, and that the test count is proportionate. Ask for removal of sprawl as you would for any other defect. For test-only trims, verify
+the retained assertion map and the affected invocation fixtures; do not require a deleted matrix back when its distinct behavior remains covered.

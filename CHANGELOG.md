@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `test-first` skill: a section on trimming tests without losing behavior: map each removed assertion to a kept test, prove a transition from its starting state, and search for a test's name before renaming it.
 - `heavy-slot` refuses a command that one of its own parent processes already holds the slot for, and `coding-run --heavy` no longer adds a second slot around `env NAME=value heavy-slot ...`. Such a run waited on itself and held up every other test until someone stopped it.
 - `workspace-clean`: once a night it deletes local branches whose GitHub PR is merged, if the PR holds all their commits and no worktree uses them. One checkout had 512 branches, and agents may not force-delete them. Deleted names and commits go to `~/.local/state/branches-removed.log`.
 - `heavy-slot`: a command stopped at the quick limit queues as a normal run the next time the same folder starts it with `--quick`. In four days 82 runs were stopped there, many of them the same command again.
