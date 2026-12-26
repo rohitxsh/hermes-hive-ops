@@ -12,6 +12,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `workspace-clean` trims the Dart analyzer's cache: entries unused for 7 days (`WORKSPACE_DART_DAYS`). It had grown to 5 GB in four weeks.
 - `outbound-guard`: `+9199999` test phone numbers no longer count as Aadhaar numbers.
 - `discord-fetch --help` and `report-issue --help` print the help and exit 0; agents saw an error.
+- `kanban-doctor provider-retries` also resumes cards that only a restart stopped, at most once a day per card. Hermes treats three workers lost at once as one systemic failure and blocks each card at its first loss.
+- Self-check: a scheduled job counts as failing from two failed runs in a row. The issue digest already reports the first one.
+- Rule 15: scratch folders go to `~/work/tmp` and are left to the cleanup job; deleting under `~/.hermes` is refused.
 - `kanban-github`: a follow-up card in triage that nobody has picked shows as Backlog instead of Blocked. This matters with Hermes's own `kanban.auto_decompose: false`, where such cards wait for a person or a PM job to run `hermes kanban decompose ID`.
 - Rule 89: a scored check that can no longer reach its pass mark goes to a decision, not to another run.
 - Rule 15 names the everyday replacements for inline scripts and `git branch -D`, which unattended runs refuse. The checks are unchanged.

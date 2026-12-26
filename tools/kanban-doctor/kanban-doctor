@@ -10,6 +10,7 @@
                                      going back to its developer), and any other card is reassigned to PROFILE
   kanban-doctor provider-retries     release cards the dispatcher gave up on after a provider/subscription error (payment
                                      past due, quota, rejected credential) once that profile's provider is usable again
+                                     Also resumes, once a day per card, cards that only a restart stopped
   kanban-doctor handbacks            release blocked cards and unambiguous ordinary-phase loop-held cards whose
                                      current block reason starts "HANDBACK to <profile>: ..." to
                                      that profile as a normal run (a reviewer returning work without the admin; run by a
@@ -535,6 +536,21 @@ def provider_blocked(db, now, min_age=15 * 60):
             if now - at >= min_age and PROVIDER_ERROR.search(payload or "")]
 
 
+def restart_blocked(db, now, min_age=120):
+    """Cards the dispatcher gave up on only because the VM or gateway went down under them. Three or more lost at once
+    count as one systemic failure in Hermes, which blocks each on its first loss (24 and 26 Dec). A card that this
+    happened to twice within a day stays blocked for the admin."""
+    lost = "owner admission settled interrupted"
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as c:
+        rows = c.execute("""select t.id, e.created_at, e.payload,
+                              (select count(*) from task_events g where g.task_id = t.id and g.kind = 'gave_up'
+                               and g.created_at > ? and g.payload like ?)
+                            from tasks t join task_events e on e.id = (select max(id) from task_events where task_id = t.id
+                              and kind in ('gave_up', 'blocked', 'unblocked', 'claimed'))
+                            where t.status = 'blocked' and e.kind = 'gave_up'""", (now - 86400, f"%{lost}%")).fetchall()
+    return [tid for tid, at, payload, times in rows if now - at >= min_age and times == 1 and lost in (payload or "")]
+
+
 def provider_usable(profile):
     """True/False when the profile's primary provider has readable usage (under 95%), None when it can't be told."""
     sys.path.insert(0, os.path.expanduser("~/agents/src/quota"))
@@ -717,6 +733,16 @@ def selftest():
         c.commit(); c.close()
         got = provider_blocked(db, 10000)
         assert [x[0] for x in got] == ["a"], got   # b: not a provider error; c: re-blocked since; d: too fresh; e: not blocked
+        c = sqlite3.connect(db)
+        lost = '{"error": "pid 1 not alive [owner admission settled interrupted]"}'
+        for tid, status in (("r1", "blocked"), ("r2", "blocked"), ("r3", "blocked"), ("r4", "ready"), ("r5", "blocked")):
+            c.execute("insert into tasks values (?, ?, 'dev')", (tid, status))
+        c.executemany("insert into task_events (task_id, kind, created_at, payload) values (?, ?, ?, ?)", [
+            ("r1", "gave_up", 99000, lost), ("r2", "gave_up", 60000, lost), ("r2", "unblocked", 60100, None),
+            ("r2", "gave_up", 99000, lost), ("r3", "gave_up", 99950, lost), ("r4", "gave_up", 99000, lost),
+            ("r5", "gave_up", 99000, lost), ("r5", "blocked", 99100, '{"reason": "asked a person"}')])
+        c.commit(); c.close()
+        assert restart_blocked(db, 100000) == ["r1"]   # r2: second time today; r3: too fresh; r4: not blocked; r5: re-blocked since
     with tempfile.TemporaryDirectory() as d:
         db = f'{d}/handbacks.db'
         with closing(sqlite3.connect(db)) as c:
@@ -978,6 +1004,12 @@ if __name__ == "__main__":
         words = [w for i, w in enumerate(a[2:], 2) if w != "--to" and (i == 0 or a[i - 1] != "--to")]
         release(a[1], " ".join(words), to)
     elif a == ["provider-retries"]:
+        for tid in (restart_blocked(DB, time.time()) if os.path.exists(DB) else []):
+            try:
+                release(tid, "Resumed (no-model sweep): a restart stopped this card's worker, nothing else went wrong. Check what "
+                             "it already did (branch, PR, comments, runs), then carry on from there.")
+            except SystemExit as e:
+                print(f"kanban-doctor: restart retry {tid} failed: {e}", file=sys.stderr)
         for tid, who, age in (provider_blocked(DB, time.time()) if os.path.exists(DB) else []):
             ok = provider_usable(who)
             if ok is False or (ok is None and age < 3600):

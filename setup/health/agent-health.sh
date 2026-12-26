@@ -230,7 +230,8 @@ for jf in [f"{H}/cron/jobs.json"] + glob.glob(f"{H}/profiles/*/cron/jobs.json"):
     for j in d:
         if j.get("name") == "self-check":   # its own failure reaches the issue digest as a failed job; listing it here repeats it every day
             continue
-        if j.get("enabled", True) and j.get("state") != "paused" and (j.get("failure_streak") or 0) > 0:
+        # one failed run is the issue digest's to report; from two in a row it is a check failure too
+        if j.get("enabled", True) and j.get("state") != "paused" and (j.get("failure_streak") or 0) > 1:
             print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) failing: {j.get('last_status')}, {j['failure_streak']} in a row")
         elif j.get("enabled", True) and j.get("state") != "paused" and j.get("last_status") == "blocked_config":
             print(f"{prof}: scheduled job '{j['name']}' ({j['id']}) last run blocked_config: {str(j.get('last_error') or '')[:200]}")
