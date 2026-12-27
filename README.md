@@ -16,7 +16,7 @@ It is one way of running Hermes, not the only one, and it is not affiliated with
 Patches target that release: after a Hermes update, each patch's `--check` and the daily self-check tell you which
 still apply. Take the parts you need; nothing here depends on running all of it.
 
-**Requirements.** Linux with systemd; Hermes Agent v1.0 installed in `~/.hermes`; Python 3.12+ and git;
+**Requirements.** Linux with systemd; Hermes Agent v1.1.0 installed in `~/.hermes`; Python 3.12+ and git;
 `sudo` for the optional services and for sealing secrets with `systemd-creds`. Discord is the chat surface the gateway
 patches and rules assume; the Kanban, quota and maintenance tools work without it.
 
