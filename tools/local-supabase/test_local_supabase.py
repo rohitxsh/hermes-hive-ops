@@ -49,7 +49,7 @@ fi
 
     def test_code_does_not_mistake_link_hash_for_otp(self):
         import http.server, threading
-        fixture = {'text': 'https://localhost/verify?token=abcdef123456abcdef', 'redirect': False, 'hits': []}
+        fixture = {'text': 'https://localhost/verify?token=aaaaaa123456bbbbbb', 'redirect': False, 'hits': []}
         class Mailbox(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 import json
