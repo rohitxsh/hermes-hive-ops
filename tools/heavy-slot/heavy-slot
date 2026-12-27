@@ -12,10 +12,11 @@ a check that needs under 5 minutes: it goes ahead of all other runs and is stopp
 30 s waited 35-48 min behind 20-minute prechecks), or carries on as a normal run when nobody is waiting then and it
 does not run beside a long one (27 Dec: 14 runs were stopped at the limit in a day, mostly with an empty queue). A command stopped at that limit queues as a normal run when the same
 folder starts it with --quick again within 3 days (26 Dec: 82 stops in four days, many of the same command). One quick check may also run beside a long run while at least 4.2 GB
-of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
+of memory is free (24 Dec), or 3.2 GB when it needs no local Supabase (28 Dec: ten small app tests waited 12 min while 4.1 GB
+was free and the CPU was idle; one needs about 1 GB); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
 the command or a .sh script it starts) never run at once, quick or not: they share local project names and ports, and one
-stopped the other's database (25 Dec). When both the main and Supabase locks are held, an independent quick check can
-pass blocked quick Supabase tickets for the companion slot only. Once a long run
+stopped the other's database (25 Dec). While a long run holds the main lock, an independent quick check can
+pass quick Supabase tickets that wait for the Supabase lock or for memory, for the companion slot only. Once a long run
 has waited 15 minutes, and 15 minutes have passed since the last long run ended, it gets the slot before any more quick
 checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
@@ -52,6 +53,7 @@ STATE = os.environ.get("HEAVY_SLOT_DIR") or os.path.expanduser("~/.local/state")
 LOCK = os.path.join(STATE, "heavy-tests.lock")       # the same lock plain flock users take
 QUEUE = os.path.join(STATE, "heavy-slot-queue")
 QUICK_FREE_MB = int(os.environ.get("HEAVY_SLOT_QUICK_FREE_MB") or 4200)   # free memory a quick check needs to run beside a long run
+PLAIN_LESS_MB = 1000   # a quick check without local Supabase needs this much less
 
 
 def alive(pid):
@@ -137,14 +139,14 @@ def moves_up(cwd, queued, path=FIRST):
     return time.time() - queued >= AGED or first_card(cwd, path)
 
 
-def room_beside(need_mb=None):
+def room_beside(stack=True):
     """True when enough memory is free for a quick check to run beside the long run."""
     try:
         with open("/proc/meminfo") as fh:
             free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
     except (OSError, StopIteration, ValueError):
         return False
-    return free >= (QUICK_FREE_MB if need_mb is None else need_mb) * 1024
+    return free >= (QUICK_FREE_MB - (0 if stack else PLAIN_LESS_MB)) * 1024
 
 
 LEAD = 86400   # seconds a "first" card's ticket is dated back: longer than any other ticket has waited
@@ -224,11 +226,13 @@ def quick_ahead(pid, cwd):
 
 
 def companion_turn(live, name, fd):
-    """Skip only earlier quick stack tickets blocked by a held stack lock, and only for the companion."""
+    """Skip only earlier quick stack tickets blocked by a held stack lock or too little memory, and only for the companion."""
     if not busy(fd):
         return False
     for _, arrived, _, earlier in live:
         if earlier == name:
+            if not room_beside():
+                return True
             try:
                 with open(LOCK + ".supabase", "rb") as lock:
                     return busy(lock.fileno())
@@ -304,7 +308,7 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                     return fd
                 except BlockingIOError:
                     pass  # another run holds it
-            if quick and (admitted or (not first and not stack and name[0] == "0" and companion_turn(live, name, fd))) and room_beside():
+            if quick and (admitted or (not first and not stack and name[0] == "0" and companion_turn(live, name, fd))) and room_beside(stack):
                 side = os.open(LOCK + ".quick", os.O_RDWR | os.O_CREAT, 0o644)
                 if try_lock(side):
                     os.close(fd)
@@ -813,6 +817,29 @@ def selftest():
                 open(earlier, "w").close()
                 result = subprocess.run(quick_cmd, env=env, capture_output=True, text=True, timeout=6)
                 assert result.returncode == 75, result.stderr
+            finally:
+                pending.terminate()
+                pending.wait(timeout=5)
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+            holder.stdout.close()
+        # Memory for a plain quick check but not for a stack one: the plain one passes the waiting stack ticket.
+        scope = os.path.join(d, "memory")
+        os.makedirs(scope)
+        with open("/proc/meminfo") as fh:
+            free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:")) // 1024
+        env = dict(os.environ, HEAVY_SLOT_DIR=scope, HEAVY_SLOT_QUICK_FREE_MB=str(free + PLAIN_LESS_MB // 2))
+        holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time; f = open(sys.argv[1], 'w'); "
+                                   "fcntl.flock(f, fcntl.LOCK_EX); print('ready', flush=True); time.sleep(30)",
+                                   os.path.join(scope, "heavy-tests.lock")], stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+            pending = subprocess.Popen([*me, "true", "supabase"], env=env)
+            try:
+                time.sleep(2)
+                result = subprocess.run([*me[:3], "--wait", "2", "--", "true"], env=env, capture_output=True, text=True, timeout=8)
+                assert result.returncode == 0 and pending.poll() is None, result.stderr
             finally:
                 pending.terminate()
                 pending.wait(timeout=5)
