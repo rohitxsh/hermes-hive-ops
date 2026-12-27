@@ -9,7 +9,8 @@ Plain `flock` wakes waiters in no particular order, so a short release-relevant 
 could time out behind a stream of long prechecks. Each waiter drops a ticket in the queue directory; the first ticket
 in (priority, arrival) order takes the lock and runs. --priority is for release-relevant QA checks only. --quick is for
 a check that needs under 5 minutes: it goes ahead of all other runs and is stopped after 300 s (23 Dec: checks of about
-30 s waited 35-48 min behind 20-minute prechecks). A command stopped at that limit queues as a normal run when the same
+30 s waited 35-48 min behind 20-minute prechecks), or carries on as a normal run when nobody is waiting then and it
+does not run beside a long one (27 Dec: 14 runs were stopped at the limit in a day, mostly with an empty queue). A command stopped at that limit queues as a normal run when the same
 folder starts it with --quick again within 3 days (26 Dec: 82 stops in four days, many of the same command). One quick check may also run beside a long run while at least 4.2 GB
 of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
 the command or a .sh script it starts) never run at once, quick or not: they share local project names and ports, and one
@@ -410,9 +411,11 @@ def main(argv):
         quick = False
         print(f"heavy-slot: this command was stopped at the {QUICK} s quick limit before, so it queues as a normal run. "
               "Split it to keep it quick", file=sys.stderr, flush=True)
+    normal_run = 10800 if "--full" in cmd else 5400
+    carry_on = quick and not max_run
     if quick:
         priority, max_run = True, max_run or QUICK
-    max_run = max_run or (10800 if "--full" in cmd else 5400)
+    max_run = max_run or normal_run
     executable = shutil.which(cmd[0])
     if executable and os.path.realpath(executable) == os.path.realpath(__file__):
         print("heavy-slot: nested invocation would wait on itself; use one heavy-slot wrapper", file=sys.stderr)
@@ -439,9 +442,11 @@ def main(argv):
         before = fixture_stacks() if stack else set()
     except (OSError, subprocess.TimeoutExpired):
         stack = False   # what was there before is unknown, so remove nothing afterwards
+    # beside a long run it must end: the next long run could start next to it
+    more = (lambda: 0 if tickets() else normal_run - QUICK) if carry_on and os.path.samestat(os.fstat(fd), os.stat(LOCK)) else None
     try:
-        code = run_fresh(cmd, max_run, *fresh) if fresh else run_capped(cmd, max_run)
-        if quick and code == 124:
+        code = run_fresh(cmd, max_run, *fresh, more=more) if fresh else run_capped(cmd, max_run, more=more)
+        if quick and (code == 124 or time.time() - got > QUICK):
             over_quick(key, True)
         elif not quick and time.time() - got < QUICK - 15:
             over_quick(key, False)
@@ -537,12 +542,12 @@ def pin_commit():
     return git("rev-parse", "--show-toplevel"), git("rev-parse", "HEAD"), git("rev-parse", "--show-prefix")
 
 
-def run_fresh(cmd, max_run, top, commit, prefix):
+def run_fresh(cmd, max_run, top, commit, prefix, more=None):
     tree = tempfile.mkdtemp(prefix="heavy-slot-fresh-", dir=os.path.dirname(top))
     try:
         git("worktree", "add", "--quiet", "--detach", tree, commit, cwd=top)
         print(f"heavy-slot: running on {commit} in a fresh worktree", file=sys.stderr, flush=True)
-        return run_capped(cmd, max_run, cwd=os.path.join(tree, prefix))
+        return run_capped(cmd, max_run, cwd=os.path.join(tree, prefix), more=more)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", tree], cwd=top, capture_output=True)
         shutil.rmtree(tree, ignore_errors=True)
@@ -560,12 +565,22 @@ def oom_first():
         pass   # the run matters more than its place in that order
 
 
-def run_capped(cmd, max_run, grace=30, cwd=None):
-    """The command's exit code, or 124 after stopping it once it ran longer than max_run seconds."""
+def run_capped(cmd, max_run, grace=30, cwd=None, more=None):
+    """The command's exit code, or 124 after stopping it once it ran longer than max_run seconds. more: asked once at
+    that point for further seconds (0: stop)."""
     ask = INT_GRACE if uses_supabase(cmd, cwd) else 0
     p = subprocess.Popen(cmd, start_new_session=True, cwd=cwd, preexec_fn=oom_first)   # own process group: the stop reaches its children too
     try:
-        return p.wait(timeout=max_run)
+        try:
+            return p.wait(timeout=max_run)
+        except subprocess.TimeoutExpired:
+            extra = more() if more else 0
+            if not extra:
+                raise
+            print(f"heavy-slot: over the {max_run}s quick limit, but nobody is waiting, so it carries on as a normal run",
+                  file=sys.stderr, flush=True)
+            max_run += extra
+            return p.wait(timeout=extra)
     except SystemExit:   # heavy-slot itself was stopped (SIGTERM): never leave the command running without the slot
         stop_group(p, grace, ask)
         raise
@@ -743,9 +758,14 @@ def selftest():
         assert nested.returncode == 2 and "one heavy-slot" in nested.stderr, nested
         logged = [l.rstrip("\n").split("\t") for l in open(os.path.join(d, "s3", "heavy-slot.log"))]
         assert len(logged) == 2 and all(int(l[1]) < 5 and l[3].endswith("/repo/sub") for l in logged) and [l[4] for l in logged] == ["4", "5"], logged
-        quick = subprocess.run([sys.executable, os.path.abspath(__file__), "--quick", "--", "sleep", "30"], capture_output=True,
-                               env=dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s4"), HEAVY_SLOT_QUICK="1"))
-        assert quick.returncode == 124, quick                 # --quick is capped
+        env = dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s4"), HEAVY_SLOT_QUICK="1")
+        me = [sys.executable, os.path.abspath(__file__), "--quick", "--"]
+        r = subprocess.run([*me, "sh", "-c", "sleep 2; exit 3"], capture_output=True, text=True, env=env)
+        assert r.returncode == 3 and "carries on" in r.stderr, r   # over the limit with nobody waiting: not stopped
+        someone = os.path.join(d, "s4", "heavy-slot-queue", f"1-{time.time_ns() + 10**15}-{os.getpid()}")
+        open(someone, "w").close()
+        quick = subprocess.run([*me, "sleep", "30"], capture_output=True, env=env)
+        assert quick.returncode == 124, quick                 # --quick is capped while someone waits
         script = os.path.join(d, "db.sh")                     # two Supabase checks never overlap; another one may
         open(script, "w").write("supabase start\n")
         assert uses_supabase(["bash", script]) and uses_supabase(["python3", "supabase/tests/x.py"])
@@ -835,7 +855,11 @@ esac
         assert "usage" in slot("--bogus", "true").stderr
         env = dict(os.environ, HEAVY_SLOT_DIR=os.path.join(d, "s8"), HEAVY_SLOT_QUICK="1")   # over the quick limit once: normal next time
         slow = [sys.executable, os.path.abspath(__file__), "--quick", "--", "sleep", "2"]
+        os.makedirs(os.path.join(d, "s8", "heavy-slot-queue"))
+        someone = os.path.join(d, "s8", "heavy-slot-queue", f"1-{time.time_ns() + 10**15}-{os.getpid()}")
+        open(someone, "w").close()
         assert subprocess.run(slow, env=env, capture_output=True).returncode == 124
+        os.unlink(someone)
         r = subprocess.run(slow, env=env, capture_output=True, text=True)
         assert r.returncode == 0 and "queues as a normal run" in r.stderr, r
         r = subprocess.run(slow[:-1] + ["0"], env=env, capture_output=True, text=True)
