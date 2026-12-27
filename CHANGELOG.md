@@ -8,6 +8,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `quota-guard`: compares the live `kanban.dispatch_profiles` with the list it last wrote and restores it within 5 minutes. A config save had dropped 11 profiles, and their cards waited until someone noticed.
 - Self-check: reports follow-ups that agents set for themselves and left open more than 3 days past the due date.
 - `heavy-slot`: a `--quick` run over the 5-minute limit carries on as a normal run when nobody is waiting and it does not run beside a long one. 14 runs were stopped there in one day, mostly with an empty queue, and had to start again.
+- Rule 59: whoever finishes with shared test data wakes the next card that waits for it.
 - Rule 60: a mistyped commit ID in a QA handoff no longer stops the review when the PR's head matches the implementer's recorded push.
 - `heavy-slot`: a quick check that needs no local Supabase runs beside a long run with 3.2 GB of memory free instead of 4.2 GB, and passes Supabase checks that wait for memory. Ten small app tests had waited 12 minutes at 4.1 GB free with an idle CPU.
 - `workspace-clean`: also removes `~/.hermes/kanban.db.bak*` copies older than 7 days.

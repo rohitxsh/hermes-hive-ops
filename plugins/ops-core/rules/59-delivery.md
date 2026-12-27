@@ -9,7 +9,7 @@ profiles: @team @coding
   - Time: `SCHEDULED_UNTIL=<ISO time with offset>` (e.g. `SCHEDULED_UNTIL=2026-11-18T15:05:00+05:30`).
   - PR CI: "Waiting for the automatic GitHub Actions checks for PR #<n>"; never poll it with short `SCHEDULED_UNTIL`. Only for a ready PR: a draft runs no CI, so the card would never wake; hand a draft to QA instead.
   - Detached run: `~/.local/state/claude-runs/<name>.status` plus `SCHEDULED_UNTIL` at least 4 h later.
-  - A shared slot (coding, test database): you hold it only while you use it. Once QA has passed and the PR waits only for a person, GitHub or a date, file `admin: unblock <next card>` in the same turn; the next card waits for your merge only if it needs your code on `main`.
+  - A shared slot (coding, test database, a shared test record or account): you hold it only while you use it. When you finish with shared test data another card waits for, file `admin: unblock <that card>` in the same turn, even if its wait names a different card; a comment there wakes nobody. Once QA has passed and the PR waits only for a person, GitHub or a date, file `admin: unblock <next card>` in the same turn; the next card waits for your merge only if it needs your code on `main`.
   - Your part is done and another card owns what is left: complete the card and name the gap and its owner. Don't block it.
   - Woken by anything but your event: re-park in the same turn. Never `sleep` over ~30 s.
 - Asked what is waiting on someone (their tasks, to-do list, "what's pending on me"): answer from the live list (`inbox show <key>`, else `pending-human`) and link their inbox post; never from memory, briefs or an earlier reply (21 Dec: a lead got a 6-week-old list).
