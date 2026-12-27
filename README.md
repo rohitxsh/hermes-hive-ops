@@ -1,6 +1,6 @@
 # hermes-hive-ops
 
-![hermes-hive-ops: an always-on team of Hermes Agent agents on one small Linux VM](docs/social-preview.png)
+<p align="center"><img src="docs/social-preview.png" alt="hermes-hive-ops: an always-on team of Hermes Agent agents" width="640"></p>
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
