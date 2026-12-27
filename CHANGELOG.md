@@ -3,6 +3,11 @@
 Notable changes. The full history is in the git log. Versions follow [semantic versioning](https://semver.org/):
 a minor version adds tools, patches or rules; a patch version only fixes them.
 
+## Unreleased
+
+- `quota-guard`: compares the live `kanban.dispatch_profiles` with the list it last wrote and restores it within 5 minutes. A config save had dropped 11 profiles, and their cards waited until someone noticed.
+- Self-check: reports follow-ups that agents set for themselves and left open more than 3 days past the due date.
+
 ## 2.5.0 — 2026-12-27
 
 - `coding-run`: Codex CLI runs can continue on the sealed OpenAI API key once neither subscription can start a run. Off unless `~/agents/quota-caps.json` has `"codex_api_fallback": true`. The ChatGPT login stays untouched, commands inside the run can't see the key, and the run's summary says what paid for it.

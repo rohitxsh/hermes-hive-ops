@@ -49,6 +49,15 @@ class RestartDrain(unittest.TestCase):
         self.assertTrue(qg.set_kanban(["b", "a"]))
         self.assertEqual(self.calls, [("config", "set", "kanban.dispatch_profiles", '["a", "b"]')])
 
+    def test_altered_config_is_noticed(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(q, "HERMES_DIR", d):
+            self.assertFalse(qg.kanban_drifted(["a", "b"]))   # unreadable config: leave it alone
+            for text, drifted in (("kanban: {dispatch_profiles: [b, a]}", False), ("kanban: {dispatch_profiles: [a]}", True),
+                                  ("kanban: {}", True)):
+                with open(os.path.join(d, "config.yaml"), "w") as fh:
+                    fh.write(text)
+                self.assertEqual(qg.kanban_drifted(["a", "b"]), drifted, text)
+
 
 if __name__ == "__main__":
     unittest.main()

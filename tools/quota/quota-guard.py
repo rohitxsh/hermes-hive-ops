@@ -50,6 +50,18 @@ def set_kanban(allowed_profiles):
     return True
 
 
+def kanban_drifted(allowed):
+    """True when the config no longer holds the allowlist. A config save from an old copy dropped 11 profiles (26 Dec
+    2026), and comparing only with the remembered state left their cards waiting for 14 hours."""
+    import yaml  # imported here so the kit's checks can load this file anywhere
+    try:
+        with open(os.path.join(q.HERMES_DIR, "config.yaml")) as fh:
+            live = ((yaml.safe_load(fh) or {}).get("kanban") or {}).get("dispatch_profiles")
+    except (OSError, yaml.YAMLError):
+        return False
+    return not isinstance(live, list) or sorted(live) != allowed
+
+
 def recover_drain():
     """A restart-idle run killed mid-wait leaves dispatch at []: write its saved allowlist back. True when it did."""
     m, live = q.restart_drain()
@@ -141,8 +153,12 @@ def run():
     # The allowlist is only written once something has been blocked; after that it tracks new profiles too.
     allowed = sorted(n for n in all_names if n not in blocked)
     kanban_allowed = state["kanban_allowed"]
-    if (blocked or kanban_allowed is not None) and allowed != kanban_allowed and set_kanban(allowed):
-        kanban_allowed = allowed
+    if blocked or kanban_allowed is not None:
+        drifted = allowed == kanban_allowed and kanban_drifted(allowed)
+        if (drifted or allowed != kanban_allowed) and set_kanban(allowed):
+            kanban_allowed = allowed
+            if drifted:
+                lines.append("▶ Kanban: restored the list of profiles that may pick up cards (a config change had altered it).")
     if newly_paused or newly_resumed:
         pass  # the owner's keyword reply already says what stopped or restarted
     elif sorted(blocked) != sorted(state["kanban_blocked"]):

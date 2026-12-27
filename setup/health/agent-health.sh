@@ -477,6 +477,19 @@ if [ ${#bz[@]} -eq 2 ]; then
   n0=$(stat -c %s "${bz[0]}"); n1=$(stat -c %s "${bz[1]}")
   [ "$n1" -gt 0 ] && [ $((n0 * 100 / n1)) -lt 60 ] && p+=("newest Hermes backup is under 60% of the size of the one before ($((n0/1048576)) MB vs $((n1/1048576)) MB): check what the backup job skipped")
 fi
+# follow-ups the agents set for themselves and never closed (27 Dec 2026: eight were open, some for six weeks). A text that
+# starts with a person's name ("Name: ...") is that person's to-do and is not chased here.
+fu=$(python3 - <<'PY'
+import datetime, json, os, re
+try:
+    fs = json.load(open(os.path.expanduser("~/agents/attention/followups.json")))
+except (OSError, ValueError):
+    fs = []
+late = str(datetime.date.today() - datetime.timedelta(days=3))
+print(", ".join(f["id"] for f in fs if not f.get("closed") and f.get("due", "9") < late and not re.match(r"[A-Z][a-z]+: ", f.get("text", ""))))
+PY
+)
+[ -n "$fu" ] && p+=("follow-ups more than 3 days past due: $fu. Check each one (follow-up list), do what is left, then follow-up close ID NOTE")
 # github-activity feed: its state file is replaced only after a successful poll, so an older error has cleared
 gl="$HOME/.local/state/github-activity.log"; gs="$HOME/agents/github-activity/state.json"
 [ -s "$gl" ] && [ -n "$(find "$gl" -mmin -1440)" ] && ! { [ -s "$gs" ] && [ "$gs" -nt "$gl" ]; } \
