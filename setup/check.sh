@@ -31,6 +31,13 @@ for f in "${py_files[@]}"; do
     || { note "FAIL python syntax $f"; fail=1; }
 done
 
+note "== scripts are executable (an install copies the mode, and a command without it stops working)"
+while read -r mode _ _ f; do
+  [ "$mode" = 100644 ] && [ -f "$f" ] || continue
+  h=""; IFS= read -r -n 2 h < "$f" 2>/dev/null
+  [ "$h" = '#!' ] && { note "FAIL $f starts with #! but is not executable: git update-index --chmod=+x $f"; fail=1; }
+done < <(git ls-files -s 2>/dev/null)
+
 if command -v shellcheck >/dev/null; then
   note "== shellcheck (errors only)"
   shellcheck -S error "${sh_files[@]}" || fail=1

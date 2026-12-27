@@ -24,6 +24,9 @@ done
 for c in claude codex; do  # a link left dangling (an npm prune removed the package) used to skip the check silently
   [ -L "$HOME/.local/bin/$c" ] && [ ! -e "$HOME/.local/bin/$c" ] && p+=("$c CLI link is broken (package removed?): reinstall it, e.g. setup/devtools/install-devtools.sh $c")
 done
+for c in "$HOME"/.local/bin/*; do  # an install can copy a tool without its mode (27 Dec 2026: no coding run could start for almost two hours)
+  [ -f "$c" ] && [ ! -x "$c" ] && p+=("the command ${c##*/} is not executable, so nothing can run it: chmod +x $(readlink -f "$c")")
+done
 # Google Cloud and Firebase CLIs: once an agent account is signed in, a login that stops working is a problem.
 if command -v gcloud >/dev/null && [ -s "$HOME/.config/gcloud/credentials.db" ]; then
   timeout 60 gcloud auth print-access-token >/dev/null 2>&1 \

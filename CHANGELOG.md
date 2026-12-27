@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Every script in the kit is now stored as executable, `setup/check.sh` fails when one is not, and the self-check reports a command in `~/.local/bin` that can't run. An install had copied `coding-run` without the setting, and coding runs could not start for almost two hours.
 - `test-first` skill: a section on trimming tests without losing behavior: map each removed assertion to a kept test, prove a transition from its starting state, and search for a test's name before renaming it.
 - `heavy-slot` refuses a command that one of its own parent processes already holds the slot for, and `coding-run --heavy` no longer adds a second slot around `env NAME=value heavy-slot ...`. Such a run waited on itself and held up every other test until someone stopped it.
 - `workspace-clean`: once a night it deletes local branches whose GitHub PR is merged, if the PR holds all their commits and no worktree uses them. One checkout had 512 branches, and agents may not force-delete them. Deleted names and commits go to `~/.local/state/branches-removed.log`.
