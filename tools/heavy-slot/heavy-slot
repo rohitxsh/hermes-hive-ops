@@ -13,7 +13,8 @@ a check that needs under 5 minutes: it goes ahead of all other runs and is stopp
 folder starts it with --quick again within 3 days (26 Dec: 82 stops in four days, many of the same command). One quick check may also run beside a long run while at least 4.2 GB
 of memory is free (24 Dec); long runs stay one at a time, since two at once ran the VM out of memory. Two runs that name Supabase (in
 the command or a .sh script it starts) never run at once, quick or not: they share local project names and ports, and one
-stopped the other's database (25 Dec). Once a long run
+stopped the other's database (25 Dec). When both the main and Supabase locks are held, an independent quick check can
+pass blocked quick Supabase tickets for the companion slot only. Once a long run
 has waited 15 minutes, and 15 minutes have passed since the last long run ended, it gets the slot before any more quick
 checks (24 Dec: about 45 quick checks in an hour let no long run start). The default
 wait is 24 hours (24 Dec: fifteen checks deep, 6 h dropped the tail and it queued again at the back). Runs inside the
@@ -207,6 +208,7 @@ def busy(fd):
 
 
 TURN = 180   # seconds each further quick check of one folder is dated later, so other cards' checks get between them
+STACK_TICKET = "user.heavy-slot-supabase"
 
 
 def quick_ahead(pid, cwd):
@@ -218,6 +220,25 @@ def quick_ahead(pid, cwd):
         except OSError:
             pass   # just ended
     return n
+
+
+def companion_turn(live, name, fd):
+    """Skip only earlier quick stack tickets blocked by a held stack lock, and only for the companion."""
+    if not busy(fd):
+        return False
+    for _, arrived, _, earlier in live:
+        if earlier == name:
+            try:
+                with open(LOCK + ".supabase", "rb") as lock:
+                    return busy(lock.fileno())
+            except OSError:
+                return False
+        try:
+            if arrived >= 10**17 or os.getxattr(os.path.join(QUEUE, earlier), STACK_TICKET) != b"1":
+                return False
+        except OSError:
+            return False  # older, unknown, or disappearing tickets retain their place
+    return False
 
 
 def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=False, note="", lead=False,
@@ -236,6 +257,11 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
     path = os.path.join(QUEUE, name)
     with open(path, "w") as fh:
         fh.write(note)
+        if stack and quick:
+            try:
+                os.setxattr(fh.fileno(), STACK_TICKET, b"1")  # follows the ticket through priority renames
+            except OSError:
+                pass  # unmarked tickets are never skipped
     deadline = time.monotonic() + wait
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     stack_fd = os.open(LOCK + ".supabase", os.O_RDWR | os.O_CREAT, 0o644) if stack else None
@@ -269,20 +295,21 @@ def acquire(priority, wait, pid=None, poll=2.0, promoted=lambda: False, quick=Fa
                     os.replace(path, os.path.join(QUEUE, name))
                     path = os.path.join(QUEUE, name)
             live = tickets()
-            if live and live[0][3] == name and (stack_fd is None or try_lock(stack_fd)):
+            first = live and live[0][3] == name
+            admitted = first and (stack_fd is None or try_lock(stack_fd))
+            if admitted:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return fd
                 except BlockingIOError:
                     pass  # another run holds it
-                if quick and room_beside():
-                    side = os.open(LOCK + ".quick", os.O_RDWR | os.O_CREAT, 0o644)
-                    try:
-                        fcntl.flock(side, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        os.close(fd)
-                        return side
-                    except BlockingIOError:
-                        os.close(side)   # one quick check beside a long run, never two
+            if quick and (admitted or (not first and not stack and name[0] == "0" and companion_turn(live, name, fd))) and room_beside():
+                side = os.open(LOCK + ".quick", os.O_RDWR | os.O_CREAT, 0o644)
+                if try_lock(side):
+                    os.close(fd)
+                    return side
+                os.close(side)   # one quick check beside a long run, never two
+            if admitted:
                 if stack_fd is not None:
                     fcntl.flock(stack_fd, fcntl.LOCK_UN)   # no slot yet: don't keep others off the stack
             if time.monotonic() >= deadline:
@@ -734,6 +761,45 @@ def selftest():
         first.terminate()
         first.wait(timeout=20)
         assert subprocess.run([*me, "exit 7", "supabase"], env=env).returncode == 7
+        # A quick stack waiter must not idle the companion slot behind a held stack lock.
+        scope = os.path.join(d, "stack-head")
+        os.makedirs(scope)
+        env = dict(os.environ, HEAVY_SLOT_DIR=scope, HEAVY_SLOT_QUICK_FREE_MB="0")
+        me = [sys.executable, os.path.abspath(__file__), "--quick", "--"]
+        holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time; "
+                                   "locks = [open(path, 'w') for path in sys.argv[1:]]; "
+                                   "[fcntl.flock(f, fcntl.LOCK_EX) for f in locks]; "
+                                   "print('ready', flush=True); time.sleep(30)",
+                                   *[os.path.join(scope, 'heavy-tests.lock' + s) for s in ('', '.supabase')]],
+                                  stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == 'ready'
+            pending = subprocess.Popen([*me, "true", "supabase"], env=env)
+            try:
+                queue = os.path.join(scope, "heavy-slot-queue")
+                deadline = time.monotonic() + 5
+                while not os.path.isdir(queue) or not os.listdir(queue):
+                    assert pending.poll() is None and time.monotonic() < deadline, "stack waiter did not queue"
+                    time.sleep(0.02)
+                quick_cmd = [*me[:3], "--wait", "1", "--", "true"]
+                result = subprocess.run(quick_cmd, env=env, capture_output=True, text=True, timeout=6)
+                assert result.returncode == 0, result.stderr
+                assert pending.poll() is None, "stack waiter ran while its lock was held"
+                constrained = dict(env, HEAVY_SLOT_QUICK_FREE_MB="1000000000")
+                result = subprocess.run(quick_cmd, env=constrained, capture_output=True, text=True, timeout=6)
+                assert result.returncode == 75, result.stderr
+                # An unmarked earlier ticket (including a waiter from a prior version) cannot be skipped.
+                earlier = os.path.join(queue, f"0-1-{os.getpid()}")
+                open(earlier, "w").close()
+                result = subprocess.run(quick_cmd, env=env, capture_output=True, text=True, timeout=6)
+                assert result.returncode == 75, result.stderr
+            finally:
+                pending.terminate()
+                pending.wait(timeout=5)
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+            holder.stdout.close()
         fake = os.path.join(d, "bin")                         # a stack left by a Supabase run is removed, others are not
         os.makedirs(fake)
         calls, mine, other = os.path.join(d, "calls"), "app-phone-fixture-" + "a" * 12, "app-phone-fixture-" + "b" * 12
