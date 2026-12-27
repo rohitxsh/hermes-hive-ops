@@ -25,7 +25,8 @@ outlives a scheduled run. Before starting it asks `quota-status --gate --claude-
 --model when given): paused refuses (exit 3) unless --no-gate. When only the coding-run slots are full, the run is
 QUEUED instead (24 Dec: a card was woken 5 times and lost the slot each time): it starts by itself, first come, first
 served, and its status says "RUNNING waiting for slot/gate" until then, so park on it as usual. If quota runs out or
-24 h pass while it waits, it ends as DONE 75 without starting. Mythos coding runs take ~/.local/state/mythos.lock
+24 h pass while it waits, it ends as DONE 75 without starting. When the gate answers "ok api-key" (both subscriptions out
+and the owner allowed it), a --codex run uses the OpenAI API key for that run only; its summary says so. Mythos coding runs take ~/.local/state/mythos.lock
 themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4). --heavy
 runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
 """
@@ -47,12 +48,19 @@ PATH = f"{H}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
 NAME = re.compile(r"^[\w.-]{1,120}$")
 # Account-wide hosted credentials a run never needs: runs use the local stack, deploys go through branches
 DROP_ENV = ("SUPABASE_ACCESS_TOKEN",)
+API_KEYS = ("CODEX_API_KEY", "OPENAI_API_KEY")
 CODING_CLI = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI")   # heavy-slot: "a coding CLI waits for this"; a detached run has none
 
 
 def child_env():
     """The caller's environment for a run: ~/.local/bin on PATH, DROP_ENV and CODING_CLI left out."""
     return {k: v for k, v in dict(os.environ, PATH=PATH).items() if k not in DROP_ENV + CODING_CLI}
+
+
+def openai_key():
+    """The sealed OpenAI key, read only when a run needs it; never written to the spec, a log or the command line."""
+    r = subprocess.run(["hermes-sealed-env", "llm-api"], capture_output=True, text=True, env=child_env())
+    return next((x.split("=", 1)[1] for x in r.stdout.splitlines() if x.startswith("OPENAI_API_KEY=")), "")
 
 
 def paths(name):
@@ -100,6 +108,8 @@ def command(spec, p):
             cmd += ["-m", spec["model"]]
         if spec.get("effort"):
             cmd += ["-c", f"model_reasoning_effort={spec['effort']}"]
+        if spec.get("api_key"):   # Codex itself reads the key; the commands it runs don't get it
+            cmd += ["-c", f"shell_environment_policy.exclude={json.dumps(API_KEYS)}"]
         return cmd + ["--dangerously-bypass-approvals-and-sandbox", "--json", "-o", p["summary"], prompt]
     cmd = ["claude"] + (["-r", spec["resume"]] if spec.get("resume") else []) + ["-p", prompt,
            "--dangerously-skip-permissions", "--max-turns", str(spec.get("max_turns") or (100 if spec.get("resume") else 200)),
@@ -139,7 +149,8 @@ def summarize(spec, p, rc):
             pass
         text = open(p["summary"]).read() if os.path.exists(p["summary"]) else "no summary (see .stderr)"
     with open(p["summary"], "w") as fh:
-        fh.write(f"engine: {spec['engine']}  exit: {rc}  session_id: {sid or '?'}\n\n{text.strip()[:20000]}\n")
+        paid = "  billed to: OpenAI API key" if spec.get("api_key") else ""
+        fh.write(f"engine: {spec['engine']}  exit: {rc}  session_id: {sid or '?'}{paid}\n\n{text.strip()[:20000]}\n")
 
 
 WAITING = "RUNNING waiting for slot/gate"   # quota-status doesn't count a status starting like this as a run
@@ -227,6 +238,10 @@ def execute(name):
     out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
     env = child_env()
     try:
+        if spec.get("api_key"):
+            env["CODEX_API_KEY"] = openai_key()
+            if not env["CODEX_API_KEY"]:
+                raise OSError("both subscriptions are out and there is no sealed OpenAI API key")
         with open(out, "w") as o, open(p["stderr"], "w") as e:
             rc = subprocess.run(cmd, cwd=spec["cwd"], stdout=o, stderr=subprocess.STDOUT if spec["engine"] == "cmd" else e,
                                 stdin=subprocess.DEVNULL, env=env).returncode
@@ -243,6 +258,7 @@ def ask_gate(spec):
     flag = "--codex-cli" if spec["engine"] == "codex" else "--claude-code"
     cmd = ["quota-status", "--gate", flag] + (["--model", spec["model"]] if spec.get("model") and flag == "--claude-code" else [])
     r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=PATH))
+    spec["api_key"] = spec["engine"] == "codex" and r.returncode == 0 and r.stdout.startswith("ok api-key")
     return r.returncode, r.stdout.strip()
 
 
@@ -466,7 +482,29 @@ def selftest_queue(d, spec):
         execute(name)
         assert state(name) == want, (name, state(name))
     assert "Never started" in open(paths("q2")["summary"]).read() and not os.path.exists(paths("q2")["json"])
+    fake("ok api-key: used up; used up", 0)   # both subscriptions out: Codex gets the sealed key, its commands don't
+    for f, body in (("codex", 'echo "key=$CODEX_API_KEY args=$*" >&2'), ("hermes-sealed-env", "echo OPENAI_API_KEY=k-1")):
+        open(f"{d}/bin/{f}", "w").write(f"#!/bin/sh\n{body}\n")
+        os.chmod(f"{d}/bin/{f}", 0o755)
+    p, sp = paths("q3"), dict(spec, engine="codex", model="gpt-6.2-sol", no_gate=False, queued=True)
+    open(p["prompt"], "w").write("do it")
+    json.dump(sp, open(p["spec"], "w"))
+    open(p["status"], "w").write(WAITING + " x\n")
+    execute("q3")
+    err = open(p["stderr"]).read()
+    assert state("q3") == "DONE 0" and "key=k-1" in err and "k-1" not in err.split("args=")[1], err
+    assert 'shell_environment_policy.exclude=["CODEX_API_KEY", "OPENAI_API_KEY"]' in err
+    assert "billed to: OpenAI API key" in open(p["summary"]).read()
+    open(f"{d}/bin/hermes-sealed-env", "w").write("#!/bin/sh\n")   # no key: the run fails, it never falls back silently
+    fake("ok api-key: x", 0)
+    execute("q3")
+    assert state("q3") == "DONE 127" and "no sealed OpenAI API key" in open(p["stderr"]).read()
+    fake("ok api-key: x", 0)
+    sp = dict(spec, no_gate=False, queued=True)
+    wait_for_slot(sp, p)
+    assert sp["api_key"] is False   # a Claude Code run never uses it
     os.remove(gatef)
+    os.remove(f"{d}/bin/codex")
 
 
 def selftest_mythos(d, spec):

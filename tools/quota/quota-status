@@ -6,7 +6,9 @@
                                    step and save a handoff) or "paused: <why>" (exit 1) for scheduled/auto work
   quota-status --gate --claude-code    same for starting a Claude Code CLI run (shares the Claude limit)
   quota-status --gate --codex-cli      same for starting a Codex CLI run: the ChatGPT subscription only (paid API
-                                   credits in the profile's chain never count; CLI runs don't use them)
+                                   credits in the profile's chain never count; CLI runs don't use them). With
+                                   "codex_api_fallback": true in ~/agents/quota-caps.json it answers "ok api-key: <why>"
+                                   while neither subscription can start a run: `coding-run` then uses the OpenAI key
   quota-status --gate --claude-code --model claude-mythos-5-2
                                    check that exact model, including its Fable weekly limit
 The two CLI gates also say paused while "max_coding_runs" detached runs (default 3; ~/agents/quota-caps.json) are
@@ -43,6 +45,20 @@ def codex_cli_gate(profile_windows, account_windows):
     hit the limit itself reads "unknown" while the shared account is used up (25 Dec). Below 100% stays allowed."""
     ok, why = codex_cli_allowed(profile_windows)
     return codex_cli_allowed(q.used_up(account_windows)) if ok else (ok, why)
+
+
+def codex_api_fallback():
+    """True when the owner lets Codex CLI runs use the pay-per-use OpenAI key once both subscriptions are out."""
+    try:
+        with open(os.path.expanduser("~/agents/quota-caps.json")) as fh:
+            return json.load(fh).get("codex_api_fallback") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def api_key_run(codex, claude, enabled):
+    """(ok, why) of both subscription gates -> the reason to run Codex on the API key, or "" to stay on them."""
+    return f"{codex[1]}; {claude[1]}" if enabled and not codex[0] and not claude[0] else ""
 
 
 RUNS_DIR = os.path.expanduser("~/.local/state/claude-runs")
@@ -279,6 +295,9 @@ def selftest():
     assert not codex_cli_allowed(w(99.0))[0]          # too close to start a run
     assert codex_cli_allowed(w(10.0)) == (True, "") and codex_cli_allowed(None) == (True, "")   # unreadable = available
     assert not codex_cli_gate(None, w(100.0))[0] and not codex_cli_gate(w(100.0), None)[0]
+    out, ok_ = (False, "used up"), (True, "")
+    assert api_key_run(out, out, True) == "used up; used up" and not api_key_run(out, out, False)
+    assert not api_key_run(ok_, out, True) and not api_key_run(out, ok_, True)   # a plan that can run always goes first
     assert codex_cli_gate(None, w(99.0))[0] and codex_cli_gate(None, None)[0]   # only a refusal counts, not a high reading
     print("selftest ok")
 
@@ -318,12 +337,15 @@ def main():
 
     if a.gate and a.codex_cli:
         ok, why = codex_cli_gate(getu("openai-codex"), raw_usage("openai-codex"))
-        if ok:
+        api = "" if ok else api_key_run((ok, why), q.claude_code_allowed(capped, getu), codex_api_fallback())
+        if ok or api:
             ok, why = coding_runs_free(max_coding_runs(), me=caller_waiter(), queue=True)
-        print("ok" if ok else f"paused: {why}")
+        print((f"ok api-key: {api}" if api else "ok") if ok else f"paused: {why}")
         sys.exit(0 if ok else 1)
     if a.gate:
         ok, why = q.claude_code_allowed(capped, getu) if a.claude_code else q.run_allowed(providers, capped, getu, cp, q.paid_ok(home))
+        if not ok and a.claude_code and codex_api_fallback() and not codex_cli_gate(getu("openai-codex"), raw_usage("openai-codex"))[0]:
+            why += "; both subscriptions are out: start it with `coding-run start ... --codex`, which uses the OpenAI API key"
         if ok and a.claude_code:
             ok, why = coding_runs_free(max_coding_runs(), me=caller_waiter(), queue=True)
         wrap = "" if a.claude_code or not ok else q.wrap_up(providers, capped, getu, cp, q.paid_ok(home))
