@@ -10,6 +10,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - `heavy-slot`: a `--quick` run over the 5-minute limit carries on as a normal run when nobody is waiting and it does not run beside a long one. 14 runs were stopped there in one day, mostly with an empty queue, and had to start again.
 - `workspace-clean`: also removes `~/.hermes/kanban.db.bak*` copies older than 7 days.
 - `local-supabase`: its test uses the stand-in CLI even when the real one is on `PATH`.
+- Rules 05 and 60: after five QA rounds the machine's assistant may approve one more, once per PR, when a single small agreed fix inside the acceptance criteria is left. Everything else still goes to the human owner.
 
 ## 2.5.0 — 2026-12-27
 
