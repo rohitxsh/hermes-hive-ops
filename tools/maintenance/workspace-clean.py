@@ -27,7 +27,7 @@ the last day and three more such days would fill it (the self-check reports it).
 of old Hermes and plugin versions once nothing has used them for a day, and removes anonymous Docker volumes (64-hex
 names) that no container uses and that are older than DOCKER_DAYS (default 2): test stacks leave about 50 a day. Since
 19 Dec it also removes dated backup copies (`*.bak*`, `*.orig*`, `*.pre-<date>*` files in ~/agents and ~/.hermes/scripts,
-not in config-history or backups) older than BAK_DAYS (default 7), coding-run logs in ~/.local/state/claude-runs older
+not in config-history or backups; ~/.hermes/kanban.db.bak*) older than BAK_DAYS (default 7), coding-run logs in ~/.local/state/claude-runs older
 than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Since 26 Dec it also trims the Dart
 analyzer's cache (~/.dartServer/.analysis-driver, rebuilt on demand): entries neither read nor written for DART_DAYS
 (default 7). Once a night (the run before 06:00) it deletes local branches of the checkouts in ~/work whose GitHub PR is
@@ -339,6 +339,9 @@ def plan_files(now, home=H):
                 p = os.path.join(root, f)
                 if BAK.search(f) and os.path.isfile(p) and not os.path.islink(p) and now - _changed(p) > BAK_DAYS * 86400:
                     out.append((p, f"backup copy older than {BAK_DAYS:g} days"))
+    for p in glob.glob(f"{home}/.hermes/kanban.db.bak*"):  # copies made before a board repair, up to 70 MB each
+        if os.path.isfile(p) and not os.path.islink(p) and now - _changed(p) > BAK_DAYS * 86400:
+            out.append((p, f"board copy older than {BAK_DAYS:g} days"))
     runs = f"{home}/.local/state/claude-runs"
     for p in glob.glob(f"{runs}/*"):
         if os.path.isfile(p) and now - os.path.getmtime(p) > RUNLOG_DAYS * 86400:
@@ -523,12 +526,14 @@ def selftest_files():
     real, _changed = _changed, os.path.getmtime   # a test file can't be given an old ctime
     d = tempfile.mkdtemp(); now = time.time(); old = now - 30 * 86400
     os.makedirs(f"{d}/agents/issues"); os.makedirs(f"{d}/agents/config-history"); os.makedirs(f"{d}/.local/state/claude-runs")
-    for rel, t in [("agents/HANDOFF.md.bak-2026-12-01", old), ("agents/HANDOFF.md", old), ("agents/issues/state.json.bak-2026-12-01", old),
+    os.makedirs(f"{d}/.hermes")
+    for rel, t in [(".hermes/kanban.db.bak-2026-12-01", old), (".hermes/kanban.db.bak-2026-12-19", now), (".hermes/kanban.db", old),
+                   ("agents/HANDOFF.md.bak-2026-12-01", old), ("agents/HANDOFF.md", old), ("agents/issues/state.json.bak-2026-12-01", old),
                    ("agents/issues/state.json.bak-2026-12-19", now), ("agents/config-history/x.bak-2026-12-01", old),
                    ("agents/notes.pre-edit-20261201", old), (".local/state/claude-runs/a.status", old), (".local/state/claude-runs/b.status", now)]:
         open(f"{d}/{rel}", "w").close(); os.utime(f"{d}/{rel}", (t, t))
     got = sorted(os.path.relpath(p, d) for p, _ in plan_files(now, d))
-    assert got == [".local/state/claude-runs/a.status", "agents/HANDOFF.md.bak-2026-12-01", "agents/issues/state.json.bak-2026-12-01",
+    assert got == [".hermes/kanban.db.bak-2026-12-01", ".local/state/claude-runs/a.status", "agents/HANDOFF.md.bak-2026-12-01", "agents/issues/state.json.bak-2026-12-01",
                    "agents/notes.pre-edit-20261201"], got
     _changed = real
     assert [os.path.relpath(p, d) for p, _ in plan_files(now, d)] == [".local/state/claude-runs/a.status"], "a fresh backup of an old file stays"

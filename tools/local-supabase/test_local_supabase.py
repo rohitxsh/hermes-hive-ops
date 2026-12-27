@@ -26,17 +26,19 @@ if [[ "$1" = start ]]; then
 fi
 ''')
             for p in bins.iterdir(): p.chmod(0o700)
-            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**os.environ, 'HOME': td, 'LOCAL_SUPABASE_MIN_MB': '0'}, capture_output=True, text=True)
+            # The helper takes the caller's CLI from PATH first: without this the test would run a real installed supabase
+            env = {**os.environ, 'HOME': td, 'PATH': f"{bins}:{os.environ['PATH']}"}
+            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**env, 'LOCAL_SUPABASE_MIN_MB': '0'}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('--network-id', (root / 'cli-calls').read_text())
             self.assertIn('host_binding_ipv4=127.0.0.1', (root / 'docker-calls').read_text())
             for ip in ('0.0.0.0', '::'):
-                result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**os.environ, 'HOME': td, 'LOCAL_SUPABASE_MIN_MB': '0', 'FAKE_IP': ip}, capture_output=True, text=True)
+                result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**env, 'LOCAL_SUPABASE_MIN_MB': '0', 'FAKE_IP': ip}, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 6, result.stderr)
                 self.assertIn('unsafe non-loopback', result.stderr)
                 self.assertIn('stop --workdir', (root / 'cli-calls').read_text())
                 self.assertIn('network rm', (root / 'docker-calls').read_text())
-            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**os.environ, 'HOME': td, 'LOCAL_SUPABASE_MIN_MB': '999999999', 'LOCAL_SUPABASE_WAIT': '1'}, capture_output=True, text=True)
+            result = subprocess.run(['bash', TARGET, 'start', str(repo)], env={**env, 'LOCAL_SUPABASE_MIN_MB': '999999999', 'LOCAL_SUPABASE_WAIT': '1'}, capture_output=True, text=True)
             self.assertEqual(result.returncode, 4, result.stderr)
 
     def test_mailbox_refuses_nonloopback_and_credentials(self):

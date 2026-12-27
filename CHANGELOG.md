@@ -7,6 +7,8 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 - `quota-guard`: compares the live `kanban.dispatch_profiles` with the list it last wrote and restores it within 5 minutes. A config save had dropped 11 profiles, and their cards waited until someone noticed.
 - Self-check: reports follow-ups that agents set for themselves and left open more than 3 days past the due date.
+- `workspace-clean`: also removes `~/.hermes/kanban.db.bak*` copies older than 7 days.
+- `local-supabase`: its test uses the stand-in CLI even when the real one is on `PATH`.
 
 ## 2.5.0 — 2026-12-27
 
