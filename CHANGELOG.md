@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention`: when two parked cards wait for each other, the one that parked first is woken after 3 minutes. A reviewer had asked for a branch refresh in a comment only, which wakes nobody.
 - `quota-guard`: compares the live `kanban.dispatch_profiles` with the list it last wrote and restores it within 5 minutes. A config save had dropped 11 profiles, and their cards waited until someone noticed.
 - Self-check: reports follow-ups that agents set for themselves and left open more than 3 days past the due date.
 - `heavy-slot`: a `--quick` run over the 5-minute limit carries on as a normal run when nobody is waiting and it does not run beside a long one. 14 runs were stopped there in one day, mostly with an empty queue, and had to start again.
