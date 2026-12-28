@@ -9,7 +9,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - Self-check: reports follow-ups that agents set for themselves and left open more than 3 days past the due date.
 - `heavy-slot`: a `--quick` run over the 5-minute limit carries on as a normal run when nobody is waiting and it does not run beside a long one. 14 runs were stopped there in one day, mostly with an empty queue, and had to start again.
 - Rule 53: a Codex run that ends in seconds with no command and no reason is an empty answer, retried once and then run on Claude Code, instead of being handled as a refusal.
-- Rule 85: an architect's decision that unblocks work ends in a route that can be built now, or in a dated card for whoever clears the hold.
+- Rule 85: an architect's decision that unblocks work ends in a route that can be built now, or in a dated card for whoever clears the hold; new personal data comes only after options that store nothing.
 - Rule 59: whoever finishes with shared test data wakes the next card that waits for it.
 - Rule 60: a mistyped commit ID in a QA handoff no longer stops the review when the PR's head matches the implementer's recorded push.
 - `heavy-slot`: a listed card also goes first when its test runs from a `~/work/tmp/<card>-...` copy.
