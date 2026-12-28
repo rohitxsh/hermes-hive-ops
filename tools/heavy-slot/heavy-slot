@@ -114,7 +114,7 @@ def over_quick(key, over=None):
 
 
 def first_card(cwd, path=FIRST, lead=False):
-    """True when cwd is inside a kanban workspace of a card listed in ~/agents/heavy-slot-first (one card id per
+    """True when cwd is inside a kanban workspace, or a ~/work/tmp/<card>... copy, of a card listed in ~/agents/heavy-slot-first (one card id per
     line, # comments): the owner's current focus goes ahead of other normal runs (20 Dec). lead: only a card marked
     "<id> first"."""
     try:
@@ -123,7 +123,8 @@ def first_card(cwd, path=FIRST, lead=False):
         return False
     cwd = cwd.rstrip("/") + "/"
     ids = [i.split() for i in ids if i]
-    return any(f"/kanban/workspaces/{i[0]}/" in cwd and (not lead or i[1:] == ["first"]) for i in ids)
+    return any(re.search(rf"/(kanban/workspaces/{re.escape(i[0])}/|work/tmp/{re.escape(i[0])}[/-])", cwd)
+               and (not lead or i[1:] == ["first"]) for i in ids)
 
 
 def in_coding_cli(env=os.environ):
@@ -625,6 +626,8 @@ def selftest():
         assert first_card("/h/.hermes/kanban/workspaces/t_aaaa1111/src", os.path.join(d, "first"))
         assert not first_card("/h/.hermes/kanban/workspaces/t_bbbb2222/src", os.path.join(d, "first"))
         assert not first_card("/h/.hermes/kanban/workspaces/t_aaaa1111x/src", os.path.join(d, "first"))
+        assert first_card("/h/work/tmp/t_aaaa1111-pr12/app", os.path.join(d, "first"))
+        assert not first_card("/h/work/tmp/t_aaaa1111x/app", os.path.join(d, "first"))
         assert not first_card("/anything", os.path.join(d, "missing"))
         open(os.path.join(d, "lead"), "w").write("t_aaaa1111  # focus\nt_bbbb2222 first  # a chain waits for it\n")
         for card, lead in (("t_aaaa1111", False), ("t_bbbb2222", True)):

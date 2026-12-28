@@ -12,6 +12,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - Rule 85: an architect's decision that unblocks work ends in a route that can be built now, or in a dated card for whoever clears the hold.
 - Rule 59: whoever finishes with shared test data wakes the next card that waits for it.
 - Rule 60: a mistyped commit ID in a QA handoff no longer stops the review when the PR's head matches the implementer's recorded push.
+- `heavy-slot`: a listed card also goes first when its test runs from a `~/work/tmp/<card>-...` copy.
 - `heavy-slot`: a quick check that needs no local Supabase runs beside a long run with 3.2 GB of memory free instead of 4.2 GB, and passes Supabase checks that wait for memory. Ten small app tests had waited 12 minutes at 4.1 GB free with an idle CPU.
 - `workspace-clean`: also removes `~/.hermes/kanban.db.bak*` copies older than 7 days.
 - `local-supabase`: its test uses the stand-in CLI even when the real one is on `PATH`.
