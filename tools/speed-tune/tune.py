@@ -1,6 +1,6 @@
 """Speed changes for every profile on this VM (the owner, 2026-11-01: "apply the 4 recommended changes on all four vms for
 all agents/profiles"). Run with Hermes's venv python (ruamel keeps config comments). `--dry-run` prints the plan only.
-1. compression.threshold_tokens 80000 -> 200000 (fewer compressions, so fewer skill reloads and less lost context)
+1. (dropped: compaction follows the Hermes default, a share of the model's window)
 2. (separate script: kanban-guardrail-block-apply.py)
 3. superpowers plugin: no first-turn bootstrap injection; skills.disabled += built-in/shared skills this profile has
    never been loaded by any profile on this VM and that nothing this profile runs names (SOUL, its cron jobs, its Kanban tasks). The profile's own and hub skills,
@@ -83,7 +83,6 @@ for name, home in profiles:
     if DRY:
         continue
     shutil.copy2(cfg_path, cfg_path + TAG) if not os.path.exists(cfg_path + TAG) else None
-    cfg.setdefault("compression", {})["threshold_tokens"] = 200000
     if cfg.get("streaming") is None:
         cfg["streaming"] = {}
     pass  # streaming stays off: with a plugin appending to replies it doubled long Discord replies

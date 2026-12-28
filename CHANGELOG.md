@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Compaction: the overlay no longer caps every model at 200,000 tokens, so the Hermes default applies (half of a 1M window, three quarters of a smaller one). Where rules and tools fill about 100,000 tokens, the cap left little room and one card compacted 24 times in two hours. On a VM that already has the cap, delete `threshold_tokens` under `compression` in each profile's `config.yaml`.
 - Rule 59: before parking for more than a day on a quota, storage allowance or date that holds up other cards, look for a route that doesn't need it.
 - `attention`: when two parked cards wait for each other, the one that parked first is woken after 3 minutes. A reviewer had asked for a branch refresh in a comment only, which wakes nobody.
 - `quota-guard`: compares the live `kanban.dispatch_profiles` with the list it last wrote and restores it within 5 minutes. A config save had dropped 11 profiles, and their cards waited until someone noticed.

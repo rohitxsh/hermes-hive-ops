@@ -50,7 +50,6 @@ auxiliary:
     - provider: claude-subscription-directsdk-experimental
       model: claude-haiku-5-5
 compression:
-  threshold_tokens: 200000          # fewer compressions means fewer lost skills and less lost context
   codex_responses_native: false     # keep Hermes's own summaries on the auxiliary model above (Terra, Sonnet fallback);
                                     # Codex's server-side compaction would bypass that choice (11 Dec model fit)
 display:
