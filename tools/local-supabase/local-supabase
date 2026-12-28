@@ -79,22 +79,27 @@ owned() {
   labels=$(docker network inspect --format '{{index .Labels "local-supabase.repo"}}|{{index .Labels "local-supabase.project"}}' "$network") || return 1
   [ "$labels" = "$arg|$project" ] || { echo 'refusing network not owned by this repo/project' >&2; return 1; }
   # A project ID alone is not ownership: refuse same-project containers on another network.
-  local ids
-  ids=$(docker ps -aq)
-  [ -z "$ids" ] || docker inspect --format '{{json .Name}} {{json .NetworkSettings.Networks}}' $ids | python3 -c '
-import json, sys
+  # One listing, not list-then-inspect: an unrelated short-lived container that ended in between failed the check.
+  docker ps -a --no-trunc --format '{{.Names}}|{{.Networks}}' | python3 -c '
+import sys
 project, network = sys.argv[1:]
 for line in sys.stdin:
-    d = json.JSONDecoder(); name, end = d.raw_decode(line); nets = json.loads(line[end:])
-    if name.startswith("/supabase_") and name.endswith("_" + project) and network not in nets:
+    names, nets = line.rstrip("\n").split("|")
+    if any(n.startswith("supabase_") and n.endswith("_" + project) for n in names.split(",")) and network not in nets.split(","):
         sys.exit("refusing same-project container outside owned network")
 ' "$project" "$network"
 }
 check_ports() {
-  local ids
-  ids=$(docker ps -q --filter "network=$network")
-  [ -n "$ids" ] || { echo 'no running containers on owned network' >&2; return 1; }
-  docker inspect --format '{{json .NetworkSettings.Ports}}' $ids | python3 -c '
+  local ids ports
+  # A container that ends between the two calls fails the inspect: list again, then give up closed.
+  for _ in 1 2 3 4 5; do
+    ids=$(docker ps -q --filter "network=$network")
+    [ -n "$ids" ] || { echo 'no running containers on owned network' >&2; return 1; }
+    ports=$(docker inspect --format '{{json .NetworkSettings.Ports}}' $ids 2>/dev/null) && break
+    ports=''
+  done
+  [ -n "$ports" ] || { echo 'could not read the published ports' >&2; return 1; }
+  python3 -c '
 import json, sys
 count = 0
 for line in sys.stdin:
@@ -105,7 +110,7 @@ for line in sys.stdin:
                 sys.exit("unsafe non-loopback published port; refusing local tests")
 if not count: sys.exit("no effective published ports to verify")
 print("local-supabase: all %d published mappings are loopback-only" % count, file=sys.stderr)
-'
+' <<< "$ports"
 }
 stop_owned() {
   owned || { echo 'refusing stop: no matching helper-owned network; use the original owner/runbook' >&2; return 5; }
@@ -221,6 +226,16 @@ case "$cmd" in
     start() { rc=0; HOME="$h" LOCAL_SUPABASE_WAIT=$1 LOCAL_SUPABASE_MIN_MB=99999999 bash "$0" start "$arg" 2>/dev/null || rc=$?; }
     start 1; [ "$rc" = 3 ] || { echo "selftest: started beside another stack ($rc)" >&2; exit 1; }
     (sleep 1; touch "$h/gone") & start 5; [ "$rc" = 4 ] || { echo "selftest: did not wait for the other stack ($rc)" >&2; exit 1; }
+    # Ownership: our network passes beside unrelated containers; the same project on another network is refused.
+    owns() { (project=x network=n arg=r; docker() { case "$1" in network) echo 'r|x' ;; ps) printf "$listing" ;; *) return 1 ;; esac; }; owned 2>/dev/null); }
+    listing='supabase_db_x|n\nother|bridge\nsupabase_db_y|m\n'; owns || { echo 'selftest: own stack refused' >&2; exit 1; }
+    listing=''; owns || { echo 'selftest: empty listing refused' >&2; exit 1; }
+    listing='supabase_db_x|m\n'; ! owns || { echo 'selftest: foreign stack accepted' >&2; exit 1; }
+    # Ports: a container that ended between listing and inspect is retried; a lasting failure and 0.0.0.0 are refused.
+    ports_ok() { (network=n; docker() { if [ "$1" = ps ]; then echo c1; else echo x >> "$arg/tries"; [ "$(wc -l < "$arg/tries")" -ge "$need" ] && echo "{\"80/tcp\":[{\"HostIp\":\"$ip\"}]}"; fi; }; : > "$arg/tries"; check_ports 2>/dev/null); }
+    need=2 ip=127.0.0.1; ports_ok || { echo 'selftest: vanished container not retried' >&2; exit 1; }
+    need=9; ! ports_ok || { echo 'selftest: unreadable ports accepted' >&2; exit 1; }
+    need=1 ip=0.0.0.0; ! ports_ok || { echo 'selftest: public port accepted' >&2; exit 1; }
     # A held port is named and stops start with 8 before anything is created; a free one passes.
     python3 -c 'import socket,sys,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); open(sys.argv[1],"w").write("%d\n"%s.getsockname()[1]); time.sleep(60)' "$arg/held" & holder=$!
     for _ in $(seq 50); do [ -s "$arg/held" ] && break; sleep 0.1; done
