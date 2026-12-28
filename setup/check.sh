@@ -53,6 +53,28 @@ bare = re.findall(r"(?<![\w/@.])@[A-Za-z][\w-]*", text)
 sys.exit(f"FAIL CHANGELOG.md: put backticks around {', '.join(sorted(set(bare)))}" if bare else 0)
 PY
 
+note "== documents: relative links resolve, and commands that rules, jobs and skills name are linked by install.sh"
+python3 - <<'PY' || fail=1
+import glob, os, re, subprocess, sys
+files = subprocess.run(["git", "ls-files"], capture_output=True, text=True).stdout.split("\n")
+bad = []
+for f in (f for f in files if f.endswith(".md") and os.path.exists(f)):
+    if f.startswith(("skills", "plugins", "tools")): continue   # third-party texts link inside their own trees
+    text = re.sub(r"```.*?```", "", open(f, encoding="utf-8").read(), flags=re.S)
+    for link in re.findall(r"\]\((?!https?:|mailto:|#)([^)#\s]+)", text):
+        if not os.path.exists(os.path.join(os.path.dirname(f), link)): bad.append(f"{f}: link to {link}")
+install = open("setup/install.sh", encoding="utf-8").read()
+optional = {"inbox", "private-docs-sync", "studioctl", "flutter"}   # need their own setup, described where they are named
+said = "\n".join(open(p, encoding="utf-8").read() for g in ("plugins/ops-core/rules/*.md", "setup/jobs/*.md", "setup/soul/sections/*.md",
+                 "setup/examples/**/*.md", "skills/*/SKILL.md") for p in glob.glob(g, recursive=True))
+for f in files:
+    m = re.fullmatch(r"tools/([\w-]+)/([\w-]+)", f)
+    if m and m[2] not in optional and re.search(rf"`{re.escape(m[2])}[ `]", said) and f" {m[1]}/{m[2]} " not in install:
+        bad.append(f"{f}: named in a rule, job, skill or template but not linked by setup/install.sh")
+for b in bad: print("FAIL", b)
+sys.exit(bool(bad))
+PY
+
 # needs a hermes-agent checkout, Hermes's runtime packages, Chromium or an installed copy
 skip_re='^patches/(kanban-notify-quota-hold|process-lost-notice|backup-vanished|clarify-card-retire|delegation-fallback|kanban-guardrail-block|kanban-reschedule|leading-mention|loop-hold|md-as-pdf|pr-rules-plan|quiet-plugin-loggers|quiet-recall-status)-apply\.py$|^plugins/(local-extract/extractor|searxng-tuned/provider)\.py$|^tools/(artifacts/publish-artifact|md-pdf/md-pdf)$'
 note "== selftests"

@@ -6,7 +6,7 @@ How profiles are set up here, from what the setups on 2026-10-26 actually needed
 - **Name:** lowercase, words joined by hyphens (for example `project-dev`). It becomes the folder, the route target and the Kanban assignee.
 - **Purpose:** one or two sentences, used for `--description` and the SOUL role.
 - **Where the owner talks to it:** a Discord channel ID, or a thread ID plus its parent channel. The owner creates the channel; ask for the ID.
-- **Source profile to clone:**
+- **Source profile to clone** (your very first profile has none: see "Set one up" in [agent-profiles.md](agent-profiles.md)):
   - tools for general working profiles;
   - a project-* profile for a new Project team role;
   - never default (the admin, with sudo) or a locked profile (locked down, no tools).
@@ -40,7 +40,7 @@ The clone copies config.yaml, .env, SOUL.md and skills. Its config already carri
 - **Moving an existing conversation into the new profile:** export its session from the old profile's state.db (user and assistant messages, no tool calls, skip compaction markers) into `HANDOFF-....md` in the working folder, and tell the SOUL to read it first.
 
 ## 5. Route the channel to it (main config, ~/.hermes/config.yaml)
-- Add an entry to `gateway.profile_routes`, keeping every existing entry. Read the guild_id from an existing route:
+- Add an entry to `gateway.profile_routes`, keeping every existing entry. Read the guild_id from an existing route (or copy the server ID in Discord):
   - `{name: <name>-channel, platform: discord, guild_id: <guild>, chat_id: <channel id>, profile: <name>}`;
   - for a thread, also give `thread_id`, with `chat_id` set to the parent channel. A thread route beats its channel's route.
 - Write the whole list back with `hermes config set gateway.profile_routes '<JSON list>'`.

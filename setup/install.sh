@@ -45,6 +45,9 @@ step_tools() {  # tools into ~/agents/src, commands linked into ~/.local/bin, sc
   link issues/issue-digest.py issues; link token-stats/token-stats token-stats; link token-stats/tool-output-stats tool-output-stats
   link outbox/outbox outbox; link config-track/config-track config-track; link local-supabase/local-supabase local-supabase
   link docling-convert/docling-convert docling-convert
+  link bloat-report/bloat-report bloat-report; link soul-learn/soul-learn soul-learn; link day-summary/day-summary day-summary
+  link discord-fetch/discord-fetch discord-fetch; link pr-model/pr-model pr-model; link kanban-stats/kanban-stats kanban-stats
+  if [ "$DRY" = 0 ] && [ -n "${OWNER_CHAT_USER_ID:-}" ]; then printf '%s\n' "$OWNER_CHAT_USER_ID" > "$HOME/agents/owner-chat-id"; fi   # memory-learn reads it
   link coding-run/coding-run coding-run; link heavy-slot/heavy-slot heavy-slot; link instruction-edit/instruction-edit instruction-edit; link ghx/ghx ghx
   run /usr/bin/python3 "$SRC/coding-run/claude-credential-guard.py" --install   # Claude Code never opens its own sign-in file
   run ln -sf "$SRC/maintenance/venv-extras-restore.sh" "$SRC/venv-extras-restore.sh"   # update-hermes.sh and restart-idle call it here

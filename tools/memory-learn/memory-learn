@@ -39,7 +39,14 @@ PEOPLE_SOURCES = ("discord", "webui", "telegram", "whatsapp", "slack", "signal",
 FIRST_RUN_DAYS = 7
 MAX_MSG = 1500      # chars kept per message (long reports add little to memory)
 MAX_DIGEST = 60000  # chars per profile per night; the newest messages win
-OWNER_ID = os.environ.get("HERMES_OWNER_USER_ID", "100000000000000001")  # chat user ID labelled "the owner"
+def _owner_id():   # setup/install.sh writes the file from OWNER_CHAT_USER_ID
+    try:
+        return open(os.path.expanduser("~/agents/owner-chat-id")).read().strip()
+    except OSError:
+        return "100000000000000001"
+
+
+OWNER_ID = os.environ.get("HERMES_OWNER_USER_ID") or _owner_id()  # chat user ID labelled "the owner"
 SYSTEM_NOTE = re.compile(r"^(\[[^\]]{1,40}\] )?\[[A-Z][A-Z _-]{3,}( —|:)")
 assert SYSTEM_NOTE.match("[CONTEXT COMPACTION — REFERENCE ONLY] x") and SYSTEM_NOTE.match("[Owner] [ASYNC DELEGATION BATCH COMPLETE — d]")
 assert not SYSTEM_NOTE.match("[Owner] Our direct competitor is Acme") and not SYSTEM_NOTE.match("[URGENT] fix it")

@@ -21,7 +21,8 @@ still apply. Take the parts you need; nothing here depends on running all of it.
 patches and rules assume; the Kanban, quota and maintenance tools work without it.
 
 **Contents:** [Quick start](#quick-start-from-a-vanilla-hermes-install) ·
-[Manual steps](#manual-steps-the-installer-cant-do-for-you) · [What's inside](#whats-inside) ·
+[Manual steps](#manual-steps-the-installer-cant-do-for-you) ·
+[The admin assistant and other agents](#the-admin-assistant-and-the-other-agents) · [What's inside](#whats-inside) ·
 [Third-party pieces](#third-party-pieces-installed-by-setupthird-partyinstallsh-not-copied-here) ·
 [Conventions](#conventions) · [Checks](#checks) · [Contributing and security](#contributing-and-security) ·
 [License](#license)
@@ -67,6 +68,21 @@ vanilla Hermes and checks patches, tools, jobs and the self-check, without touch
 - **Optional services:** SearXNG (set `SEARXNG_URL` per profile), Camofox, Vaultwarden, the web UIs; see
   `setup/services/` and `setup/third-party/install.sh`.
 
+## The admin assistant and the other agents
+
+One agent, the default profile, administers the machine and all the others: it gets every error and failed job, fixes what
+it can, asks you only what needs a person, and changes the shared rule or tool so the problem doesn't come back. The
+installer sets up its rules, jobs and tools. Its role and its map of your machine are yours to write, from templates:
+
+- **[docs/admin-assistant.md](docs/admin-assistant.md):** how it works, what it does alone and what it asks, setup in six
+  steps, the risks. Templates in [`setup/examples/admin-assistant/`](setup/examples/admin-assistant/).
+- **[docs/agent-profiles.md](docs/agent-profiles.md):** which other agents to run, how a project team hands work on, and a role
+  text for each (pm, design, architect, dev, qa, devops, growth, ops, one agent for a whole project, personal, web research,
+  social media, studio) in [`setup/examples/roles/`](setup/examples/roles/), with the team's scheduled jobs.
+- **[docs/new-profile.md](docs/new-profile.md):** creating, routing, renaming and moving a profile, step by step.
+
+Agents can follow these too: give your own agent the link and say "set this up with me".
+
 ## What's inside
 
 ### `setup/` — the installer and the setup layer
@@ -75,7 +91,7 @@ vanilla Hermes and checks patches, tools, jobs and the self-check, without touch
 | `install.sh`, `settings.env.example` | Orchestrates every step below from your settings |
 | `config/overlay.yaml`, `locked.yaml` | The settings this kit runs with (smart approvals with a written policy and deny list, queued input, tool lines kept out of chat, holographic memory, SearXNG search, local extraction, Camofox browser, sealed secrets). `locked.yaml` makes a profile a web-only chat. Applied with comments preserved; everything it doesn't name stays on Hermes's defaults. |
 | `soul/sections/` | Generic SOUL sections appended to every profile: character, usage limits, auto mode, failures, visuals, avoiding loops, status questions, reporting results, next steps, memory, long messages, second brain, attention. Plus the i-have-adhd reply format when that skill is installed. |
-| `jobs/` | Generic maintenance jobs: self-check, quota guard, approval notify, gateway heal, backup, issue digest and handler, memory learn and export, update notice (once per release, with the installed version, a patch-risk line and an offer to run the update), attention check, PR resume, skill review, Kanban feed, board sync, kanban doctor (repairs stuck Kanban cards that aren't waiting on a person, and once a day releases blocked or triage cards whose question was answered or no longer needs a person) |
+| `jobs/` | Generic maintenance jobs: self-check, quota guard, approval notify, gateway heal, backup, issue digest and handler, memory learn and export, update notice (once per release, with the installed version, a patch-risk line and an offer to run the update), attention check, PR resume, skill review, agent-setup review (weekly: trims rules, jobs and wasted runs), Kanban feed, board sync, kanban doctor (repairs stuck Kanban cards that aren't waiting on a person, and once a day releases blocked or triage cards whose question was answered or no longer needs a person) |
 | `services/` | One systemd template (`agent-worker@<name>`) and run scripts for the gateway (which also serves the Webapp on LAN :9120 once `tools/ui-password` sets its sign-in), Camofox (noVNC on LAN :6080) and Vaultwarden; secrets only via sealed credentials |
 | `health/agent-health.sh` | Daily self-check: silent when healthy, one line per problem. It also flags a `config.yaml` Hermes would refuse (the profile would run on defaults) and catalog plugins behind the catalog's pin, since plugin auto-update stays off (list deliberate holdbacks in `~/agents/plugin-holds`). On a machine shared with other people, `~/agents/private-terms.sha256` (sha256 of lowercase terms, one per line) makes it flag notes, SOULs, rules, skills, memories, tool sources and small commands that name what those people shouldn't see. It also reports a kernel oops this boot, and skips jobs the quota guard paused itself |
 | `brain/setup-brain.py` | `~/brain`, plain-Markdown long-term notes in local git, filed nightly by memory-learn |
@@ -146,17 +162,17 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 
 ### `tools/` and `bin/`
 - `attention` (`waiting-on-me`, which shows only the caller's area (its own profile and its project team, such as `acme` with `acme-dev`; the admin profile or `--all` sees every agent), `follow-up`, `renewals`, and `pr-resume`: a blocked Kanban card resumes by itself once its PR is approved or merged, or with a review-feedback note when a reviewer requests changes, and a card parked on hosted checks wakes once per finished workflow run attempt on the PR's current head; whatever the park wording, a card whose one open PR is approved by a person, all green and mergeable wakes once per head (cards waiting for another lane's merge skip this), and one review wakes a card at most once across pushes (`test_ci_wakes.py`; `test_focus_hold.py`: a PM's newer `FOCUS HOLD` comment keeps a due card parked; `test_pm_no_go_wait.py` and `test_pm_selection_wait.py`: PM holds don't wake on the PRs they cite); list the agents' own GitHub logins in `~/agents/attention/config.json` `agent_github_logins` to also wake on human comments)
-- `memory-learn` (set `HERMES_OWNER_USER_ID`)
+- `memory-learn` (set `OWNER_CHAT_USER_ID` in `setup/settings.env`)
 - `langfuse-digest` (weekly no-model cron script for the official `langfuse` plugin: model calls, tokens and estimated cost with the week-on-week change, top profiles, models with p95 latency, failed calls, and tools a profile used for the first time in five weeks; reads Langfuse's v2 metrics API, keys from `HERMES_LANGFUSE_*` or `hermes-sealed-env langfuse`; `--selftest`)
-- `discord-send` refuses a message that tags a person or @here unless it reads at a glance (an `Ask (@person):` or `FYI:` line, at most 70 words above a `Details` line, no agent shorthand such as handoff or qualify, @here only for team-wide news; rule `28-messages-at-a-glance.md`, which also says lookups go to an agent before a person)
+- `discord-send` refuses a message that tags a person or @here unless it reads at a glance (an `Ask (@person):` or `FYI:` line, at most 70 words above a `Details` line, no agent shorthand such as handoff or qualify, @here only for team-wide news; rule `28-messages.md`, which also says lookups go to an agent before a person)
 - `studioctl` (tools/studio; the workspace behind a short-video agent, named so it never clashes with a Hermes profile launcher: a versioned library of characters, places, styles and music that each idea pins, prompt fragments and reference images per pinned version, frame contact sheets for continuity checks, and 1080x1920 renders with captions, ducked music and -14 LUFS loudness, at most two at once; `qc` checks a video is ready for Shorts or Reels, `captions` turns word timings into short caption lines; ships the studio-recipes skill; needs ffmpeg)
-- `soul-learn` (the one part of its own SOUL an agent may edit: a capped `## Learned` block of at most 12 one-line lessons and 1,500 characters, kept in `learned.md` beside the SOUL, logged to `learned.log`, put back after SOUL rebuilds with `soul-learn sync --all`; when it is full the agent merges or drops lessons; rule `27-soul-learn.md`)
+- `soul-learn` (the one part of its own SOUL an agent may edit: a capped `## Learned` block of at most 12 one-line lessons and 1,500 characters, kept in `learned.md` beside the SOUL, logged to `learned.log`, put back after SOUL rebuilds with `soul-learn sync --all`; when it is full the agent merges or drops lessons; rule `18-agent-ops.md`)
 - `memory-export`
 - `kanban-feed`
 - `coding-run` (`start|exec|status|wait|log|list|stop`: the one launcher for detached Claude Code and Codex runs and, with `exec`, any long command such as a local precheck or build, with the quota gate, ~/.local/bin on PATH, one status format the attention job reads (`RUNNING`, then `DONE <exit code>`) and a summary carrying the session id for `--resume`; the coding skill and rules 15/53 use it) Schedule its cleanup in cron, so a card waiting on a run that died is woken: `*/10 * * * * $HOME/.local/bin/coding-run reap`.
-- `instruction-edit` (`request|list|show|apply|reject`): agents ask the machine's assistant to change a repo instruction file (AGENTS.md, CLAUDE.md, SOUL.md, .cursorrules), which Hermes blocks their file tools from writing. The assistant reviews the diff and commits it on the branch with `Instruction-file-review`/`Instruction-file-sha256` trailers, or, when a coding CLI already committed the file, adds an empty commit with the same trailers approving it as it stands; or rejects it with a reason. The card parks on `claude-runs/instr-<id>` and wakes on the decision (rule 67). apply/reject run only as the default profile; `audit` (daily cron where a repo check accepts the trailers) reports approval trailers on the default branch that the assistant never recorded.
+- `instruction-edit` (`request|list|show|apply|reject`): agents ask the machine's assistant to change a repo instruction file (AGENTS.md, CLAUDE.md, SOUL.md, .cursorrules), which Hermes blocks their file tools from writing. The assistant reviews the diff and commits it on the branch with `Instruction-file-review`/`Instruction-file-sha256` trailers, or, when a coding CLI already committed the file, adds an empty commit with the same trailers approving it as it stands; or rejects it with a reason. The card parks on `claude-runs/instr-<id>` and wakes on the decision (rule 18). apply/reject run only as the default profile; `audit` (daily cron where a repo check accepts the trailers) reports approval trailers on the default branch that the assistant never recorded.
 - `bloat-report`: weekly lean check for a project repo and this machine's agents. It prints one line per broken budget (test and tooling growth vs product code, docs size, banned UI patterns, median local-check time, SOUL size) and nothing when all are within budget, so a no-agent cron job only posts when something needs attention.
-- `ghx` (`thread|comment|checks`: compact GitHub reading with nothing hidden: a thread prints its body, the last 3 comments in full and an index of older ones, each fetchable in full; about 87% smaller on an 80-comment thread; rule 71 recommends it)
+- `ghx` (`thread|comment|checks`: compact GitHub reading with nothing hidden: a thread prints its body, the last 3 comments in full and an index of older ones, each fetchable in full; about 87% smaller on an 80-comment thread; rule 08 recommends it)
 - `heavy-slot` (one heavy test run at a time per VM, in priority-then-arrival order; `--priority` for release-relevant checks; a check a coding run is waiting for counts as priority; `--fresh` to test the queued commit in a clean copy; plain `flock` waiters jump the queue, so route every heavy run through it; a command still running after `--max-run` seconds, default 90 minutes or 3 hours for `--full` runs, is stopped so a hung build can't hold the slot; one `--quick` check of up to 5 minutes may run beside a long run when 5 GB of memory is free)
 - `restart-idle` (while it waits for an idle moment it pauses new Kanban claims so running work drains, and restores them after the restart, on give-up and after a crash)
 - `consult`
@@ -179,7 +195,7 @@ Drop a patch once its upstream fix is in the Hermes release you run (each patch'
 - `github-activity` (every 5 minutes from cron, no model: posts a team repo's issues opened/closed, PRs opened/ready/merged/closed, approvals, comments (the agents' account: first line only) and releases to one Discord thread, so people see what agents post on GitHub; pushes, labels and inline review comments are left out; config `~/agents/github-activity/config.json`)
 - `pr-model` (every 10 minutes from cron, no model: writes `Built by: <model> (<effort>)` into each pull request description, taken from the coding-run records or the Kanban worker's own config, so results can be compared per model later)
 - `kanban-doctor` (lists Kanban cards that look stuck, with no model calls; the `kanban doctor` job repairs the ones not waiting on a person, `release` frees a card held after a block loop, and `provider-retries` (run with `handbacks` from the 2-minute job) resumes cards the dispatcher gave up on after a provider or subscription error once that profile's provider answers again; offline tests `test_schedule_second_boundary.py`, `test_stale_crashes.py`)
-- `kanban-stats` (no model; writes `~/agents/estimation.md` from this machine's own history: created→done time per assignee, parked waits, PR open→merge time and QA rounds per PR with `--repo`, CI durations, the current queue and capacity (max_in_progress, CPU/RAM, exclusive locks, model quotas); run daily from cron; ops-core rule 61 has team agents estimate from it and give the human owner a range at module, feature and ticket start)
+- `kanban-stats` (no model; writes `~/agents/estimation.md` from this machine's own history: created→done time per assignee, parked waits, PR open→merge time and QA rounds per PR with `--repo`, CI durations, the current queue and capacity (max_in_progress, CPU/RAM, exclusive locks, model quotas); run daily from cron; ops-core rule 59 has team agents estimate from it and give the human owner a range at module, feature and ticket start)
 - `day-summary` (the facts for an end-of-day update with no model calls: PRs merged and issues closed today in one repo with who did each, Kanban cards completed per profile, and the day's ADMIN-CHANGES.md entries; a PM's evening update writes "Done today" and "Setup changes today" from it)
 - `pending-human` (cards and PRs waiting on a person, for a PM's evening summary or "what's waiting on me?"; map profiles to repos in `~/agents/pending-human/config.json`)
 - `board-sync` (keeps a GitHub Projects board's lanes in step with PR/issue state and labels: drafts and changes-requested go to In Progress, and a PR reaches Awaiting Human Approval only with a QA certificate in `~/agents/board-sync/qa-acceptances.json` (format in `qa-acceptances.example.json`), while one a person placed there stays as long as the board's QA Candidate SHA is its live head; any bad GitHub data stops the run before it writes, and `--dry-run` never writes; enable it by writing `~/agents/board-sync/config.json` with `owner`, `project` and `repo`, plus optional `lanes` to rename lanes and `qa_acceptances` for another certificate path)
@@ -210,8 +226,8 @@ Adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, lic
 or passing by construction, no test sprawl), `pr-body` (short PR description: a small visual, before/after evidence, merge
 danger as one-way/two-way door and blast radius) and `setup-wizard` (a bash script that walks a person through
 dashboard and credential setup and writes secrets straight to GitHub, so nobody pastes a secret into chat). The same
-source gave ops-core rule 77 (how to ask a person a question) and the PRD testing-decisions and ticket-ordering lines in
-rules 57 and 58. The coding CLIs (Claude Code, Codex) get the same three plus the Flutter and Dart
+source gave ops-core rule 28 (how to ask a person a question) and the PRD testing-decisions and ticket-ordering lines in
+rules 57 and 59. The coding CLIs (Claude Code, Codex) get the same three plus the Flutter and Dart
 official skills and the review/search tools through `setup/third-party/cli-skills.sh` (`~/.agents/skills`, linked into
 `~/.claude/skills`).
 

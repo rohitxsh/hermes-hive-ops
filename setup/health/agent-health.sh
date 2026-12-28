@@ -321,6 +321,7 @@ PY
 )
 [ -n "$pgap" ] && p+=("kit plugins enabled in the default profile are missing in $pgap: copy ~/.hermes/plugins/<name> into that profile's plugins/ and run hermes -p <profile> plugins enable <name>, or list a deliberate gap in ~/agents/plugin-profile-skips")
 # private files stay private (17 Dec: backups, gcloud command logs and some databases were group/world-readable)
+find "$HOME/.hermes" -maxdepth 4 -name '*.db' -type f -perm /077 -exec chmod 600 {} + 2>/dev/null   # Hermes creates some with your umask
 loose=$( { find "$HOME/agents/backups" "$HOME/hermes-backups" "$HOME/.config/gcloud" "$HOME/archive" -maxdepth 0 -perm /077 2>/dev/null
            find "$HOME/.hermes" -maxdepth 4 \( -name '*.db' -o -name '.env' -o -name '*.env' \) -type f -perm /077 2>/dev/null
            find "$HOME/agents/src" -maxdepth 3 -name '*.env' -type f -perm /077 2>/dev/null; } | wc -l)
@@ -464,7 +465,9 @@ if [ -f "$kd" ]; then
 fi
 # Hermes backups are fresh (19 Dec 2026: one VM's copy to the backup drive had silently stopped for a month)
 fresh() { [ -n "$1" ] && [ $(( $(date +%s) - $(stat -c %Y "$1") )) -lt 129600 ]; }
-fresh "$(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \
+zip=$(ls -1t "$HOME"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)
+# a new install has no backup until its first night
+[ -z "$zip" ] && [ -n "$(find "$HOME/.hermes/scripts/hermes-backup.sh" -mmin -2160 2>/dev/null)" ] || fresh "$zip" \
   || p+=("no Hermes backup zip from the last 36 h in ~/hermes-backups: check the 'hermes backup' cron job")
 bx=${HERMES_BACKUP_COPY_DIR:-/mnt/ext-backup}
 mountpoint -q "$bx" && ! fresh "$(ls -1t "$bx"/hermes-backups/hermes-backup-*.zip 2>/dev/null | head -1)" \

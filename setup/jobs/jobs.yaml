@@ -31,3 +31,7 @@
   monitor_script: issue-pending.sh
   deliver: admin
   prompt_file: issue-handler.md
+- name: agent-setup review
+  schedule: "30 10 * * 1"
+  deliver: admin
+  prompt_file: agent-setup-review.md

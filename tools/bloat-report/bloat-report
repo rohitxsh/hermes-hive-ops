@@ -114,6 +114,12 @@ def board_churn(days, db=os.path.join(H, ".hermes", "kanban.db")):
     return sum(runs.values()), len(done), named
 
 
+def big_souls(a):
+    big = {k: v for k, v in soul_sizes().items() if v > a.soul_kb * 1000}
+    return big and (f"Agent instructions over budget ({a.soul_kb} KB): "
+                    + ", ".join(f"{k} {v // 1000} KB" for k, v in sorted(big.items(), key=lambda x: -x[1])) + ". Condense rules and SOULs.")
+
+
 def report(a):
     if a.board:
         r = board_churn(a.days)
@@ -122,6 +128,8 @@ def report(a):
             print(f"- {r[0]} card runs for {r[1]} completed cards ({r[0] / r[1]:.1f} per card, budget {a.runs_per_card}). "
                   "Most runs: " + "; ".join(f"{t} ({n})" for n, t in r[2]) + ". One coding run per outcome (rule 15).")
         if not a.repo:
+            if big := big_souls(a):
+                print(f"- {big}")
             return
     lines, repo = [], os.path.realpath(a.repo)
     if not a.no_fetch:
@@ -148,10 +156,8 @@ def report(a):
             lines.append(f"Local check timing unavailable: no reliable successful-run timings in the last {a.days} days.")
         elif m > a.precheck_min:
             lines.append(f"Median successful local check took {m:.0f} min including queueing over {a.days} days (budget {a.precheck_min}): scope it to the change.")
-    big = {k: v for k, v in soul_sizes().items() if v > a.soul_kb * 1000}
-    if big:
-        lines.append("Agent instructions over budget (" + f"{a.soul_kb} KB): "
-                     + ", ".join(f"{k} {v // 1000} KB" for k, v in sorted(big.items(), key=lambda x: -x[1])) + ". Condense rules and SOULs.")
+    if big := big_souls(a):
+        lines.append(big)
     if lines:
         print(f"**Lean check ({os.path.basename(repo)}, last {a.days} days):**")
         for l in lines:
@@ -176,6 +182,10 @@ def selftest():
     quiet = subprocess.run([sys.executable, me, "--repo", d, "--no-fetch", "--product", "app/lib", "--tests", "app/test",
                             "--ratio", "50", "--soul-kb", "100000"], capture_output=True, text=True).stdout
     assert quiet == "", quiet
+    os.makedirs(f"{d}/home/.hermes"); open(f"{d}/home/.hermes/SOUL.md", "w").write("s" * 2000)
+    board = subprocess.run([sys.executable, me, "--board", "--soul-kb", "1"], capture_output=True, text=True,
+                           env=dict(os.environ, HOME=f"{d}/home")).stdout
+    assert "Agent instructions over budget" in board, board
     print("selftest ok")
 
 

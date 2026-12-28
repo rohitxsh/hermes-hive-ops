@@ -5,6 +5,12 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New guides: `docs/admin-assistant.md` (the agent that administers the machine and the other agents: how it works, setup, risks) and `docs/agent-profiles.md` (which other agents to run, how a project team hands work on). Role texts, an admin skill, a handoff template and the team's scheduled jobs to copy are in `setup/examples/admin-assistant/` and `setup/examples/roles/`.
+- `install.sh` links `bloat-report`, `soul-learn`, `day-summary`, `discord-fetch` and `pr-model`, and the jobs step creates the weekly agent-setup review. Rules already told agents to use them, but a new install had neither the commands nor the job.
+- `setup/check.sh` fails when a rule, job or skill names a kit command that `install.sh` doesn't link, or when a document links to a file that isn't there. README and issue-handler references to merged or renumbered rules are corrected.
+- A new install passes its own self-check: the check itself makes Hermes's databases private, and a missing backup is reported only once the first night has passed.
+- `install.sh --steps config` keeps the `approvals.deny` patterns and enabled plugins you added to a profile. A second run replaced both lists, so a command block added for one profile was lost without a word.
+- `bloat-report --board` without `--repo` also checks SOUL sizes, as rule 05 says. `kanban-stats` is linked, and `memory-learn` gets `OWNER_CHAT_USER_ID` from the settings, which nothing read before.
 - `local-supabase`: an unrelated container that ended between listing and inspecting no longer fails the ownership or port check (exit 5 or 6). With short-lived containers around, the old check failed 23 of 67 times, and a 49-minute test run was lost to it.
 - Compaction: the overlay no longer caps every model at 200,000 tokens, so the Hermes default applies (half of a 1M window, three quarters of a smaller one). Where rules and tools fill about 100,000 tokens, the cap left little room and one card compacted 24 times in two hours. On a VM that already has the cap, delete `threshold_tokens` under `compression` in each profile's `config.yaml`.
 - Rule 59: before parking for more than a day on a quota, storage allowance or date that holds up other cards, look for a route that doesn't need it.
