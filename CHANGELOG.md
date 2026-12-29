@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- Rule 59: after a limit or budget is raised, agents retry once within 12 hours (providers update slowly) before they wait for the monthly reset.
 - New tool `local-checks`: when a private repository has used up its free GitHub Actions minutes, it runs a pull request's own checks on this machine, merged into the base branch, and posts the result with a screenshot on the pull request. It refuses while GitHub can start the checks, and it never replaces a check that ran and failed. Let your project rules say whether agents may merge on its result.
 - New guides: `docs/admin-assistant.md` (the agent that administers the machine and the other agents: how it works, setup, risks) and `docs/agent-profiles.md` (which other agents to run, how a project team hands work on). Role texts, an admin skill, a handoff template and the team's scheduled jobs to copy are in `setup/examples/admin-assistant/` and `setup/examples/roles/`.
 - `install.sh` links `bloat-report`, `soul-learn`, `day-summary`, `discord-fetch` and `pr-model`, and the jobs step creates the weekly agent-setup review. Rules already told agents to use them, but a new install had neither the commands nor the job.
