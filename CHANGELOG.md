@@ -11,6 +11,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 - A new install passes its own self-check: the check itself makes Hermes's databases private, and a missing backup is reported only once the first night has passed.
 - `install.sh --steps config` keeps the `approvals.deny` patterns and enabled plugins you added to a profile. A second run replaced both lists, so a command block added for one profile was lost without a word.
 - Rule 31: "approve the PRs" in a work thread approves every PR of that work, open or opened later, security ones included, with auto mode on or off. QA, checks and the agents' own security review still apply; production deploys keep their own approval. The `claude-code-tickets` skill checks this before asking a person.
+- Rule 60: an implementer's own review before QA is limited to two rework runs.
 - `attention` wakes a parked card once when the card it waits for has merged its change and then parked on something else. Before, a check waited for a card that stayed open for a later step.
 - `kanban-doctor orphan-waits` also lists cards that wait for a go-ahead nobody was asked for, so the question reaches a person. The self-check reports them.
 - The weekly agent-setup review closes old cards whose outcome already happened.
