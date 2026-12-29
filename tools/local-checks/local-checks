@@ -16,8 +16,8 @@ Anything in a workflow it can't evaluate stops it (exit 2) instead of being skip
 Exit 0: every step passed on the head and base named in the comment. Exit 1: a step failed.
 
 `uses:` steps (checkout, tool setup, artifact upload) are not run; the comment names the setup versions asked for beside
-the ones used. ~/agents/local-checks.json may hold, per repository, extra "env" and "skip" ({step name: reason}):
-  {"acme/app": {"env": {"ISOLATED": "1"}, "skip": {"Stop local stack": "the isolated run removes its own"}}}
+the ones used. ~/agents/local-checks.json may hold, per repository, "env" ({step name: extra variables}) and "skip" ({step name: reason}):
+  {"acme/app": {"env": {"Database checks": {"ISOLATED": "1"}}, "skip": {"Stop local stack": "the isolated run removes its own"}}}
 """
 import argparse
 import base64
@@ -205,7 +205,7 @@ def run_job(name, wf, job, root, ctx, extra, skip, log):
         raise Unsupported(f"job {name}: strategy, services or container")
     env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
     env.update(CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=root, GITHUB_SHA=ctx["github.sha"],
-               GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=ctx["github.repository"], **extra)
+               GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=ctx["github.repository"])
     tmp = tempfile.mkdtemp(prefix="local-checks-")
     try:
         env.update(RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=os.path.join(tmp, "summary"))
@@ -233,7 +233,7 @@ def run_job(name, wf, job, root, ctx, extra, skip, log):
             script = expand(s["run"], ctx, root)
             if re.search(r"GITHUB_(ENV|PATH|OUTPUT)\b", script) or s.get("shell", "bash") != "bash":
                 raise Unsupported(f"step {title!r}: GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT or another shell")
-            here = dict(env, **{k: expand(v, ctx, root) for k, v in (s.get("env") or {}).items()})
+            here = dict(env, **{k: expand(v, ctx, root) for k, v in (s.get("env") or {}).items()}, **extra.get(title, {}))
             cwd = os.path.join(root, s.get("working-directory") or dirs[0] or dirs[1] or ".")
             print(f"== {name}: {title}", flush=True)
             log.write(f"\n== {name}: {title}\n")
@@ -423,14 +423,14 @@ def selftest():
         spec = yaml.safe_load("""
 steps:
   - uses: actions/checkout@v7
-  - {name: env, env: {S: '${{ github.sha }}'}, run: 'test "$S$X" = abc1 && test -z "${LOCAL_CHECKS_SECRET:-}"'}
+  - {name: env, env: {S: '${{ github.sha }}'}, run: 'test "$S$X" = abc1 && test -z "${LOCAL_CHECKS_SECRET:-}" && test "$E" = 1'}
   - {name: other event, if: "github.event_name == 'push'", run: exit 9}
   - {name: left out, run: exit 9}
-  - {name: pipe, run: 'false | true'}
+  - {name: pipe, run: 'test -z "${E:-}"; false | true'}
   - {name: after, run: 'true'}
   - {name: cleanup, if: always(), run: 'true'}
 """)
-        steps = run_job("t", {"env": {"X": "1"}}, spec, root, ctx, {}, {"left out": "why"}, open(os.path.join(root, "log"), "w"))
+        steps = run_job("t", {"env": {"X": "1"}}, spec, root, ctx, {"env": {"E": "1"}}, {"left out": "why"}, open(os.path.join(root, "log"), "w"))
         assert [s[1] for s in steps] == ["pass", "skip", "skip", "fail", "skip", "pass"], steps
         assert "All checks" in page("<h1>All checks</h1>", [("t", steps)], "<x>") and "&lt;x&gt;" in page("", [], "<x>")
     print("local-checks selftest ok")
