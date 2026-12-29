@@ -49,8 +49,16 @@ class Unsupported(Exception):
     pass
 
 
-def out(*cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+# Nothing reached GitHub in these cases, so asking again is safe, also for a post.
+NO_CONNECTION = re.compile(r"could ?n.t connect|failed to connect|could not resolve|dial tcp|no such host|network is unreachable", re.I)
+
+
+def out(*cmd, pause=20, **kw):
+    for left in (3, 2, 1, 0):
+        r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+        if not (r.returncode and left and cmd[0] in ("git", "gh") and NO_CONNECTION.search(r.stderr)):
+            break
+        time.sleep(pause)
     if r.returncode:
         raise RuntimeError(f"{' '.join(cmd[:4])}: {(r.stderr or r.stdout).strip()[-400:]}")
     return r.stdout.strip()
@@ -407,6 +415,8 @@ def selftest():
     assert hosted_state([job("failure", ()), job("failure")]) == "failed" and hosted_state([job("success")]) == "ran"
     assert hosted_state([job(None, (), "queued"), job("failure", ())]) == "running" and hosted_state([job("skipped", ())]) == "none"
     assert "[hidden]" in clean("key eyJhbGciOiJI.eyJpc3Mi.abc") and "ghp_" not in clean("ghp_abcdefghijkl")
+    assert NO_CONNECTION.search("fatal: Failed to connect to github.com port 443 after 4 ms: Could not connect to server")
+    assert NO_CONNECTION.search('Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout') and not NO_CONNECTION.search("HTTP 422")
     with tempfile.TemporaryDirectory() as root:
         open(os.path.join(root, "f.ts"), "w").close()
         ctx = {"github.event_name": "pull_request", "github.event.pull_request.draft": False, "github.sha": "abc", "github.repository": "a/b"}
