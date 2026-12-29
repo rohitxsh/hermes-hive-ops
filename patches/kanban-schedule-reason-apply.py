@@ -6,7 +6,7 @@ required with guidance, and the handler refuses an empty reason with a message t
 corrects it in the same turn. The admin CLI (`hermes kanban schedule`) is unchanged.
 2026-12-10: the description now opens with the required reason, because a deferred tool shows agents only its
 first sentence and they kept calling it without one.
-2026-12-24: a filler reason ("placeholder", "tbd", ...) is refused too (two cards parked with nothing to wake them). Idempotent; `--check` only reports. Re-run after `hermes update`."""
+2026-12-24: a filler reason is refused too; since 2026-12-29 by length (under 15 characters), after "x" got through. Idempotent; `--check` only reports. Re-run after `hermes update`."""
 import shutil
 import sys
 from pathlib import Path
@@ -30,8 +30,8 @@ EDITS = [
      '    _check(until is None or isinstance(until, str), "until must be a string")\n',
      '    until = args.get("until")\n'
      '    # local patch (2026-12-24): a filler reason wakes nothing either\n'
-     '    _check(reason.strip(" .<>[]()").lower() not in {"", "placeholder", "tbd", "todo", "reason", "test", "n/a", "none"}, '
-     '"reason is a filler word: nothing would wake this card; call kanban_schedule again with the real wait")\n'
+     '    _check(len(reason.strip(" .<>[]()")) >= 15, '
+     '"reason is too short: nothing would wake this card; call kanban_schedule again with the real wait")\n'
      '    _check(until is None or isinstance(until, str), "until must be a string")\n'),
     (ROOT / "tools/kanban_tools_schemas.py",
      '        "reason": _prop("string", (\n'
