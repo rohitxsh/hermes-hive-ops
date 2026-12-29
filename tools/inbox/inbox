@@ -525,8 +525,9 @@ def route_requests(reqs, people, default):
             ask = ask[:1].upper() + ask[1:]   # the person's own list says what to do, not "Waiting on <them> to ..."
             for k in hit:
                 out.append((k, dict(it, summary=ask, priority=1)))
-        elif re.match(r"no (?:person|human|one) (?:is )?needed\b", note, re.I):
-            continue   # the note opens by saying nobody is needed and names no one it waits on (25 Dec)
+        elif (re.match(r"no (?:person|human|one) (?:is )?needed\b", note, re.I)
+              or re.search(r"\bno\b[^.;]*\bhuman (?:decision|action|input)(?: is)?(?: now| needed)?\s*(?:[.;]|$)", note, re.I)):
+            continue   # the note says nobody is needed and names no one it waits on (25 Dec, 29 Dec)
         else:
             out.append((default, dict(it, summary="Needs you: " + first_sentence(note)) if note else it))
     return out
@@ -715,6 +716,8 @@ def selftest():
         assert route_requests([dict(base, note="No person needed (replaces the 20 Dec wait on Sam). PR in QA.")], ppl, "r") == []
         assert route_requests([dict(base, note="No person needed for A. Waiting on Sam to do B.")], ppl, "r")[0][0] == "am"
         assert route_requests([dict(base, note="Tests pass, no person needed there; approve the cost.")], ppl, "r")[0][0] == "r"
+        assert route_requests([dict(base, note="The team owns it. No redeploy, settings change, or human decision.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No human decision was recorded; choose A or B.")], ppl, "r")[0][0] == "r"
         assert route_requests([dict(base, note="")], ppl, "r")[0] == ("r", dict(base))
     later = items_from([{"id": "c1", "title": "AB1-B1 backlog", "status": "scheduled",
                          "reason": "waiting on Bee for separate post-launch backlog prioritization."}],
