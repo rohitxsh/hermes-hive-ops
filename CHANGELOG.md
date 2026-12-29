@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- New guides: `docs/discord.md` (bot, channel layout, access, and the GitHub activity, board activity and personal inbox posts), `docs/github.md` (the agents' own account and tokens, protecting `main`, the GitHub board, approvals, the cost of checks), `docs/models-and-quota.md` and `docs/optional-services.md` (search, feeds, page watches, tracing, documents, browser, passwords, backups). New template: `setup/examples/project-rules.md`.
 - Patch `kanban-schedule-reason-apply.py`: a parked card needs a reason of at least 15 characters. The old list of filler words let "x" through, and nothing would have woken that card.
 - Rule 59: after a limit or budget is raised, agents retry once within 12 hours (providers update slowly) before they wait for the monthly reset.
 - New tool `local-checks`: when a private repository has used up its free GitHub Actions minutes, it runs a pull request's own checks on this machine, merged into the base branch, and posts the result with a screenshot on the pull request. It refuses while GitHub can start the checks, and it never replaces a check that ran and failed. Let your project rules say whether agents may merge on its result.

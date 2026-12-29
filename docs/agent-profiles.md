@@ -66,11 +66,13 @@ performance (85), supplied designs (86), failure paths (88) and keeping effort i
    `hermes profile create <name> --no-alias --description "<purpose>"`, then
    `setup/install.sh --steps plugins,third-party,config,soul,brain`. Later ones can be cloned from it. The channel, `.env`,
    route and checks are the same for both: [new-profile.md](new-profile.md), sections 3 to 6. For the first route, copy the
-   server and channel IDs in Discord (turn on Developer Mode, right-click, Copy ID).
+   server and channel IDs in Discord (turn on Developer Mode, right-click, Copy ID). No server yet: [discord.md](discord.md).
+   Agents that work on a repository also need [github.md](github.md).
 2. Put the role text in the profile's `SOUL.md`, under the first paragraph, with every `<...>` replaced. In a clone it takes
    the place of the old `## Role` section. Only what is true for this agent belongs there.
 3. Rules for the whole team (which changes need a person, screen sizes to check, where documents live) go in one file,
-   `~/agents/rules/<number>-<project>.md`, with `profiles: <project> <project>-*` at the top. Then `hermes ops-rules apply`.
+   `~/agents/rules/<number>-<project>.md`, with `profiles: <project> <project>-*` at the top; start from
+   [project-rules.md](../setup/examples/project-rules.md). Then `hermes ops-rules apply`.
 4. Product decisions go in the project's own issues and documents, never in a SOUL or rule: they change more often.
 5. For a web research chat, name it in `LOCKED_PROFILES`, for a personal agent in `PRIVATE_PROFILES`, both in
    `setup/settings.env`, and run `setup/install.sh --steps config,soul,brain`. Don't clone a web research chat: it would keep

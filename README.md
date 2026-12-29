@@ -61,7 +61,7 @@ vanilla Hermes and checks patches, tools, jobs and the self-check, without touch
   (map in `~/.config/git-credential-sealed.map`). Examples in `setup/examples/`.
 - **Profiles and chat routing.** Create your profiles with `hermes profile create`, give each its Discord channel in
   its `.env`, and list web-only chat profiles in `LOCKED_PROFILES` before running the config step. See
-  `docs/new-profile.md`.
+  `docs/new-profile.md`, and [docs/discord.md](docs/discord.md) for the bot and the server.
 - **Sign-ins.** Model providers, Claude Code, Codex and gh are signed in by you.
 - **Voice.** Discord voice playback needs the Opus codec, a system package: `sudo apt-get install libopus0`. For Talk in
   Discord voice, list who may run mutating tools by voice in each profile's `.env`: `TALK_DISCORD_OPERATOR_USER_IDS=<ids>`.
@@ -80,6 +80,17 @@ installer sets up its rules, jobs and tools. Its role and its map of your machin
   text for each (pm, design, architect, dev, qa, devops, growth, ops, one agent for a whole project, personal, web research,
   social media, studio) in [`setup/examples/roles/`](setup/examples/roles/), with the team's scheduled jobs.
 - **[docs/new-profile.md](docs/new-profile.md):** creating, routing, renaming and moving a profile, step by step.
+
+The things around them have their own guides:
+
+- **[docs/discord.md](docs/discord.md):** the bot, a channel layout, who may talk to which agent, and the automatic posts: a
+  GitHub activity thread, a board activity thread, a personal inbox for each person.
+- **[docs/github.md](docs/github.md):** the agents' own account and tokens, protecting `main`, a GitHub board that follows the
+  agents' Kanban, approvals that wake them, and keeping the cost of checks down.
+- **[docs/models-and-quota.md](docs/models-and-quota.md):** fallback models, when work pauses and resumes, usage reports,
+  pay-per-use keys with a limit.
+- **[docs/optional-services.md](docs/optional-services.md):** search, news feeds, page watches, tracing, documents, a browser
+  you can sign in to, passwords, backups.
 
 Agents can follow these too: give your own agent the link and say "set this up with me".
 
