@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""local-checks: run a pull request's GitHub Actions checks on this machine when GitHub can't start them.
+
+  local-checks PR --repo OWNER/NAME [--dry-run]
+  local-checks --selftest
+
+For a private repository whose free Actions minutes are used up. It reads the workflows of the PR's own head, picks the
+ones a pull request starts (path filters included), and runs their `run:` steps in a fresh clone of the PR merged into
+its base, one heavy run at a time (heavy-slot). Then it posts one PR comment with the result and a screenshot.
+
+It refuses (exit 3, nothing posted) when GitHub's checks can start, are still running, or really failed: this replaces
+a check that never ran, never one that said no. A job GitHub refused to start has zero steps; if that refusal is over
+two hours old, one job is started again first, so the tool stops being used by itself once the minutes are back.
+Anything in a workflow it can't evaluate stops it (exit 2) instead of being skipped quietly.
+
+Exit 0: every step passed on the head and base named in the comment. Exit 1: a step failed.
+
+`uses:` steps (checkout, tool setup, artifact upload) are not run; the comment names the setup versions asked for beside
+the ones used. ~/agents/local-checks.json may hold, per repository, extra "env" and "skip" ({step name: reason}):
+  {"acme/app": {"env": {"ISOLATED": "1"}, "skip": {"Stop local stack": "the isolated run removes its own"}}}
+"""
+import argparse
+import base64
+import datetime
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import yaml
+
+CONFIG = os.path.expanduser("~/agents/local-checks.json")
+WORK = os.path.expanduser("~/work/tmp/local-checks")
+KEEP_ENV = ("HOME", "PATH", "LANG", "USER", "LOGNAME", "TERM", "XDG_RUNTIME_DIR", "DOCKER_HOST", "CHROME_EXECUTABLE",
+            "ANDROID_HOME", "JAVA_HOME")     # nothing else: the checks must not see this session's tokens
+STALE = 2 * 3600
+SLOWER = 3                                   # a job may take this many times its hosted timeout here
+VERSIONS = {"node": ["node", "--version"], "python": ["python3", "--version"], "deno": ["deno", "--version"],
+            "flutter": ["flutter", "--version"], "go": ["go", "version"]}
+
+
+class Unsupported(Exception):
+    pass
+
+
+def out(*cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(cmd[:4])}: {(r.stderr or r.stdout).strip()[-400:]}")
+    return r.stdout.strip()
+
+
+def api(path, *args, body=None):
+    text = out("gh", "api", path, *args, *(["--input", "-"] if body is not None else []),
+               input=json.dumps(body) if body is not None else None)
+    return json.loads(text) if text else None
+
+
+# --- which workflows and steps apply -------------------------------------------------------------------------------
+
+def glob_re(pattern):
+    r, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            r, i = r + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            r, i = r + ".*", i + 2
+        elif pattern[i] == "*":
+            r, i = r + "[^/]*", i + 1
+        elif pattern[i] in "?+[]":
+            raise Unsupported(f"path filter {pattern!r}")
+        else:
+            r, i = r + re.escape(pattern[i]), i + 1
+    return re.compile(r + r"\Z")
+
+
+def matches(patterns, names):
+    """GitHub's rule: the last pattern that matches a name decides, and one selected name is enough."""
+    for name in names:
+        hit = False
+        for p in patterns:
+            if glob_re(p.lstrip("!")).match(name):
+                hit = not p.startswith("!")
+        if hit:
+            return True
+    return False
+
+
+def started_by_pr(workflow, changed, base):
+    on = workflow.get("on", workflow.get(True))
+    if isinstance(on, str):
+        return on == "pull_request"
+    if isinstance(on, list):
+        return "pull_request" in on
+    if "pull_request" not in (on or {}):
+        return False
+    pr = on["pull_request"] or {}
+    odd = set(pr) - {"types", "paths", "paths-ignore", "branches"}
+    if odd:
+        raise Unsupported(f"pull_request filter {sorted(odd)}")
+    if "branches" in pr and not matches(pr["branches"], [base]):
+        return False
+    if "paths" in pr:
+        return matches(pr["paths"], changed)
+    if "paths-ignore" in pr:
+        return any(not matches(pr["paths-ignore"], [c]) for c in changed)
+    return True
+
+
+def evaluate(expr, ctx, root, failed=False):
+    """An `if:` or a ${{ }} value. Only the few forms our workflows use; anything else raises."""
+    e = str(expr).strip()
+    if e.startswith("${{") and e.endswith("}}") and e.count("${{") == 1:
+        e = e[3:-2].strip()
+    for op, join in (("||", any), ("&&", all)):
+        if op in e and "(" not in e.replace("hashFiles(", "").replace("always(", "").replace("failure(", ""):
+            return join([bool(evaluate(p, ctx, root, failed)) for p in e.split(op)])
+    m = re.fullmatch(r"(.+?)\s*(==|!=)\s*(.+)", e)
+    if m:
+        same = str(evaluate(m[1], ctx, root, failed)) == str(evaluate(m[3], ctx, root, failed))
+        return same if m[2] == "==" else not same
+    if e.startswith("!"):
+        return not evaluate(e[1:], ctx, root, failed)
+    if e in ("always()", "failure()", "success()", "cancelled()"):
+        return {"always()": True, "failure()": failed, "success()": not failed, "cancelled()": False}[e]
+    if re.fullmatch(r"'[^']*'", e):
+        return e[1:-1]
+    m = re.fullmatch(r"hashFiles\('([^']+)'\)", e)
+    if m:
+        return "x" if any(os.path.isfile(p) for p in glob.glob(os.path.join(root, m[1]), recursive=True)) else ""
+    if e in ctx:
+        return ctx[e]
+    raise Unsupported(f"expression {e!r}")
+
+
+def expand(text, ctx, root):
+    return re.sub(r"\$\{\{(.+?)\}\}", lambda m: str(evaluate(m[1], ctx, root)), str(text))
+
+
+# --- can GitHub run them? ------------------------------------------------------------------------------------------
+
+def hosted_state(jobs):
+    """'none', 'running', 'failed' (a real failure), 'refused' (no job got a runner) or 'ran'."""
+    jobs = [j for j in jobs if j["conclusion"] != "skipped"]
+    if not jobs:
+        return "none"
+    if any(j["status"] != "completed" for j in jobs):
+        return "running"
+    if any(j["conclusion"] not in ("success", "neutral") and j["steps"] for j in jobs):
+        return "failed"
+    return "refused" if any(j["conclusion"] == "failure" for j in jobs) else "ran"
+
+
+def hosted_jobs(repo, sha):
+    runs = {}
+    for r in api(f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100")["workflow_runs"]:
+        if r["workflow_id"] not in runs or r["id"] > runs[r["workflow_id"]]["id"]:
+            runs[r["workflow_id"]] = r          # the newest run of each workflow
+    return [dict(j, run=r["id"]) for r in runs.values()
+            for j in api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"]]
+
+
+def why_not_local(repo, sha):
+    jobs = hosted_jobs(repo, sha)
+    state = hosted_state(jobs)
+    if state == "refused":
+        ended = max(j["completed_at"] for j in jobs if j["completed_at"])
+        age = time.time() - datetime.datetime.fromisoformat(ended.replace("Z", "+00:00")).timestamp()
+        if age < STALE:
+            return None
+        run = next(j["run"] for j in jobs if j["conclusion"] == "failure")
+        try:
+            out("gh", "run", "rerun", str(run), "--failed", "--repo", repo)
+        except RuntimeError as err:
+            return f"couldn't try the hosted check again ({err}); start it by hand and run this again"
+        for _ in range(20):
+            time.sleep(15)
+            again = [j for j in api(f"repos/{repo}/actions/runs/{run}/jobs?per_page=100")["jobs"]
+                     if j["conclusion"] != "skipped"]
+            if any(j["steps"] for j in again):
+                return "GitHub starts jobs again: re-run the failed checks there (gh run rerun <run> --failed)"
+            if again and all(j["status"] == "completed" for j in again):
+                return None
+        return "GitHub accepted a new run but hasn't started it; look again in a few minutes"
+    return {"none": "GitHub has no check run for this head: mark the PR ready first, so its checks are asked for",
+            "running": "GitHub's checks are queued or running: wait for them",
+            "failed": "a GitHub check ran and failed: fix it, a local run doesn't replace it",
+            "ran": "GitHub's checks passed on this head: nothing to replace"}[state]
+
+
+# --- run -----------------------------------------------------------------------------------------------------------
+
+def run_job(name, wf, job, root, ctx, extra, skip, log):
+    """[(step, 'pass' | 'fail' | 'skip', seconds, note)]"""
+    rows, failed = [], False
+    if "if" in job and not evaluate(job["if"], ctx, root):
+        return [("whole job", "skip", 0, "not for this pull request")]
+    if "strategy" in job or "services" in job or "container" in job:
+        raise Unsupported(f"job {name}: strategy, services or container")
+    env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
+    env.update(CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=root, GITHUB_SHA=ctx["github.sha"],
+               GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=ctx["github.repository"], **extra)
+    tmp = tempfile.mkdtemp(prefix="local-checks-")
+    try:
+        env.update(RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=os.path.join(tmp, "summary"))
+        ctx = dict(ctx)
+        for scope in (wf.get("env"), job.get("env")):
+            for k, v in (scope or {}).items():
+                env[k] = ctx["env." + k] = expand(v, ctx, root)
+        if any("setup-python" in s.get("uses", "") for s in job["steps"]):
+            out("python3", "-m", "venv", os.path.join(tmp, "venv"))
+            env["PATH"] = os.path.join(tmp, "venv", "bin") + os.pathsep + env["PATH"]
+        dirs = [((d.get("defaults") or {}).get("run") or {}).get("working-directory") for d in (job, wf)]
+        end = time.monotonic() + 60 * SLOWER * float(job.get("timeout-minutes", 30))
+        for s in job["steps"]:
+            if "run" not in s:
+                continue
+            title = s.get("name") or s["run"].strip().splitlines()[0][:90]
+            if title in skip:
+                rows.append((title, "skip", 0, skip[title]))
+                continue
+            cond = str(s.get("if", "success()"))
+            wanted = evaluate(cond, ctx, root, failed)
+            if not wanted or (failed and not re.search(r"always\(|failure\(", cond)):
+                rows.append((title, "skip", 0, "an earlier step failed" if failed else "not for this pull request"))
+                continue
+            script = expand(s["run"], ctx, root)
+            if re.search(r"GITHUB_(ENV|PATH|OUTPUT)\b", script) or s.get("shell", "bash") != "bash":
+                raise Unsupported(f"step {title!r}: GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT or another shell")
+            here = dict(env, **{k: expand(v, ctx, root) for k, v in (s.get("env") or {}).items()})
+            cwd = os.path.join(root, s.get("working-directory") or dirs[0] or dirs[1] or ".")
+            print(f"== {name}: {title}", flush=True)
+            log.write(f"\n== {name}: {title}\n")
+            log.flush()
+            t0 = time.monotonic()
+            p = subprocess.Popen(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=cwd, env=here,
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code, note = p.wait(max(1, end - t0)), ""
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, 15)
+                try:
+                    p.wait(60)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, 9)
+                code, note = 124, "stopped: over the time limit"
+            rows.append((title, "fail" if code else "pass", time.monotonic() - t0, note or (f"exit {code}" if code else "")))
+            failed = failed or bool(code) and not s.get("continue-on-error")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return rows
+
+
+def clean(text):
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).replace(os.path.expanduser("~"), "~")
+    text = re.sub(r"eyJ[\w-]{8,}\.[\w-]+(\.[\w-]+)?|\b(sb_(secret|publishable)|gh[pousr]|github_pat|sk)[_-][\w-]{8,}", "[hidden]", text)
+    return "\n".join(line.split("\r")[-1] for line in text.splitlines())
+
+
+def page(head, results, tail):
+    mark = {"pass": "✓", "fail": "✗", "skip": "–"}
+    rows = "".join(f"<tr class={state}><td>{mark[state]}<td>{html.escape(job)}<td>{html.escape(step)}"
+                   f"<td>{f'{secs:.0f} s' if state != 'skip' else ''}<td>{html.escape(note)}"
+                   for job, steps in results for step, state, secs, note in steps)
+    return f"""<!doctype html><meta charset=utf-8><title>local checks</title><style>
+body{{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}}main{{width:1100px;padding:24px;box-sizing:border-box}}
+h1{{font-size:20px;margin:0 0 4px}}p{{margin:0 0 14px;color:#9da7b3}}table{{border-collapse:collapse;width:100%}}
+td{{padding:5px 10px;border-top:1px solid #30363d;vertical-align:top}}.pass td:first-child{{color:#3fb950}}.fail td:first-child{{color:#f85149}}
+.skip{{color:#8b949e}}pre{{background:#010409;border:1px solid #30363d;padding:12px;white-space:pre-wrap;word-break:break-word;font-size:12px}}</style>
+<main>{head}<table>{rows}</table><pre>{html.escape(tail)}</pre></main>"""
+
+
+def screenshot(source, slug):
+    out("publish-artifact", source, "--png-only", "--selector", "main", "--slug", slug, timeout=180)
+    path = os.path.expanduser(f"~/.hermes/cache/scratch/{slug}.png")
+    if not os.path.getsize(path):
+        raise RuntimeError("the screenshot is empty")
+    return path
+
+
+def publish_image(repo, path, ref, text):
+    """Put the picture on its own branch without history, so the code branches stay free of images."""
+    with open(path, "rb") as fh:
+        blob = api(f"repos/{repo}/git/blobs", body={"content": base64.b64encode(fh.read()).decode(), "encoding": "base64"})["sha"]
+    tree = api(f"repos/{repo}/git/trees", body={"tree": [
+        {"path": "checks.png", "mode": "100644", "type": "blob", "sha": blob},
+        {"path": "README.md", "mode": "100644", "type": "blob", "content": text + "\n"}]})["sha"]
+    commit = api(f"repos/{repo}/git/commits", body={"message": text, "tree": tree, "parents": []})["sha"]
+    api(f"repos/{repo}/git/refs", body={"ref": f"refs/heads/{ref}", "sha": commit})
+    return f"https://github.com/{repo}/blob/{commit}/checks.png?raw=true"
+
+
+def versions(jobs):
+    asked = {}
+    for _, _, job in jobs:
+        for s in job["steps"]:
+            m = re.match(r"[^/]+/(?:setup-)?(node|python|deno|flutter|go)\b|[^/]+/setup-(\w+)", s.get("uses", ""))
+            tool = m and (m[1] or m[2])
+            for k, v in (s.get("with") or {}).items():
+                if tool in VERSIONS and "version" in k:
+                    asked[tool] = str(v)
+    lines = []
+    for tool, want in sorted(asked.items()):
+        try:
+            have = re.search(r"\d+(\.\d+)+", out(*VERSIONS[tool]))[0]
+        except (OSError, RuntimeError, TypeError):
+            have = "not installed"
+        lines.append(f"{tool}: workflow {want if '${{' not in want else 'as pinned'}, here {have}")
+    return lines
+
+
+def main(a):
+    pr = json.loads(out("gh", "pr", "view", str(a.pr), "--repo", a.repo, "--json", "state,isDraft,headRefOid,baseRefName,number"))
+    if pr["state"] != "OPEN":
+        sys.exit("local-checks: the PR isn't open")
+    if pr["isDraft"]:
+        print("local-checks: refused: the PR is a draft; mark it ready first, as its checks need", file=sys.stderr)
+        return 3
+    sha, short = pr["headRefOid"], pr["headRefOid"][:8]
+    if not a.in_slot:
+        reason = why_not_local(a.repo, sha)
+        if reason:
+            print(f"local-checks: refused: {reason}", file=sys.stderr)
+            return 3
+        if not a.dry_run:      # "supabase" in the command makes heavy-slot keep it apart from other database runs
+            os.execvp("heavy-slot", ["heavy-slot", "--max-run", "7200", "--", sys.executable, os.path.realpath(__file__),
+                                     str(a.pr), "--repo", a.repo, "--in-slot", "--note", "supabase"])
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            cfg = json.load(fh).get(a.repo, {})
+    except FileNotFoundError:
+        cfg = {}
+    os.makedirs(WORK, exist_ok=True)
+    top = tempfile.mkdtemp(prefix=f"{a.repo.split('/')[1]}-{a.pr}-{short}-", dir=WORK)
+    root = os.path.join(top, a.repo.split("/")[1])
+    git = lambda *c: out("git", "-C", root, "-c", "user.name=local-checks", "-c", "user.email=local-checks@localhost", *c)
+    try:
+        out("git", "clone", "-q", "--no-checkout", f"https://github.com/{a.repo}.git", root)
+        git("fetch", "-q", "origin", f"refs/pull/{a.pr}/head")
+        base = git("rev-parse", f"origin/{pr['baseRefName']}")
+        git("checkout", "-q", "--detach", base)
+        try:
+            git("merge", "-q", "--no-ff", "-m", f"PR {a.pr} into {pr['baseRefName']}", sha)
+        except RuntimeError:
+            print(f"local-checks: the PR conflicts with {pr['baseRefName']}: merge it in first", file=sys.stderr)
+            return 1
+        ctx = {"github.event_name": "pull_request", "github.event.pull_request.draft": False, "github.sha": git("rev-parse", "HEAD"),
+               "github.event.pull_request.base.sha": base, "github.event.pull_request.head.sha": sha,
+               "github.repository": a.repo, "github.ref": f"refs/pull/{a.pr}/merge", "github.base_ref": pr["baseRefName"]}
+        changed = git("diff", "--name-only", f"{base}...{sha}").splitlines()
+        jobs = []
+        for path in sorted(glob.glob(os.path.join(root, ".github/workflows/*.y*ml"))):
+            with open(path, encoding="utf-8") as fh:
+                wf = yaml.safe_load(fh)
+            if started_by_pr(wf, changed, pr["baseRefName"]):
+                jobs += [(f"{wf.get('name') or os.path.basename(path)} / {j}", wf, job) for j, job in wf["jobs"].items()]
+        print("local-checks: " + (", ".join(n for n, _, _ in jobs) or "no workflow applies"))
+        if a.dry_run or not jobs:
+            return 0 if jobs else 2
+        log_path = os.path.expanduser(f"~/.local/state/local-checks-{a.repo.split('/')[1]}-{a.pr}-{short}.log")
+        with open(log_path, "w", encoding="utf-8") as log:
+            results = [(n, run_job(n, wf, job, root, ctx, cfg.get("env", {}), cfg.get("skip", {}), log)) for n, wf, job in jobs]
+        if json.loads(out("gh", "pr", "view", str(a.pr), "--repo", a.repo, "--json", "headRefOid"))["headRefOid"] != sha:
+            print("local-checks: the PR got a new commit meanwhile; nothing posted, run it again", file=sys.stderr)
+            return 3
+        bad = [f"{n}: {s[0]}" for n, steps in results for s in steps if s[1] == "fail"]
+        passed = sum(s[1] == "pass" for _, steps in results for s in steps)
+        ok = not bad and passed > 0
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            tail = "\n".join(line[:220] for line in clean(fh.read()).strip().splitlines()[-22:])
+        when = datetime.datetime.now().astimezone().strftime("%d %b %Y %H:%M %Z")
+        head = (f"<h1>{'All checks passed' if ok else 'Checks failed'} · {html.escape(a.repo)} #{a.pr}</h1>"
+                f"<p>Head {sha[:12]} merged into {html.escape(pr['baseRefName'])} {base[:12]} · {when}</p>")
+        source = os.path.join(top, "checks.html")
+        with open(source, "w", encoding="utf-8") as fh:
+            fh.write(page(head, results, tail))
+        slug = f"local-checks-{a.repo.split('/')[1]}-{a.pr}-{short}"
+        image = publish_image(a.repo, screenshot(source, slug), f"check-results/{a.pr}-{short}-{int(time.time())}",
+                              f"Check results for pull request {a.pr} at {sha[:12]}, {when}")
+        skipped = [f"- {n} / {s[0]}: {s[3]}" for n, steps in results for s in steps if s[1] == "skip"]
+        body = (f"**{'All checks passed' if ok else 'Checks failed: ' + '; '.join(bad)}** in a local run of this PR's GitHub "
+                f"checks. GitHub couldn't start them because the free Actions minutes are used up.\n\n![Check results]({image})\n\n"
+                f"<details><summary>Details</summary>\n\n- Head `{sha}`, merged into `{pr['baseRefName']}` at `{base}`\n"
+                + "".join(f"- {v}\n" for v in versions(jobs)) + ("- Not run:\n  " + "\n  ".join(skipped) + "\n" if skipped else "")
+                + "\n</details>")
+        print(out("gh", "pr", "comment", str(a.pr), "--repo", a.repo, "--body", body))
+        print(f"local-checks: {'PASSED' if ok else 'FAILED ' + '; '.join(bad)} for head {sha} on base {base}; full output {log_path}")
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+
+
+def selftest():
+    assert matches(["apps/**", "!apps/docs/**"], ["apps/x/y.dart"]) and not matches(["apps/**", "!apps/docs/**"], ["apps/docs/a.md"])
+    assert matches(["a/*.md"], ["a/b.md"]) and not matches(["a/*.md"], ["a/c/b.md"]) and matches(["**/x.md"], ["x.md"])
+    wf = yaml.safe_load("on:\n  pull_request:\n    paths: ['db/**']\n")
+    assert started_by_pr(wf, ["db/a.sql"], "main") and not started_by_pr(wf, ["app/a"], "main")
+    assert not started_by_pr(yaml.safe_load("on: {push: {branches: [main]}}"), ["a"], "main")
+    job = lambda c, steps=(1,), status="completed": {"conclusion": c, "steps": list(steps), "status": status}
+    assert hosted_state([job("failure", ()), job("skipped", ())]) == "refused"
+    assert hosted_state([job("failure", ()), job("failure")]) == "failed" and hosted_state([job("success")]) == "ran"
+    assert hosted_state([job(None, (), "queued"), job("failure", ())]) == "running" and hosted_state([job("skipped", ())]) == "none"
+    assert "[hidden]" in clean("key eyJhbGciOiJI.eyJpc3Mi.abc") and "ghp_" not in clean("ghp_abcdefghijkl")
+    with tempfile.TemporaryDirectory() as root:
+        open(os.path.join(root, "f.ts"), "w").close()
+        ctx = {"github.event_name": "pull_request", "github.event.pull_request.draft": False, "github.sha": "abc", "github.repository": "a/b"}
+        ev = lambda e, failed=False: evaluate(e, ctx, root, failed)
+        assert ev("github.event_name != 'pull_request' || !github.event.pull_request.draft") and not ev("github.event_name == 'push'")
+        assert ev("hashFiles('**/*.ts') != ''") and not ev("hashFiles('x/*.go') != ''") and ev("${{ !github.event.pull_request.draft }}")
+        for bad in ("github.actor == 'x'", "contains(github.ref, 'x')"):
+            try:
+                ev(bad)
+                raise AssertionError(bad)
+            except Unsupported:
+                pass
+        os.environ["LOCAL_CHECKS_SECRET"] = "leak"
+        spec = yaml.safe_load("""
+steps:
+  - uses: actions/checkout@v7
+  - {name: env, env: {S: '${{ github.sha }}'}, run: 'test "$S$X" = abc1 && test -z "${LOCAL_CHECKS_SECRET:-}"'}
+  - {name: other event, if: "github.event_name == 'push'", run: exit 9}
+  - {name: left out, run: exit 9}
+  - {name: pipe, run: 'false | true'}
+  - {name: after, run: 'true'}
+  - {name: cleanup, if: always(), run: 'true'}
+""")
+        steps = run_job("t", {"env": {"X": "1"}}, spec, root, ctx, {}, {"left out": "why"}, open(os.path.join(root, "log"), "w"))
+        assert [s[1] for s in steps] == ["pass", "skip", "skip", "fail", "skip", "pass"], steps
+        assert "All checks" in page("<h1>All checks</h1>", [("t", steps)], "<x>") and "&lt;x&gt;" in page("", [], "<x>")
+    print("local-checks selftest ok")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("pr", type=int, nargs="?")
+    p.add_argument("--repo")
+    p.add_argument("--dry-run", action="store_true", help="show which workflows apply; run and post nothing")
+    p.add_argument("--in-slot", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--note", help=argparse.SUPPRESS)
+    p.add_argument("--selftest", action="store_true")
+    args = p.parse_args()
+    if args.selftest:
+        sys.exit(selftest())
+    if not args.pr or not args.repo:
+        p.error("give the PR number and --repo OWNER/NAME")
+    try:
+        sys.exit(main(args))
+    except (Unsupported, RuntimeError) as err:
+        print(f"local-checks: stopped, nothing posted: {err}", file=sys.stderr)
+        sys.exit(2)
