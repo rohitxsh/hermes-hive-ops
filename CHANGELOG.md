@@ -5,6 +5,7 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `board-sync`: a short loss of the connection to GitHub is retried instead of failing the run.
 - `attention`: "waiting for Acme #48" is an issue, not a person; a card that names the coding run it waits for is no longer woken early by an unrelated failed run.
 - Self-check: every local Supabase test stack is checked for being forgotten, and one used by a running card is left out for up to 12 hours.
 - `kanban-timed-park-apply.py`: also replaces a timed park when an operator re-parked the card with a new reason but the same timer.

@@ -78,7 +78,8 @@ class CountChanged(Fail):
     """Two pages of a connection reported different valid counts."""
 
 
-GH_TRANSIENT = re.compile(r"HTTP 50[234]|status code: 50[234]|connection reset by peer|unexpected EOF|i/o timeout|Client\.Timeout")
+GH_TRANSIENT = re.compile(r"HTTP 50[234]|status code: 50[234]|connection reset by peer|unexpected EOF|i/o timeout|Client\.Timeout"
+                          r"|TLS handshake timeout|no route to host|network is unreachable|connection refused|error connecting to")
 
 
 def gh_run(args):
@@ -594,6 +595,8 @@ def selftest():
             raise AssertionError("a mutation was retried or passed")
         except Fail:
             assert len(calls) == 1
+        for cut in ("net/http: TLS handshake timeout", "connect: no route to host", "error connecting to api.github.com"):
+            assert GH_TRANSIENT.search(cut), cut
     finally:
         subprocess.run, time.sleep = real_run, real_sleep
     print("selftest ok")
