@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as home:
     with patch.multiple(a, H=home, D=str(path.parent), run=gh_only,
                         load=lambda name, default: config if name == 'config.json' else default,
                         save=lambda *args: None, wake_asks=lambda: {}, quota_back=lambda *_: None,
-                        finished_runs=lambda *_: [], finished_procs=lambda *_: [], finished_cards=lambda *_: [],
+                        finished_runs=lambda *_, **__: [], finished_procs=lambda *_: [], finished_cards=lambda *_: [],
                         resume_card=lambda t, reason: (calls.append((t['id'], reason)), (0, ''))[1]):
         a.pr_resume()
         assert {tid for tid, _ in calls} == {'dev', 'other-role', 'pm-open'}, calls
