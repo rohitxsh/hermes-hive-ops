@@ -157,14 +157,14 @@ def gitleaks_findings(path, generic_ok=()):
         os.unlink(conf)
 
 
-def git(clone, *args, cfg=None, timeout=600):
+def git(clone, *args, cfg=None, timeout=600, text=True):
     env = dict(os.environ)
     pre = []
     if cfg and cfg.get("ssh_key"):
         env["GIT_SSH_COMMAND"] = f"ssh -i {x(cfg['ssh_key'])} -o IdentitiesOnly=yes -o BatchMode=yes"
     elif cfg and str(cfg.get("repo", "")).startswith("https://"):
         pre = ["-c", "credential.helper=", "-c", f"credential.helper=!{H}/.local/bin/gh auth git-credential"]
-    return subprocess.run(["git", "-C", clone, *pre, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    return subprocess.run(["git", "-C", clone, *pre, *args], capture_output=True, text=text, timeout=timeout, env=env)
 
 
 def web_url(repo):
@@ -205,13 +205,19 @@ def link(path):
         print(f"not mirrored: {path} is outside the synced folders or is a skipped kind of file")
         return 1
     clone = x(cfg.get("clone", "~/agents/hermes-private"))
-    pushed = git(clone, "show", f"origin/main:{rel}", timeout=60)
-    current = open(x(path), "rb").read().decode("utf-8", "replace")
-    if pushed.returncode != 0 or pushed.stdout != current:
+
+    def published_version_matches():
+        blob = git(clone, "cat-file", "blob", f"origin/main:{rel}", timeout=60, text=False)
+        if blob.returncode != 0:
+            return False
+        with open(x(path), "rb") as current:
+            return blob.stdout == current.read()
+
+    if not published_version_matches():
         main(quiet=True)
         git(clone, "fetch", "-q", "origin", cfg=cfg, timeout=300)
-        if git(clone, "cat-file", "-e", f"origin/main:{rel}", timeout=60).returncode != 0:
-            print(f"not yet on GitHub: {rel} (held back or the push failed; see the admin channel)")
+        if not published_version_matches():
+            print(f"not yet on GitHub: {rel} (current version was not published; see the admin channel)")
             return 1
     print(f"{web_url(cfg['repo'])}/blob/main/{rel}")
     return 0
@@ -359,6 +365,57 @@ def selftest():
         head = lambda d: run("rev-parse", "HEAD", cwd=d).stdout.strip()
         assert run("rev-parse", "main", cwd=bare).stdout.strip() == head(mine)
         assert publish(mine, {"repo": bare}) == []  # in step again: nothing to report
+
+        # Exercise link lookup against real Git blobs; all writes stay in this fixture.
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from unittest.mock import patch
+
+        fixture = Path(t3)
+        docs = fixture / "docs"
+        docs.mkdir()
+        mirrored = Path(mine) / "content" / "docs"
+        mirrored.mkdir(parents=True)
+        for name, data in (("original.pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"), ("notes.md", b"line\r\n")):
+            (docs / name).write_bytes(data)
+            (mirrored / name).write_bytes(data)
+        assert run("add", "-A", cwd=mine).returncode == 0
+        assert run("commit", "-qm", "publish documents", cwd=mine).returncode == 0
+        assert publish(mine, {"repo": bare}) == []
+        config = fixture / "private-docs.json"
+        config.write_text(json.dumps({"repo": bare, "clone": mine,
+                                      "sources": [{"from": str(docs), "to": "docs"}]}))
+        link_base = web_url(bare) + "/blob/main/content/docs/"
+        expand = x
+        with patch.dict(globals(), {"x": lambda p: str(config) if p == "~/agents/private-docs.json" else expand(p)}):
+            with patch(__name__ + ".main") as sync:
+                for name in ("original.pdf", "notes.md"):
+                    out = StringIO()
+                    with redirect_stdout(out):
+                        assert link(str(docs / name)) == 0
+                    assert out.getvalue().strip() == link_base + name, out.getvalue()
+                sync.assert_not_called()
+                (docs / "original.pdf").write_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd2\n")
+                out = StringIO()
+                with redirect_stdout(out):
+                    assert link(str(docs / "original.pdf")) == 1
+                assert out.getvalue().startswith("not yet on GitHub:")
+                sync.assert_called_once_with(quiet=True)
+                sync.reset_mock()
+
+                def publish_update(quiet):
+                    assert quiet
+                    (mirrored / "original.pdf").write_bytes((docs / "original.pdf").read_bytes())
+                    assert run("commit", "-qam", "update PDF", cwd=mine).returncode == 0
+                    assert publish(mine, {"repo": bare}) == []
+
+                sync.side_effect = publish_update
+                out = StringIO()
+                with redirect_stdout(out):
+                    assert link(str(docs / "original.pdf")) == 0
+                assert out.getvalue().strip() == link_base + "original.pdf", out.getvalue()
+                sync.assert_called_once_with(quiet=True)
     assert web_url("git@github.com:me/hermes-private.git") == "https://github.com/me/hermes-private"
     assert web_url("https://github.com/Org/hermes-private.git") == "https://github.com/Org/hermes-private"
     with tempfile.TemporaryDirectory() as t2:

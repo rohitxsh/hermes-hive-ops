@@ -5,6 +5,9 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `workspace-clean` also removes Android emulator disks that nothing used for two days in parked cards, and worktrees in `*-worktrees/` folders whose pull request is merged and that have no uncommitted files.
+- The self-check reports outdated plugins on Saturdays only. Plugin versions move almost daily, and every report cost an agent run.
+- `private-docs-sync --link` works for PDFs and other binary files, and no longer links an outdated version.
 - `attention`: "PR #N" on a card now means the repository of that card's project (`waiting_issue_repos` in its config), so with two projects on one board a merge wakes the second project's cards too.
 - `inbox`: a machine issue whose note says no human decision, action or input is needed no longer shows as waiting on the owner.
 - New guides: `docs/discord.md` (bot, channel layout, access, and the GitHub activity, board activity and personal inbox posts), `docs/github.md` (the agents' own account and tokens, protecting `main`, the GitHub board, approvals, the cost of checks), `docs/models-and-quota.md` and `docs/optional-services.md` (search, feeds, page watches, tracing, documents, browser, passwords, backups). New template: `setup/examples/project-rules.md`.

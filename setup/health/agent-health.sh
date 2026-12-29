@@ -72,7 +72,9 @@ PY
 # Catalog plugins behind the catalog's pin (plugin auto-update stays off, so nothing installs them by itself). Names in
 # ~/agents/plugin-holds (one per line, `#` comments) are left where they are on purpose and not reported.
 while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - "$H" "$HOME/agents/plugin-holds" 2>&1 <<'PY'
-import glob, json, os, sys
+import datetime, glob, json, os, sys
+if datetime.date.today().isoweekday() != 6:   # Saturdays only: pins move almost daily, and each report costs an agent run
+    sys.exit()
 home, holds_file = sys.argv[1], sys.argv[2]
 try:
     cat = json.load(open(f"{home}/cache/plugin-catalog.json"))

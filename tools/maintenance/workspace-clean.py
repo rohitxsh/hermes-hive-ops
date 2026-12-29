@@ -16,6 +16,8 @@ This removes:
   - inside a card that is not running and has had no board event for CACHE_DAYS (default 2): the Flutter/Dart build
     output (`build/` and `.dart_tool/` directories, rebuilt by the next build) inside its git checkouts, nested app
     folders too, when git ignores the directory and tracks nothing in it. Nothing else in the checkout is touched;
+  - inside any card that is not running: Android emulator disks (`*.avd`) untouched for RUN_DAYS, about 1.5 GB each and
+    made anew by the next test (29 Dec: five in three parked cards);
   - in /tmp and ~/work/tmp: directories this user owns that nothing touched for TMP_DAYS (default 3) / WORK_TMP_DAYS (default 2), except system, tmux, Claude and
     Hermes folders;
   - in ~/work/<project>/ and ~/work/<project>/*-worktrees/: dated git worktrees (a `.git` file, a date in the name)
@@ -31,7 +33,8 @@ not in config-history or backups; ~/.hermes/kanban.db.bak*) older than BAK_DAYS 
 than RUNLOG_DAYS (default 14), and Docker build cache older than 3 days plus dangling images (tagged images stay). Since 26 Dec it also trims the Dart
 analyzer's cache (~/.dartServer/.analysis-driver, rebuilt on demand): entries neither read nor written for DART_DAYS
 (default 7). Once a night (the run before 06:00) it deletes local branches of the checkouts in ~/work whose GitHub PR is
-merged: only when that PR holds every commit of the branch, no worktree uses it and no open PR has its name. Each one is
+merged: only when that PR holds every commit of the branch, no worktree uses it and no open PR has its name. A worktree in
+a `*-worktrees/` folder untouched for TREE_DAYS (default 3) goes first when git finds no uncommitted file in it. Each branch is
 noted with its commit in ~/.local/state/branches-removed.log (`git branch NAME COMMIT` brings it back: the
 checkout is set to never prune old commits, which clones that borrow its objects need too).
 Prints one summary line when it freed space; `--dry-run` lists what it
@@ -64,6 +67,7 @@ RUN_MIN_MB = float(os.environ.get("WORKSPACE_RUN_MIN_MB", 100))
 TMP_DAYS = float(os.environ.get("WORKSPACE_TMP_DAYS", 3))
 WORK_TMP_DAYS = float(os.environ.get("WORKSPACE_WORK_TMP_DAYS", 2))  # ~/work/tmp: agent scratch since 1 Dec
 WORK_DAYS = float(os.environ.get("WORKSPACE_WORK_DAYS", 7))
+TREE_DAYS = float(os.environ.get("WORKSPACE_TREE_DAYS", 3))
 GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
 DOCKER_DAYS = float(os.environ.get("WORKSPACE_DOCKER_DAYS", 2))
 BAK_DAYS = float(os.environ.get("WORKSPACE_BAK_DAYS", 7))
@@ -222,6 +226,9 @@ def plan(conn, ws, now, cwds=frozenset()):
         for when, q in runs[KEEP_RUNS:]:
             if now - when > RUN_DAYS * 86400 and disposable(q):
                 out.append((q, f"per-run copy, untouched {int((now - when) / 86400)} days"))
+        gone = tuple(q + os.sep for q, _ in out)
+        out += [(q, "emulator disk") for n in range(5) for q in glob.glob(f"{p}/{'*/' * n}*.avd") if os.path.isdir(q)
+                and not os.path.islink(q) and not q.startswith(gone) and now - newest(q) > RUN_DAYS * 86400]
         if now - float(last) > CACHE_DAYS * 86400:
             gone = tuple(q + os.sep for q, _ in out)
             out += [(c, f"build output, card idle {int((now - float(last)) / 86400)} days")
@@ -389,16 +396,24 @@ def merged_prs(repo):
     return merged, opened
 
 
+def idle_tree(tree):
+    """A worktree in a *-worktrees/ folder that nothing touched for TREE_DAYS and no process works in."""
+    return bool(re.search(r"-worktrees/[^/]+$", tree) and os.path.isdir(tree) and not busy(tree, live_cwds())
+                and time.time() - newest(tree) > TREE_DAYS * 86400)
+
+
 def plan_branches(repo, prs=merged_prs):
-    """[(branch, commit)] of local branches with nothing left to keep: a merged PR of that name holds all their commits."""
+    """[(branch, commit, worktree or "")] of local branches with nothing left to keep: a merged PR of that name holds all
+    their commits."""
     refs = _git(repo, "for-each-ref", "refs/heads", "--format=%(refname:short)%09%(objectname)%09%(worktreepath)").stdout
     main = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").stdout.strip().partition("/")[2]
-    free = [(n, c) for n, c, tree in (l.split("\t") for l in refs.splitlines()) if not tree and n not in ("main", "master", main)]
+    free = [(n, c, tree) for n, c, tree in (l.split("\t") for l in refs.splitlines())
+            if n not in ("main", "master", main) and (not tree or idle_tree(tree))]
     found = prs(repo) if free else None
     if not found:
         return []
     merged, opened = found
-    return [(n, c) for n, c in free if n not in opened and any(
+    return [(n, c, tree) for n, c, tree in free if n not in opened and any(
         c == head or _git(repo, "merge-base", "--is-ancestor", c, head).returncode == 0 for head in merged.get(n, []))]
 
 
@@ -407,9 +422,11 @@ def clean_branches(repo, log, dry=False, prs=merged_prs):
     # shared clones (.git/objects/info/alternates) read this checkout's objects: gc must not drop the branches' commits
     if found and not dry and _git(repo, "config", "gc.pruneExpire", "never").returncode:
         return 0
-    for name, commit in found:
+    for name, commit, tree in found:
         if dry:
-            print(f"would delete branch {name} ({commit[:9]}) in {repo.replace(H, '~')}")
+            print(f"would delete branch {name} ({commit[:9]}) in {repo.replace(H, '~')}" + (f" and its worktree {tree.replace(H, '~')}" if tree else ""))
+            continue
+        if tree and _git(repo, "worktree", "remove", tree).returncode:   # no --force: git keeps one with uncommitted files
             continue
         with open(log, "a") as f:   # first, so a deleted branch always has its commit on record
             f.write(f"{time.strftime('%F %T')}\t{repo}\t{name}\t{commit}\n")
@@ -562,12 +579,21 @@ def selftest_branches():
         _git(r, "checkout", "-q", "main")
         _git(r, "worktree", "add", "-q", f"{d}/tree", "used")
         prs = lambda repo: ({n: [head] for n in ("done", "behind", "open", "used", "extra", "main")}, {"open"})
-        assert sorted(plan_branches(r, prs)) == [("behind", base), ("done", head)], plan_branches(r, prs)
+        assert sorted(plan_branches(r, prs)) == [("behind", base, ""), ("done", head, "")], plan_branches(r, prs)
         assert plan_branches(r, lambda repo: None) == []          # GitHub unreadable: delete nothing
         assert clean_branches(r, log, prs=prs) == 2 and head in open(log).read()
         left = _git(r, "for-each-ref", "refs/heads", "--format=%(refname:short)").stdout.split()
         assert _git(r, "config", "gc.pruneExpire").stdout.strip() == "never"
         assert left == ["extra", "main", "open", "unknown", "used"], left
+        trees = [f"{d}/r-worktrees/{n}" for n in ("idle", "edited", "fresh")]
+        for t in trees:
+            _git(r, "worktree", "add", "-q", "-b", os.path.basename(t), t, head)
+        open(f"{trees[1]}/note", "w").close()                     # not committed: git refuses to remove it
+        for t in trees[:2]:
+            for f in [t] + glob.glob(f"{t}/*") + [f"{t}/.git"]:
+                os.utime(f, (1, 1))
+        assert clean_branches(r, log, prs=lambda repo: ({n: [head] for n in ("idle", "edited", "fresh")}, set())) == 1
+        assert [os.path.isdir(t) for t in trees] == [False, True, True]
 
 
 def free_bytes():
