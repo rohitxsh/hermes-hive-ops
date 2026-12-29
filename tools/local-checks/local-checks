@@ -18,6 +18,8 @@ Exit 0: every step passed on the head and base named in the comment. Exit 1: a s
 `uses:` steps (checkout, tool setup, artifact upload) are not run; the comment names the setup versions asked for beside
 the ones used. ~/agents/local-checks.json may hold, per repository, "env" ({step name: extra variables}) and "skip" ({step name: reason}):
   {"acme/app": {"env": {"Database checks": {"ISOLATED": "1"}}, "skip": {"Stop local stack": "the isolated run removes its own"}}}
+"long" lists the workflows that take over 5 minutes; when it is set and none of them applies, the run goes ahead of the
+long ones in the queue (heavy-slot --quick).
 """
 import argparse
 import base64
@@ -170,8 +172,12 @@ def hosted_jobs(repo, sha):
     for r in api(f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100")["workflow_runs"]:
         if r["workflow_id"] not in runs or r["id"] > runs[r["workflow_id"]]["id"]:
             runs[r["workflow_id"]] = r          # the newest run of each workflow
-    return [dict(j, run=r["id"]) for r in runs.values()
+    return [dict(j, run=r["id"], workflow=r["name"]) for r in runs.values()
             for j in api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"]]
+
+
+def is_quick(cfg, jobs):
+    return "long" in cfg and not {j["workflow"] for j in jobs if j["conclusion"] != "skipped"} & set(cfg["long"])
 
 
 def why_not_local(repo, sha):
@@ -331,19 +337,20 @@ def main(a):
         print("local-checks: refused: the PR is a draft; mark it ready first, as its checks need", file=sys.stderr)
         return 3
     sha, short = pr["headRefOid"], pr["headRefOid"][:8]
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            cfg = json.load(fh).get(a.repo, {})
+    except FileNotFoundError:
+        cfg = {}
     if not a.in_slot:
         reason = why_not_local(a.repo, sha)
         if reason:
             print(f"local-checks: refused: {reason}", file=sys.stderr)
             return 3
         if not a.dry_run:      # "supabase" in the command makes heavy-slot keep it apart from other database runs
-            os.execvp("heavy-slot", ["heavy-slot", "--max-run", "7200", "--", sys.executable, os.path.realpath(__file__),
-                                     str(a.pr), "--repo", a.repo, "--in-slot", "--note", "supabase"])
-    try:
-        with open(CONFIG, encoding="utf-8") as fh:
-            cfg = json.load(fh).get(a.repo, {})
-    except FileNotFoundError:
-        cfg = {}
+            how = ["--quick"] if is_quick(cfg, hosted_jobs(a.repo, sha)) else ["--max-run", "7200"]
+            os.execvp("heavy-slot", ["heavy-slot", *how, "--", sys.executable, os.path.realpath(__file__),
+                                     str(a.pr), "--repo", a.repo, "--in-slot", *([] if how == ["--quick"] else ["--note", "supabase"])])
     os.makedirs(WORK, exist_ok=True)
     top = tempfile.mkdtemp(prefix=f"{a.repo.split('/')[1]}-{a.pr}-{short}-", dir=WORK)
     root = os.path.join(top, a.repo.split("/")[1])
@@ -414,6 +421,8 @@ def selftest():
     assert hosted_state([job("failure", ()), job("skipped", ())]) == "refused"
     assert hosted_state([job("failure", ()), job("failure")]) == "failed" and hosted_state([job("success")]) == "ran"
     assert hosted_state([job(None, (), "queued"), job("failure", ())]) == "running" and hosted_state([job("skipped", ())]) == "none"
+    some = [{"workflow": "docs", "conclusion": "failure"}, {"workflow": "db", "conclusion": "skipped"}]
+    assert is_quick({"long": ["db"]}, some) and not is_quick({"long": ["docs"]}, some) and not is_quick({}, some)
     assert "[hidden]" in clean("key eyJhbGciOiJI.eyJpc3Mi.abc") and "ghp_" not in clean("ghp_abcdefghijkl")
     assert NO_CONNECTION.search("fatal: Failed to connect to github.com port 443 after 4 ms: Could not connect to server")
     assert NO_CONNECTION.search('Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout') and not NO_CONNECTION.search("HTTP 422")
