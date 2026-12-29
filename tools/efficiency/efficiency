@@ -93,10 +93,11 @@ def collect(days, only):
                 for x in json.loads(tc):
                     f = x.get("function") or {}
                     if f.get("name") == "skill_view":
-                        s = (json.loads(f.get("arguments") or "{}") or {}).get("name", "?")
+                        a = json.loads(f.get("arguments") or "{}") or {}
+                        s, part = a.get("name", "?"), a.get("file_path")   # another file of the skill is not a reload
                         skills[s] += 1
-                        seen[(sid, s)] += 1
-                        if seen[(sid, s)] > 1:
+                        seen[(sid, s, part)] += 1
+                        if seen[(sid, s, part)] > 1:
                             reloads[s] += 1
             except ValueError:
                 pass

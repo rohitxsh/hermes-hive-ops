@@ -116,6 +116,36 @@ class CheckWakes(unittest.TestCase):
             NS['pr_resume']()
         self.since += 60  # same task re-parks; watcher state round-trips through JSON
 
+    def test_explicit_primary_run_ignores_unnamed_failure_until_primary_finishes(self):
+        folder = self.home / '.local/state/claude-runs'
+        folder.mkdir(parents=True)
+        primary = folder / 'outcome-r13.status'
+        primary.write_text('RUNNING')
+        side = folder / 'auxiliary-probe.status'
+        side.write_text('DONE 1')
+        os.utime(side, (self.since + 1, self.since + 1))
+        (folder / 'auxiliary-probe.spec').write_text(json.dumps({'cwd': '/scratch/workspaces/target'}))
+        self.reason = 'Waiting for ~/.local/state/claude-runs/outcome-r13.status to finish the whole outcome.'
+        self.tick()
+        self.assertEqual(self.attempts, [])
+        primary.write_text('DONE 1')
+        os.utime(primary, (self.since + 1, self.since + 1))
+        self.tick()
+        self.assertEqual(len(self.attempts), 1)
+        self.assertIn('outcome-r13 (DONE)', self.attempts[0])
+
+    def test_unnamed_failure_still_wakes_without_an_explicit_primary_run(self):
+        folder = self.home / '.local/state/claude-runs'
+        folder.mkdir(parents=True)
+        side = folder / 'release-check.status'
+        side.write_text('DONE 1')
+        os.utime(side, (self.since + 1, self.since + 1))
+        (folder / 'release-check.spec').write_text(json.dumps({'cwd': '/scratch/workspaces/target'}))
+        self.reason = 'Waiting for the independent QA and hosted results.'
+        self.tick()
+        self.assertEqual(len(self.attempts), 1)
+        self.assertIn('release-check (failed, exit 1)', self.attempts[0])
+
     def test_explicit_automatic_actions_check_wait_wakes_after_both_runs_finish(self):
         self.reason = ('Waiting for the automatic GitHub Actions checks for PR #49: '
                        'Flutter 123456789 and secret scan 123456790. On hosted completion verify runner time.')

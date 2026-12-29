@@ -5,6 +5,10 @@ a minor version adds tools, patches or rules; a patch version only fixes them.
 
 ## Unreleased
 
+- `attention`: "waiting for Acme #48" is an issue, not a person; a card that names the coding run it waits for is no longer woken early by an unrelated failed run.
+- Self-check: every local Supabase test stack is checked for being forgotten, and one used by a running card is left out for up to 12 hours.
+- `kanban-timed-park-apply.py`: also replaces a timed park when an operator re-parked the card with a new reason but the same timer.
+- `attention`: "waiting for Android", "Google", "Chrome" or a month is no longer taken for a person's name. `efficiency` counts a skill as reloaded only when the same file is read again.
 - `workspace-clean` also removes Android emulator disks that nothing used for two days in parked cards, and worktrees in `*-worktrees/` folders whose pull request is merged and that have no uncommitted files.
 - The self-check reports outdated plugins on Saturdays only. Plugin versions move almost daily, and every report cost an agent run.
 - `private-docs-sync --link` works for PDFs and other binary files, and no longer links an outdated version.

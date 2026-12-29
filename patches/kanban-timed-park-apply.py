@@ -30,22 +30,38 @@ NEW_FN='''def replace_timed_park_with_event(
             "SELECT scheduled_until FROM tasks WHERE id=? AND status='scheduled' AND current_run_id IS NULL "
             "AND claim_lock IS NULL AND claim_expires IS NULL AND worker_pid IS NULL", (task_id,),
         ).fetchone()
-        latest = conn.execute(
-            "SELECT id,kind,payload FROM task_events WHERE task_id=? "
-            "AND kind IN ('scheduled','blocked','block_loop_detected','unblocked') ORDER BY id DESC LIMIT 1",
+        parks = conn.execute(
+            "SELECT id,kind,payload,run_id FROM task_events WHERE task_id=? "
+            "AND kind IN ('scheduled','blocked','block_loop_detected','unblocked') ORDER BY id DESC LIMIT 2",
             (task_id,),
-        ).fetchone()
+        ).fetchall()
+        latest = parks[0] if parks else None
         newest_comment = conn.execute("SELECT coalesce(max(id),0) FROM task_comments WHERE task_id=?", (task_id,)).fetchone()[0]
         now = int(time.time())
         if (row is None or row[0] is None or row[0] <= now or latest is None or latest[0] != event_id
                 or latest[1] != "scheduled" or newest_comment != comment_id):
             return False
-        old = json.loads(latest[2] or "{}").get("reason")
+        payload = json.loads(latest[2] or "{}")
+        original = latest
+        old = payload.get("reason")
         if not isinstance(old, str) or parse_scheduled_marker(old)[1] != row[0]:
-            return False  # refuse implicit/mismatched timer bindings
+            # A reason-only operator re-park did not change the persisted timer.
+            if (latest[3] is not None or set(payload) != {"reason"} or not isinstance(old, str)
+                    or not old.strip() or parse_scheduled_marker(old)[0] is not None or len(parks) != 2
+                    or parks[1][1] != "scheduled"):
+                return False
+            original = parks[1]
+            prior = json.loads(original[2] or "{}")
+            prior_reason = prior.get("reason")
+            if (prior.get("scheduled_until") != row[0] or not isinstance(prior_reason, str)
+                    or parse_scheduled_marker(prior_reason)[1] != row[0]):
+                return False
         conn.execute("UPDATE tasks SET scheduled_until=NULL WHERE id=?", (task_id,))
         _kb.add_comment(conn, task_id, author, f"SCHEDULED: {reason}")
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, "replaces_park_event": event_id})
+        audit = {"reason": reason, "replaces_park_event": event_id}
+        if original[0] != event_id:
+            audit["replaces_timer_event"] = original[0]
+        _kb._append_event(conn, task_id, "scheduled", audit)
         return True
 
 

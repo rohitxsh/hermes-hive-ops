@@ -214,9 +214,15 @@ if [ -s "$HOME/agents/pr-owners" ] && command -v gh >/dev/null; then
   done < "$HOME/agents/pr-owners"
   [ -n "$op" ] && p+=("approved, mergeable PRs idle 12 h+ with no open card:$op (create a card for the merging role, or merge if it is release-gating)")
 fi
-# a local Supabase test stack left running holds about 1 GB and blocks the next run (local-supabase: one per VM)
-c=$(docker ps --filter name=supabase_db_ --format "{{.CreatedAt}}" 2>/dev/null | head -1 | cut -d" " -f1,2)
-[ -z "$c" ] || [ $(( ($(date +%s) - $(date -d "$c" +%s)) / 3600 )) -lt 3 ] || p+=("a local Supabase stack has been running for over 3 h (forgotten?): local-supabase stop <its repo dir>")
+# a local Supabase test stack left running holds about 1 GB and blocks the next test run (one per VM)
+# every stack is checked, not only the newest; one whose folder names a card (t_xxxxxxxx) that is running now is in use, up to 12 h
+while IFS='|' read -r c w; do
+  [ -n "$c" ] || continue
+  h=$(( ($(date +%s) - $(date -d "$(cut -d" " -f1,2 <<<"$c")" +%s)) / 3600 )); [ "$h" -ge 3 ] || continue
+  t=$(grep -oE 't_[0-9a-f]{8}' <<<"$w" | head -1)
+  [ -n "$t" ] && [ "$h" -lt 12 ] && [ "$(sqlite3 -readonly "$HOME/.hermes/kanban.db" "select status from tasks where id='$t'" 2>/dev/null)" = running ] && continue
+  p+=("a local Supabase stack running for over 3 h (forgotten?): local-supabase stop <its repo dir>, or docker ps to find it"); break
+done < <(docker ps --filter name=supabase_db_ --format '{{.CreatedAt}}|{{.Label "com.supabase.cli.workdir"}}' 2>/dev/null)
 # A plugin copy with a LOCAL-EDITS note keeps its own version; "keeps: <text>" lines are checked (17 and 24 Dec: a deploy overwrote one).
 for f in "$HOME"/.hermes/profiles/*/plugins/*/LOCAL-EDITS; do [ -f "$f" ] || continue; while IFS= read -r t; do grep -qF -- "$t" "${f%/*}/__init__.py" || p+=("local edit lost in ${f%/*}/__init__.py ('$t'): restore it from the nightly backup"); done < <(sed -n 's/^keeps: //p' "$f"); done
 # shared SOUL rules (ops-core): a SOUL rebuilt or edited by hand drops or changes the managed block
