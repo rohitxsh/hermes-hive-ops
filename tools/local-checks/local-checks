@@ -330,12 +330,15 @@ def versions(jobs):
 
 
 def main(a):
-    pr = json.loads(out("gh", "pr", "view", str(a.pr), "--repo", a.repo, "--json", "state,isDraft,headRefOid,baseRefName,number"))
+    pr = json.loads(out("gh", "pr", "view", str(a.pr), "--repo", a.repo, "--json", "state,isDraft,headRefOid,baseRefName,mergeable"))
     if pr["state"] != "OPEN":
         sys.exit("local-checks: the PR isn't open")
     if pr["isDraft"]:
         print("local-checks: refused: the PR is a draft; mark it ready first, as its checks need", file=sys.stderr)
         return 3
+    if pr["mergeable"] == "CONFLICTING":       # before queueing; the merge below catches what GitHub doesn't know yet
+        print(f"local-checks: the PR conflicts with {pr['baseRefName']}: merge it in first", file=sys.stderr)
+        return 1
     sha, short = pr["headRefOid"], pr["headRefOid"][:8]
     try:
         with open(CONFIG, encoding="utf-8") as fh:
