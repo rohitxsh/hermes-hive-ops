@@ -4,7 +4,7 @@
 
 [![checks](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml/badge.svg)](https://github.com/rohitxsh/hermes-hive-ops/actions/workflows/checks.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Hermes Agent v1.1.0](https://img.shields.io/badge/Hermes%20Agent-v1.1.0-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
+[![Hermes Agent v1.1.2](https://img.shields.io/badge/Hermes%20Agent-v1.1.2-6f42c1.svg)](https://github.com/NousResearch/hermes-agent)
 
 **An opinionated operations kit for [Hermes Agent](https://github.com/NousResearch/hermes-agent).** It turns a vanilla
 Hermes install into an always-on team of agents on a small Linux VM: several profiles behind one gateway (Discord),
@@ -12,11 +12,11 @@ Kanban that repairs its own stuck cards, shared agent rules kept in one place (t
 maintenance, safer approvals, memory that learns, and fixes for problems hit in daily use.
 It is one way of running Hermes, not the only one, and it is not affiliated with Nous Research.
 
-**Status.** Runs every day on the machines with about 25 profiles. Tested on Hermes Agent **v1.1.0** and Ubuntu 26.04.
+**Status.** Runs every day on the machines with about 25 profiles. Tested on Hermes Agent **v1.1.2** and Ubuntu 26.04.
 Patches target that release: after a Hermes update, each patch's `--check` and the daily self-check tell you which
 still apply. Take the parts you need; nothing here depends on running all of it.
 
-**Requirements.** Linux with systemd; Hermes Agent v1.1.0 installed in `~/.hermes`; Python 3.12+ and git;
+**Requirements.** Linux with systemd; Hermes Agent v1.1.2 installed in `~/.hermes`; Python 3.12+ and git;
 `sudo` for the optional services and for sealing secrets with `systemd-creds`. Discord is the chat surface the gateway
 patches and rules assume; the Kanban, quota and maintenance tools work without it.
 
@@ -63,8 +63,8 @@ vanilla Hermes and checks patches, tools, jobs and the self-check, without touch
   its `.env`, and list web-only chat profiles in `LOCKED_PROFILES` before running the config step. See
   `docs/new-profile.md`, and [docs/discord.md](docs/discord.md) for the bot and the server.
 - **Sign-ins.** Model providers, Claude Code, Codex and gh are signed in by you.
-- **Voice.** Discord voice playback needs the Opus codec, a system package: `sudo apt-get install libopus0`. For Talk in
-  Discord voice, list who may run mutating tools by voice in each profile's `.env`: `TALK_DISCORD_OPERATOR_USER_IDS=<ids>`.
+- **Voice.** Discord voice playback needs the Opus codec, a system package: `sudo apt-get install libopus0`. How to call an
+  agent: [docs/discord.md](docs/discord.md#6-talking-to-an-agent-in-a-voice-channel).
 - **Optional services:** SearXNG (set `SEARXNG_URL` per profile), Camofox, Vaultwarden, the web UIs; see
   `setup/services/` and `setup/third-party/install.sh`.
 
@@ -147,7 +147,7 @@ Hermes v1.0.0 changed the code behind `smart-unattended` (unattended runs now sc
 | `quiet-recall-status-apply.py` | The memory recall line ("🧠 Holographic — recalled 2 memories") and the transcript-reload notice stay out of Discord and other chats (the CLI keeps them), like the compaction notices Hermes already filters there. Pair it with `display.platforms.discord.suppress_warning_notifications: true` so chats get only real agent messages | none yet |
 | `quiet-plugin-loggers-apply.py` | `hermes_cli.plugins` and `hermes_cli.plugin_capabilities` join the loggers pinned at WARNING, so plugin discovery in every per-minute script job no longer fills `agent.log` with INFO lines (about 95% of it) and real lines stay for days instead of hours. Running processes pick it up at their next start. `--check`, `--test` | none yet |
 | `guardian-filter-retry-apply.py` (+ test) | When a provider's content filter blanks the smart-approval guardian's one-word verdict, the profile's first fallback provider is asked once instead of escalating (an escalation in an unattended run is a refusal). Pair it with `auxiliary.approval.fallback_chain` set to that same provider, so a provider outage doesn't escalate everything either | PR #154357 (open) |
-| `smart-unattended-apply.py` (+ `.patch`, test) | Smart approvals also for unattended runs (cron, Kanban): flagged commands and whole `execute_code` / `browser_exec` scripts. Needs Hermes v1.0.8 or later. `--check` | PRs #98873 (cron), #135169 (verdict parsing) |
+| `smart-unattended-apply.py` (+ `.patch`, test) | Smart approvals also for unattended runs (cron, Kanban): flagged commands and whole `execute_code` / `browser_exec` scripts. Needs Hermes v1.1.2; reading the verdict is Hermes's own code since then. `--check` | PR #98873 (cron) |
 | `discord-slash-auth-late-dependency.patch`, `team-notification-here.patch` | Slash-command auth with a late dependency; opt-in team `@here` notifications that keep person tags (`<@id>`) live, a leading `@nohere` posts without `@here` (used by `approval-notify` with `APPROVAL_PING=team`), and a leading `@silent` sends a post without a push or sound (keep text on the same line, e.g. `@silent **Report**`: cron reads a lone `@silent` line as `[SILENT]` and posts nothing) (`git apply`; made against v0.22.6) | PR #146972; `@silent`: issue #148594 |
 
 Drop a patch once its upstream fix is in the Hermes release you run (each patch's `--check` then reports the anchor missing, and the health check flags it).
@@ -253,8 +253,7 @@ official skills and the review/search tools through `setup/third-party/cli-skill
 Anthropic's [data-visualization](https://github.com/anthropics/knowledge-work-plugins) @ 2574e29 and
 [frontend-design](https://github.com/anthropics/claude-plugins-official),
 camofox-browser 1.18.1, markitdown 0.1.9, Hermes's `edge-tts` and `stt-whisper` extras (local Whisper `small`),
-the catalog plugins `hermes-talk` 0.22.1 (realtime voice on the ChatGPT subscription; non-default profile copies keep
-their `pyproject.toml` aside, or the shared venv refuses a second `hermes-talk` package) and `memory-wiki`,
+the catalog plugin `memory-wiki`,
 [Agent Reach](https://github.com/Panniantong/Agent-Reach) 1.6.1 (release wheel, sha256 pinned, uv-managed Python),
 hub skills by role: Hermes's official `ast-grep` and Android's [agp-9-upgrade](https://github.com/android/skills) for
 `*-dev`, Microsoft's [playwright-cli](https://github.com/microsoft/playwright-cli) for `*-qa` and `*-design` (runs on

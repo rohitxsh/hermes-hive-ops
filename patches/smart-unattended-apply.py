@@ -95,10 +95,4 @@ changed.append(sub("approval/gate.py",
             denial = next((ctx for ctx in contexts if ctx.mode() == "smart"), None)
         if denial is not None:
             message = deny_messages[denial.name]'''))
-# Claude as guardian sometimes explains before the verdict ("Read-only, routine.\n\nAPPROVE"); an exact-match parse
-# turned that into "escalate", which unattended runs refuse. Read the verdict from the last line instead.
-changed.append(sub("approval/smart.py",
-    '        return _VERDICTS.get(answer, "escalate")',
-    f'        # {MARK}: the verdict is the last line (Claude sometimes explains first)' + NL +
-    '        return _VERDICTS.get(answer.splitlines()[-1].strip(" .*`!"), "escalate")'))
 print("present" if CHECK else "patched" if any(changed) else "already patched", changed)

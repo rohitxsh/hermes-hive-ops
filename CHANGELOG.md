@@ -1,10 +1,15 @@
 # Changelog
 
 Notable changes. The full history is in the git log. Versions follow [semantic versioning](https://semver.org/):
-a minor version adds tools, patches or rules; a patch version only fixes them.
+a major version widens what the kit is for or needs a manual step from you, a minor version adds tools, patches or rules, and a
+patch version only fixes them.
 
 ## Unreleased
 
+## 3.0.0 — 2026-12-30
+
+- `docs/discord.md` explains how to talk to an agent in a voice channel (Hermes's own `/voice join`) and lists the bot permissions it needs. The kit no longer installs or enables the `hermes-talk` plugin; an installed copy stays as it is.
+- Tested on Hermes Agent v1.1.2, which the patches now require. `smart-unattended-apply.py` no longer changes how the approval guardian's answer is read: Hermes does that itself since v1.1.2, more strictly (an approval with a condition is not an approval). `guardian-filter-retry-apply.py` uses the same reader.
 - `board-sync`: a short loss of the connection to GitHub is retried instead of failing the run.
 - `attention`: "waiting for Acme #48" is an issue, not a person; a card that names the coding run it waits for is no longer woken early by an unrelated failed run.
 - Self-check: every local Supabase test stack is checked for being forgotten, and one used by a running card is left out for up to 12 hours.

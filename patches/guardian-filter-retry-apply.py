@@ -30,7 +30,7 @@ NEW = f'''            # {MARK}: a provider's content filter is not a verdict; as
                         )
                         answer = (response.choices[0].message.content or "").strip().upper()
                         if answer:
-                            return _VERDICTS.get(answer.splitlines()[-1].strip(" .*`!"), "escalate")
+                            return _VERDICTS.get(_verdict_word(answer) or "", "escalate")  # Hermes's own reader
                 except Exception as e:
                     logger.warning("Smart approvals: fallback guardian failed (%s: %s)", type(e).__name__, e)
             logger.warning("Smart approvals: guardian returned an empty answer "

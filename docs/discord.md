@@ -30,11 +30,11 @@ General (everything else: people talking to people, no agents)
    `read -rsp 'token: ' T && printf %s "$T" | sudo systemd-creds encrypt --name=discord_bot_token - /etc/credstore.encrypted/discord_bot_token; unset T`.
    The gateway service and the feeds below read this one credential. Don't put it in an `.env` file as well.
 4. Invite it with the scopes `bot` and `applications.commands` and these permissions: View Channels, Send Messages, Create
-   Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions. Add Manage Channels
-   only while `inbox setup` creates the forum (or create the forum yourself).
+   Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions, and for voice channels also
+   Connect, Speak and Use Voice Activity. Add Manage Channels only while `inbox setup` creates the forum (or create the forum yourself).
 
 Never give it Administrator. Hermes's own [Discord guide](https://hermesagent.com/docs/user-guide/messaging/discord) has the
-screens and the voice permissions.
+screens.
 
 ## 2. Channels and access
 
@@ -155,6 +155,25 @@ The shared rules already tell agents most of this (`28-messages.md`), and `disco
 - Tag only the person who must act. The whole server is only for news everyone needs now.
 - To talk to a person in an agent's channel, start the message with their name tag: the agent then stays out of it.
 - `quota`, `pause` and `resume` are answered without a model. `pause` in a team channel stops that team's background work.
+
+## 6. Talking to an agent in a voice channel
+
+Built into Hermes, no plugin needed. Speech is recognised on your own machine; the spoken reply uses Microsoft's free Edge
+voices, so the reply text is sent to Microsoft.
+
+1. Join a voice channel yourself.
+2. In the text channel (or thread) of the agent you want, send `/voice join`. That channel decides which agent answers, and
+   the call continues its conversation.
+3. Speak, then pause for about 1.5 seconds. What you said and the reply also appear in the text channel.
+4. `/voice leave` ends the call. The bot also leaves by itself after 5 quiet minutes
+   (`discord.voice_channel_inactivity_timeout_seconds`).
+
+- One bot can be in one voice channel per server, so only one agent per server is on a call. `/voice join` in another
+  agent's channel moves the call to that agent.
+- Only people who may use the bot are heard. If `group_user_allowed_commands` limits slash commands, only admins can start
+  a call unless `voice` is on that list.
+- The machine needs `libopus0`, and Hermes needs the `edge-tts` and `stt-whisper` extras (`setup/install.sh --steps
+  third-party` installs both extras). Without them the bot joins but stays silent.
 
 ## Troubleshooting
 

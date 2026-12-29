@@ -82,8 +82,8 @@ bash ~/.hermes/scripts/agent-health.sh                                       # m
    separately (`tar | tar` through a host that can reach both if the VMs are isolated from each other).
 3. Kanban: `hermes kanban boards export <slug>` on the old machine, `hermes kanban boards import <archive> --as <slug>` here
    (card ids are kept); point scripts and SOULs at `--board <slug>`.
-4. Keep only the profiles' own cron jobs (the machine's admin jobs already cover them); move a copied
-   `plugins/hermes-talk/pyproject.toml` aside (only the default profile keeps it); sync ops-core into the copied plugins.
+4. Keep only the profiles' own cron jobs (the machine's admin jobs already cover them); if you use the
+   `hermes-talk` plugin, move a copied `plugins/hermes-talk/pyproject.toml` aside (only the default profile keeps it); sync ops-core into the copied plugins.
 5. Credentials: the owner re-seals them on the new machine (`systemd-creds decrypt` there piped into `systemd-creds encrypt`
    here, never printed), then enables any timers that use them.
 6. Routes, free-response channels and `kanban.dispatch_profiles` in the main config; a short "where you run now" section at
