@@ -629,9 +629,9 @@ class CheckWakes(unittest.TestCase):
     def test_handoff_events_mark_the_card_that_carries_the_pr(self):
         import sqlite3
         db = sqlite3.connect(self.home / '.hermes/kanban.db')
-        db.executescript("create table tasks(id, status); create table task_events(task_id, kind, payload);"
+        db.executescript("create table tasks(id, status, assignee); create table task_events(task_id, kind, payload);"
                          "create table task_comments(task_id, author, body);"
-                         "insert into tasks values ('impl', 'scheduled'), ('dep', 'scheduled'), ('qa', 'done');")
+                         "insert into tasks values ('impl', 'scheduled', 'dev'), ('dep', 'scheduled', 'dev'), ('qa', 'done', 'qa');")
         db.execute("insert into task_events values ('impl', 'review_requested', ?)",
                    (json.dumps({'summary': 'PR #49 ready at aaaaaaaa', 'implementer': 'dev'}),))
         db.execute("insert into task_events values ('dep', 'blocked', ?)", (json.dumps({'reason': 'needs PR #49 first'}),))
@@ -647,6 +647,14 @@ class CheckWakes(unittest.TestCase):
         self.assertFalse(G['owns_pr'](conn, 'dep', 'dev', REPO, '49', REPO))
         G['HANDOFFS'].clear()
         self.assertEqual(G['handoff_cards'](conn, 'other/repo', '49', REPO), {})   # "PR #N" means the default repo
+        G['HANDOFFS'].clear()
+        # ... or the card's own project's: a second project on the board has its own PR #49
+        with patch.dict(G, load=lambda n, d: {'waiting_issue_repos': {'dev': 'other/repo'}} if n == 'config.json' else d):
+            self.assertEqual(G['card_repo']('dev', REPO), 'other/repo')
+            self.assertEqual(G['card_repo']('trial-dev', REPO), REPO)
+            self.assertEqual(G['handoff_cards'](conn, 'other/repo', '49', REPO), {'impl': 'scheduled'})
+            G['HANDOFFS'].clear()
+            self.assertEqual(G['handoff_cards'](conn, REPO, '49', REPO), {})
 
     def test_approval_during_pending_checks_waits_for_them_then_wakes_once(self):
         # 5 Dec: approval wakes while checks ran re-parked on "Waiting for the automatic GitHub Actions checks"

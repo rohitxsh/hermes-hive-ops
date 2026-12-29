@@ -437,6 +437,15 @@ PR_SLUG = re.compile(r"(?<![\w/.-])([\w.-]+/[\w.-]+)#(\d+)\b")   # "owner/repo#N
 APPROVE_WORDS = re.compile(r"^\s*(approved?|lgtm|looks good|ship it)\b", re.I)
 
 
+def card_repo(who, default):
+    """The repository "PR #N" means on this profile's cards: its project's own (config waiting_issue_repos), else
+    default_repo (29 Dec: a second project's card slept two days past its merges, looked up in the first one's repo)."""
+    for profile, slug in load("config.json", {}).get("waiting_issue_repos", {}).items():
+        if in_scope(profile, who or ""):
+            return slug
+    return default
+
+
 def pr_refs(text, reason, repo):
     """PRs a waiting card names: full PR URLs anywhere, plus "PR #N" in its park/block reason when config sets
     default_repo. Agents write "PR #N": a PR URL in the assignee's own comment makes Hermes hold the card for 24 h."""
@@ -882,22 +891,23 @@ def handoff_cards(conn, slug, num, repo=""):
     not URLs, so these events are where the card that carries a PR records it. Cached per pr-resume run."""
     key = f"{slug}#{num}"
     if key not in HANDOFFS:
-        name = re.compile(rf"(?:github\.com/{re.escape(slug)}/pull/{num}|(?<![\w.-]){re.escape(slug)}#{num}"
-                          + (rf"|\bPR\s*#{num}" if repo and slug.lower() == repo.lower() else "") + r")(?!\d)", re.I)
+        name = re.compile(rf"(?:github\.com/{re.escape(slug)}/pull/{num}|(?<![\w.-]){re.escape(slug)}#{num})(?!\d)", re.I)
+        bare = re.compile(rf"\bPR\s*#{num}(?!\d)", re.I)
         try:
-            rows = conn.execute("select e.task_id, t.status, e.kind, e.payload from task_events e join tasks t on t.id = "
+            rows = conn.execute("select e.task_id, t.status, e.kind, e.payload, t.assignee from task_events e join tasks t on t.id = "
                                 "e.task_id where t.status not in ('done', 'archived') and e.kind in ('review_requested', "
                                 "'changes_requested', 'blocked') and e.payload like ?", (f"%{num}%",)).fetchall()
         except sqlite3.Error:
             rows = []
         found = {}
-        for tid, status, kind, payload in rows:
+        for tid, status, kind, payload, who in rows:
             try:
                 p = json.loads(payload or "{}") or {}
             except ValueError:
                 continue
             text = " ".join(str(v) for v in p.values()) if isinstance(p, dict) else ""
-            if name.search(text) and (kind != "blocked" or str(p.get("reason") or "").startswith("HANDBACK")):
+            named = name.search(text) or (repo and slug.lower() == card_repo(who, repo).lower() and bare.search(text))
+            if named and (kind != "blocked" or str(p.get("reason") or "").startswith("HANDBACK")):
                 found[tid] = status
         HANDOFFS[key] = found
     return HANDOFFS[key]
@@ -1506,7 +1516,7 @@ def pr_resume():
             t["prs"] = []
             continue
         # only the PR the wait names (reason or title): a PR merely mentioned in the body or comments woke unrelated cards
-        t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], repo)
+        t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], card_repo(t["who"], repo))
     pages_wait = load("config.json", {}).get("private_pages_event_wait")
     asks = wake_asks()
     for t in waiting:
@@ -1660,7 +1670,7 @@ def pr_resume():
         if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
             first_wait = re.split(r"\.(?:\s|$)", wait_part(reason), maxsplit=1)[0]
             # a verdict wakes the card only for the PR its current wait names; later references are downstream work
-            rounds = [(cid, url) for slug, num in (pr_refs(first_wait, first_wait, repo) or prs)
+            rounds = [(cid, url) for slug, num in (pr_refs(first_wait, first_wait, card_repo(t["who"], repo)) or prs)
                       if not any(not (nums := re.findall(r"(?:#|/pull/)(\d+)", m[0])) or num in nums
                                  for m in MERGE_WAIT.finditer(first_wait))
                       and (owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num))
@@ -1734,7 +1744,7 @@ def pr_resume():
             # parked 10+ minutes and not waiting for someone else's merge (only then query the PR)
             if (t["status"] == "scheduled" and not fresh and not MERGE_WAIT.search(reason)
                     and dt.datetime.now().timestamp() - (t["since"] or 0) >= 600):
-                named = set(pr_refs(reason, reason, repo))
+                named = set(pr_refs(reason, reason, card_repo(t["who"], repo)))
                 agents = load("config.json", {}).get("agent_github_logins", [])
                 views = [(slug, num, *merge_ready(slug, num, agents)) for slug, num, *_ in results if (slug, num) in named]
                 opened = [v for v in views if v[2]]
