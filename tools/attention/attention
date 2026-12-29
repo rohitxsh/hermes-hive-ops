@@ -1187,6 +1187,31 @@ def waits_back(conn, tid, reason, since, now=None):
     return out
 
 
+WORK_MERGED = re.compile(r"(?<!before )(?<!until )(?<!once )(?<!when )(?<!after )(?<!if )\bPRs? #?\d+(?: and #?\d+)? (?:is |are |was |were |has )?(?:now |been )?(?:squash-)?merged\b", re.I)
+
+
+def moved_on(conn, tid, reason, since, now=None):
+    """[card] for the cards this park waits for whose own change has merged and which have since parked on something else:
+    the wait may be over although the card is still open (29 Dec: three QA cards waited for a photo fix that was live, because
+    its card had parked until the next Android build). 3 minutes are left for a hand-off by that card itself."""
+    w = wait_part(reason or "")
+    if PERSON_WAIT.search(w.lower()) and not ROLE_WAIT.search(w):
+        return []
+    out = []
+    for i in sorted(set(CARD_CLAUSE.findall(w)) - {tid}):
+        row = conn.execute("select e.created_at, e.payload from task_events e join tasks t on t.id = e.task_id where t.id = ? "
+                           "and t.status = 'scheduled' and e.kind = 'scheduled' order by e.id desc limit 1", (i,)).fetchone()
+        if not row or not since < row[0] <= (now or NOW.timestamp()) - 180:
+            continue
+        try:
+            text = json.loads(row[1] or "{}").get("reason") or ""
+        except (ValueError, AttributeError):
+            continue
+        if WORK_MERGED.search(text) and tid not in CARD_CLAUSE.findall(wait_part(text)):
+            out.append(i)
+    return out
+
+
 PROC_ID = re.compile(r"\bproc_[0-9a-f]{12}\b")
 
 
@@ -1598,6 +1623,22 @@ def pr_resume():
                 active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
                 print(f"🧩 {t['id']} ({t['who']}) resumed: waited for each other with {names}")
             continue
+        # the awaited card's change is merged but the card itself parked on something later: wake once per pair of cards
+        moved = moved_on(c, t["id"], t["reason"], t["since"]) if t["status"] == "scheduled" else []
+        moved = [i for i in moved if f"{t['id']}:moved:{i}" not in state.setdefault("card_woken", [])]
+        if moved:
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(moved)
+            rc, out = resume_card(t, f"Resumed automatically: the change in {names} is merged and that card now waits for "
+                                     f"something else. Read it and do the part of this card that is possible now. If you still "
+                                     f"have to wait, park naming the card, run or date that brings what is missing, not {names}.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["card_woken"] = (state["card_woken"] + [f"{t['id']}:moved:{i}" for i in moved])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🧩 {t['id']} ({t['who']}) resumed: {names} is merged and waits for something else")
+            continue
         # A timed shared Local CI slot wait names PRs as queue context, not wake conditions.
         # Also keep it out of this branch when the same timer has already been consumed.
         reason = t["reason"] or ""
@@ -1929,6 +1970,24 @@ def selftest():
     assert waits_back(mem, "t_eeeeeeee", dev, 100, 300) == []                      # still inside the 3 minutes
     park("t_bbbbbbbb", 400, "Waiting for the automatic GitHub Actions checks for PR #5. On wake tell t_eeeeeeee")
     assert waits_back(mem, "t_eeeeeeee", dev, 100, 1000) == []                     # it waits for something else now
+    mv = sqlite3.connect(":memory:")
+    mv.execute("create table tasks (id, status)")
+    mv.execute("create table task_events (id integer primary key, task_id, kind, payload, created_at)")
+    mv.execute("insert into tasks values ('t_11111111', 'scheduled')")
+    put = lambda why, at: mv.execute("insert into task_events (task_id, kind, payload, created_at) values ('t_11111111', "
+                                     "'scheduled', ?, ?)", (json.dumps({"reason": why}), at))
+    want = "Waiting for t_11111111 to fix the saved photo"
+    put("Waiting for t_33333333 to finish QA before PR #5 is merged by Dev", 150)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # not merged yet
+    put("Waiting for t_33333333 to test the Android build. PR #5 is merged and live", 200)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == ["t_11111111"]
+    assert moved_on(mv, "t_22222222", want, 100, 300) == []                         # inside the 3 minutes
+    assert moved_on(mv, "t_22222222", want, 200, 1000) == []                        # parked after it: it knew
+    assert moved_on(mv, "t_22222222", "waiting on Priya for t_11111111", 100, 1000) == []   # a person's answer
+    put("Waiting for t_22222222 to verify. PR #5 is merged", 210)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # that one waits for this card
+    put("Waiting for the hosted checks of PR #5", 220)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # not merged yet
     assert not person_wait("waiting for a coding CLI quota reset: required Claude Code path is at 100%")
     assert not person_wait("Waiting for PR #1005 to merge with the current dev function versions")
     assert not person_wait("EXTERNAL_EVENT_WAIT: DevOps to record the refreshed dev drift-pin candidate on issue #1008")

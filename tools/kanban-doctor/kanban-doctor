@@ -21,7 +21,8 @@
                                      Also return idle scheduled lifecycle-repair cards without human holds.
   kanban-doctor orphan-waits         read-only: one line per scheduled/blocked card that waits on a role ("waiting on Dev",
                                      "when the implementer ...") while no open card of that role names the same PR/issue
-                                     number (or the card id the reason names). Silent when none; the self-check lists them
+                                     number (or the card id the reason names), and per card that waits for a go-ahead nobody was asked
+                                     for. Silent when none; the self-check lists them
   kanban-doctor --selftest
 
 A card is listed when it is: blocked for >30 min on anything but another card (needs_input blocks are left out: those
@@ -636,6 +637,35 @@ def orphan_waits(db, now, agents=None, min_age=30 * 60):
     return out
 
 
+GO_AHEAD = re.compile(r"\b(?:authori[sz]ation|approval|go-ahead)\b|\b(?:is|are|be|been|gets?|separately|explicitly) (?:authori[sz]ed|approved)\b", re.I)
+GO_AHEAD_SETTLED = re.compile(r"\bAsk:|\b(?:no|not|without)\b[^.;]{0,40}\b(?:approval|authori[sz]ation|go-ahead)\b|"
+                              r"\balready[- ](?:approved|authori[sz]ed)\b", re.I)
+SHELVED = re.compile(r"\s*(?:[A-Z][A-Z-]+ (?:HOLD|FOCUS|LAUNCH)\b|GO-LIVE|POST-LAUNCH|OUTSIDE|BACKLOG|EXTERNAL_EVENT_WAIT|PM NO-GO|"
+                     r"(?:Engineering )?backlog\b|deferred\b|waiting (?:on|for) [A-Z][a-z]+(?: and [A-Z][a-z]+)* for\b)", re.I)
+
+
+def unasked(db, now, min_age=30 * 60):
+    """Parked cards that wait for a go-ahead although nobody was asked for it: no named person and no "Ask:". Nothing wakes them
+    (29 Dec: a step was recorded as "separately authorized", with no card and no question to anyone)."""
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as c:
+        rows = c.execute("""select t.id, coalesce(t.assignee, ''), e.payload, e.created_at from tasks t join task_events e on e.id =
+            (select id from task_events where task_id = t.id and kind = 'scheduled' order by created_at desc, id desc limit 1)
+            where t.status = 'scheduled'""").fetchall()
+    out = []
+    for tid, who, payload, at in rows:
+        try:
+            reason = (json.loads(payload or "{}") or {}).get("reason") or ""
+        except (ValueError, AttributeError):
+            continue
+        wait = re.split(r"(?<=[.;])\s+(?=[A-Z])", reason, maxsplit=1)[0]
+        if (now - (at or 0) < min_age or "SCHEDULED_UNTIL" in reason or SHELVED.match(reason) or not GO_AHEAD.search(wait) or GO_AHEAD_SETTLED.search(reason)):
+            continue
+        out.append(f"{tid} ({who or 'unassigned'}) waits for a go-ahead nobody was asked for: if the rules or a recorded decision "
+                   f"already allow it, say where on the card and unblock it; otherwise have it park as "
+                   f"\"waiting on <person> for <what>. Ask: ... Why: ...\" so the question reaches them. Don't approve it yourself")
+    return out
+
+
 def selftest():
     import tempfile
     global H
@@ -992,6 +1022,23 @@ def selftest():
                     with open(db, 'rb') as f:
                         assert f.read() == before, 'clean-park monitor wrote to its database'
         c.close()
+    with tempfile.TemporaryDirectory() as d:
+        ask = os.path.join(d, "ask.db")
+        with closing(sqlite3.connect(ask)) as c:
+            c.execute("create table tasks (id, status, assignee)")
+            c.execute("create table task_events (id integer primary key, task_id, kind, payload, created_at)")
+            for n, why in enumerate(("Waiting for the check, and enrollment is separately authorized. No person is needed.",
+                                     "waiting on Priya for approval of the copy. Ask: OK? Why: it is new.",
+                                     "Waiting for t_aaaaaaaa to finish QA. No approval pending.",
+                                     "GO-LIVE: resume when the owner has authorized the rotation",
+                                     "Waiting for t_aaaaaaaa to land. Rollout was approved on #5.",
+                                     "Waiting for t_aaaaaaaa or another approved route to publish the build.")):
+                c.execute("insert into tasks values (?, 'scheduled', 'team-qa')", (f"t_0000000{n}",))
+                c.execute("insert into task_events (task_id, kind, payload, created_at) values (?, 'scheduled', ?, 100)",
+                          (f"t_0000000{n}", json.dumps({"reason": why})))
+            c.commit()
+        assert [x.split()[0] for x in unasked(ask, 10000)] == ["t_00000000"], unasked(ask, 10000)
+        assert unasked(ask, 200) == []
     print("selftest ok")
 
 
@@ -1035,7 +1082,7 @@ if __name__ == "__main__":
             except SystemExit as e:
                 print(f"kanban-doctor: repair handback {tid} -> {to} failed: {e}", file=sys.stderr)
     elif a == ["orphan-waits"]:
-        for line in (orphan_waits(DB, time.time()) if os.path.exists(DB) else []):
+        for line in (orphan_waits(DB, time.time()) + unasked(DB, time.time()) if os.path.exists(DB) else []):
             print(line)
     elif a[:1] == ['--ordinary-loop-handback'] and len(a) == 4:
         sys.exit(0 if specify_ordinary_loop(*a[1:]) else 1)
