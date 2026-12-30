@@ -109,14 +109,14 @@ def items_from(cards, prs, people, default, focus=None):
             hit = named(reason)
         link = re.search(r"https://(?:discord\.com/channels/\S+|github\.com/\S+/(?:pull|issues)/\d+)", reason)
         thread = re.search(r"\b(1[0-9]{17,19})\b", reason)
-        item = {"id": c["id"], "title": c.get("title") or "", "summary": the_ask(reason) + past_date_note(the_ask(reason)),
+        item = {"id": c["id"], "title": c.get("title") or "", "summary": ask_summary(reason),
                 "hours": c.get("waiting_hours"),
                 "link": link.group(0).rstrip(").,;") if link else None, "thread": thread.group(1) if thread else None,
                 "owner_missing": not hit, "later": bool(LATER.search(reason))}
         for k in hit or [default]:
             # each person sees the wait that names them, not an earlier wait on someone else
             m = next((m for m in WAIT.finditer(reason) if k in named(m.group(1))), None)
-            mine = dict(item, summary=the_ask(reason[m.start():]) + past_date_note(the_ask(reason[m.start():]))) if m else dict(item)
+            mine = dict(item, summary=ask_summary(reason[m.start():])) if m else dict(item)
             mine["others"] = [x for x in hit if x != k]
             out[k].append(mine)
     for pr in prs or []:
@@ -163,14 +163,26 @@ def past_date_note(text, now=None):
 
 def the_ask(reason):
     """The "waiting on <who> for <what>" sentence, which says what the person must do; agents often put a
-    "Partly done — ..." status first. Falls back to the first sentence."""
+    "Partly done — ..." status first. An "Ask: ... Why: ... See #N" after that sentence comes along (30 Dec: people got only
+    the topic, without the question). Falls back to the first sentence."""
     text = re.sub(r"\s+", " ", reason or "").strip()
     m = re.search(r"waiting (?:on|for) .*?(?:[.;](?=\s|$)|$)", text, re.I)
     if not m:
         return first_sentence(text)
+    one_wait = re.split(r"(?i)(?<=[.;])\s+(?=waiting (?:on|for) )", text[m.start():])[0]
+    if re.search(r"\bAsk:\s*\S", one_wait):
+        full = re.split(r"\s*\bSCHEDULED_UNTIL=|(?<=[.?!]) (?=See #\d+)", one_wait)
+        see = re.match(r"See #\d+", full[1]) if len(full) > 1 else None
+        return full[0][0].upper() + full[0][1:] + (f" {see.group(0)}." if see else "")
     ask = m.group(0)
     ask = ask[0].upper() + ask[1:]
     return ask if len(ask) <= 220 else ask[:217].rsplit(" ", 1)[0] + "…"
+
+
+def ask_summary(reason):
+    """the_ask plus the note on a past date; with an explicit "Ask:" the note goes on the question itself (see shape)."""
+    s = the_ask(reason)
+    return s if re.search(r"\bAsk:", s) else s + past_date_note(s)
 
 
 def first_sentence(text):
@@ -220,7 +232,7 @@ def up(t):
 
 
 def the_why(summary):
-    m = re.search(r"\bWhy:\s*(.+?)(?=\s*\b(?:Ask|See):|$)", re.sub(r"\s+", " ", summary or ""))
+    m = re.search(r"\bWhy:\s*(.+?)(?=\s*\b(?:Ask:|See:|See #)|$)", re.sub(r"\s+", " ", summary or ""))
     return m.group(1).strip() if m else None
 
 
@@ -239,6 +251,8 @@ def shape(items, person, people, repo_url):
     for it in sorted(items, key=lambda i: (i.get("priority", 3), -(i["hours"] or 0))):
         n = None if it["id"].startswith("pr") else issue_no(it)
         q = the_question(it["summary"])
+        if re.search(r"\bAsk:", it["summary"] or ""):
+            q += past_date_note(q)
         rev = REVIEW.match(q)
         e = {"id": it["id"], "topic": clean_title(it["title"]), "ask": q, "why": the_why(it["summary"]),
              "hours": it["hours"], "priority": it.get("priority", 3), "missing": it["owner_missing"], "count": 1,
@@ -796,6 +810,12 @@ def _selftest_orig():
                    "More status.") == "Waiting on Owner for the C12 verdict by13Nov and UX0.1 screens."
     assert the_ask("Blocked — needs the four answers: provider, account.") == "Blocked — needs the four answers:"
     assert the_ask("waiting on Owner for " + "x " * 200).endswith("…") and len(the_ask("waiting on Owner for " + "x " * 200)) <= 220
+    asked = the_ask("Waiting on owner1 for the sign-in choice; devops1’s answer also settles it. Ask: Should the app keep waiting for "
+                    "the reply? Why: The rule ends sign-in. See #50. No change without an answer. SCHEDULED_UNTIL=2026-12-31T04:00")
+    assert the_question(asked) == "Should the app keep waiting for the reply?" and the_why(asked) == "The rule ends sign-in.", asked
+    assert issue_no({"summary": asked}) == 50 and "No change" not in asked
+    assert the_ask("Waiting on owner1 for a yes. Waiting on devops1 for the key. Ask: Which key?") == "Waiting on owner1 for a yes."
+    assert the_question(ask_summary("Waiting on owner1 for a date. Ask: Is Friday fine? SCHEDULED_UNTIL=2026-12-31T04:00")) == "Is Friday fine?"
     assert out["a"][2]["summary"] == "Waiting on devops1 for the provider."
     import tempfile
     with tempfile.TemporaryDirectory() as d:
