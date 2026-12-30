@@ -2,7 +2,7 @@
 
 Notable changes. Versions follow [semantic versioning](https://semver.org/): a major version widens what the kit is for or
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
-The public history starts at 3.2.1; earlier versions are no longer published.
+The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
 ## 3.2.1 — 2026-12-30
 
@@ -68,3 +68,54 @@ A security release. Update if a repository your agents watch or mirror is public
 - Removed: the old `smart-unattended-approvals.patch` (use `smart-unattended-apply.py`) and a wait type in `attention` made
   for a single project.
 - The workflow's actions are pinned to exact commits.
+
+## 3.0.0 — 2026-12-29
+
+The kit now covers the whole agent team, not only the machine: how to set up the assistant that administers it, which other
+agents to run, and how they hand work to each other.
+
+**Coming from 2.5.0 or older**
+
+1. Update Hermes Agent to v1.1.2 or newer with `patches/update-hermes.sh`. It restarts only when every patch check passes.
+2. Run `setup/install.sh --steps bin,tools,plugins,skills,health,jobs`, then `hermes ops-rules apply`.
+3. By hand: delete `threshold_tokens` under `compression` in each profile's `config.yaml`. The kit used to set it to 200,000
+   tokens, which made long cards compact far too often. The Hermes default now applies.
+
+**The admin assistant and the other agents**
+
+- [The admin assistant](docs/admin-assistant.md): the agent that gets every error and failed job, fixes what it can and asks
+  you only what needs a person. How it works, how to set it up, and the risks.
+- [Agent profiles](docs/agent-profiles.md): which other agents to run and how a project team passes work on.
+- Templates to start from: role texts, an admin skill, a handoff file, project rules and the team's scheduled jobs.
+
+**Guides for the setup around the agents**
+
+- [Discord](docs/discord.md), [GitHub](docs/github.md), [models and quota](docs/models-and-quota.md) and
+  [optional services](docs/optional-services.md).
+- Voice calls use Hermes's own `/voice join`. The kit no longer installs the `hermes-talk` plugin; an installed copy stays.
+
+**Pull request checks without Actions minutes**
+
+- New tool `local-checks`: when a private repository has used up its free GitHub Actions minutes, it runs the pull request's
+  own checks on your machine and posts the result with a screenshot.
+
+**Work that keeps moving by itself**
+
+- One "approve the PRs" in a work thread covers every pull request of that work, including later ones. Checks, QA and the
+  agents' security review still apply, and production deploys keep their own approval.
+- `attention` wakes cards that wait on each other or on a card that already merged, and no longer mistakes products, months or
+  issue numbers for people.
+- Before a long wait, agents look for another route. A go-ahead nobody was asked for now reaches a person.
+
+**Safer installs**
+
+- A second `install.sh --steps config` keeps the deny patterns and plugins you added to a profile. Before, it replaced them
+  without a word.
+- `setup/check.sh` fails when a rule, job or skill names a command the installer doesn't link, and a new install passes its
+  own self-check.
+
+**Upkeep**
+
+- `workspace-clean` also removes unused emulator disks, old board copies and worktrees whose pull request is merged.
+- The self-check reports overdue follow-ups and every forgotten test database, and mentions outdated plugins only on Saturdays.
+- `board-sync` retries a short loss of the connection to GitHub.
