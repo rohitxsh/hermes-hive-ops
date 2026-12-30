@@ -4,7 +4,7 @@ Notable changes. The full history is in the git log. Versions follow [semantic v
 a major version widens what the kit is for or needs a manual step from you, a minor version adds tools, patches or rules, and a
 patch version only fixes them.
 
-## Unreleased
+## 3.1.0 — 2026-12-30
 
 - `github-activity add OWNER/REPO CHANNEL_ID PREFIX` gives a project its three activity threads. The CI feed finds new repositories under `~/work` by itself, and the self-check names projects without threads.
 - `github-activity`, `github-activity ci` and `kanban-feed` can send each project's news to its own thread.
