@@ -2094,7 +2094,7 @@ def selftest():
     assert waits_for_qa("Waiting for independent source QA on draft PR #12 (linked QA parent). Wake on its verdict", "12")
     for w in ("Waiting for PR #12 to merge. QA then checks the build", "Waiting for QA on PR #123", "Blocked: QA on PR #12 failed"):
         assert not waits_for_qa(w, "12"), w
-    for w in ("waiting on Alex for approval of PR #235. Ask: Can I merge PR #235?", "waiting on Sam for the go-ahead to merge PR #235 (QA is checking it)",
+    for w in ("waiting on Sam for approval of PR #235. Ask: Can I merge PR #235?", "waiting on Sam for the go-ahead to merge PR #235 (QA is checking it)",
               "Waiting for the Claude Code run: x.status. Also waiting on Sam for approval of author publishing, PR #235."):
         assert waits_for_yes(w, "235") and not waits_for_yes(w, "236"), w
     for w in ("Waiting for QA on PR #235: merge on qa-passed (Sam's approval carries)", "Waiting for the QA verdict on PR #235",
