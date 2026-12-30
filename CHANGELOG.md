@@ -6,6 +6,8 @@ patch version only fixes them.
 
 ## Unreleased
 
+- Rule 59: the one retry within 12 hours also applies after a monthly quota reset, not only after a raised limit.
+
 ## 3.0.0 — 2026-12-30
 
 - `docs/discord.md` explains how to talk to an agent in a voice channel (Hermes's own `/voice join`) and lists the bot permissions it needs. The kit no longer installs or enables the `hermes-talk` plugin; an installed copy stays as it is.
