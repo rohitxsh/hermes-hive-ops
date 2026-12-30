@@ -1,0 +1,1167 @@
+#!/usr/bin/python3
+"""kanban-github: mirror the team's Hermes Kanban work cards into GitHub issues on a Projects (v2) board, so
+the GitHub project is the team's dashboard. No model calls; uses the gh wrapper.
+
+  kanban-github plan         dry run: what would be created or changed (no writes)
+  kanban-github sync         create missing issues, keep title, assignees, labels, milestone and project Status in step
+  kanban-github --selftest
+
+Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for another repo/board):
+  repo, owner, project            GitHub repo ("ORG/REPO"), project owner and number
+  people_from                     a config with "people" (aliases + github logins, optional "display" name for the board), e.g. ~/agents/inbox/config.json
+  role_github, role_labels        per Kanban assignee profile: fallback GitHub assignees, labels
+  include_title, exclude_title    regexes on card titles; exclude_assignees: profiles never mirrored (e.g. the admin)
+  product_terms                   optional regex of screen names that look like board words (e.g. "report cards?")
+  private_terms                   optional regex of deployment-specific words (profile names, channels); a card
+                                  title or summary matching it is not copied to the public issue
+  weeks                           legacy date-based milestones; ignored when milestone_steps is configured
+  milestone_steps                 {"01": "01 · Existing milestone name", ...}; explicit `Milestone step: 01`
+                                  in the card body assigns on create/first link only. Never creates milestones.
+  owner_label                     label for items owned by people without GitHub logins (e.g. approvers), optional
+  default_assignee                GitHub login used when no person or role applies (so no issue is left unassigned), optional
+  (title codes GO-LIVE / POST-LAUNCH keep the go-live / post-launch label on the issue; a retitled card updates the title it created)
+  full_refresh_hours              re-apply every card's Status/Waiting on this often, healing lanes moved elsewhere (default 6;
+                                  rolling: at most REFRESH_BATCH unchanged cards per run, each stamped as it is re-applied)
+  keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
+  keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
+A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
+in its comments) maps to it, except a closed issue named only in the body or comments while the card isn't done; one
+"Coding issue: #N" comment by the card's assignee maps it to that open issue, even when it was linked elsewhere before; so does exactly one OPEN issue no card maps to, with the same title code (text before
+" · ") and title words, or the same code and named in the card body (several such issues: nothing is created and the sync fails with a
+line naming the card); otherwise one issue is created. The
+mapping lives in ~/agents/kanban-github/map.json; GitHub never sees card ids or VM paths. Status follows the card
+(todo Backlog, ready Ready, running In Progress, review In Review, waiting on a person Awaiting Human Approval, parked
+Paused, blocked Blocked, needs_input Needs Clarification) except while the issue has a linked PR (board-sync owns those).
+A done card closes the issue it created only if no other known card on the same issue is unfinished; such linked work
+(even a card the title filter excludes) vetoes both the close and the project Done. An issue the card only names, not
+created, is never closed or marked Done while open: it returns to Backlog once. This never reopens a closed issue."""
+import collections
+import datetime
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+H = os.path.expanduser("~")
+D = os.environ.get("KANBAN_GITHUB_DIR") or f"{H}/agents/kanban-github"  # one folder per repo/board when several run
+GH = f"{H}/.local/bin/gh"
+STATUS = {"todo": "Backlog", "ready": "Ready", "running": "In Progress", "review": "In Review", "triage": "Blocked"}
+CODE_LABELS = {"GO-LIVE": "go-live", "POST-LAUNCH": "post-launch"}  # title code -> issue label
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+REFRESH_BATCH = 40  # unchanged cards re-applied per run (~4 gh calls each); a one-shot refresh of every card took 45+ min
+
+
+def sanitize(text):
+    text = re.sub(r"\bt_[0-9a-f]{8}\b", "", text or "")
+    text = re.sub(r"(?:~|/home/[\w.-]+)/[\w./-]+", "", text)
+    text = re.sub(r"\b(?:Kanban|card|run ?\d+|handoff ?\d+|comment ?\d+)\b", lambda m: "task" if m.group(0) in ("Kanban", "card") else "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+PUBLIC_INTERNAL = re.compile(
+    r"\bt_[A-Za-z0-9_]+\b|(?:~|/home/[\w.-]+)/|"
+    r"\b(?:kanban|cards?|boards?|handoff\w*|parent|children|child|successors?|predecessors?|"
+    r"PM|queue\w*|dispatch\w*|workers?|workspace\w*|routing|triage|lanes?|"
+    r"agent\w*|reassign\w*|reopen.review|final.PM|run\s*\d+|comment\s*\d+|AC\s*\d+)\b|"
+    r"#(?:assistant|pm|design|architect|devops|dev|qa|growth|ops)\b|<[@#]",
+    re.I,
+)
+
+
+# Deployment-specific words that must never reach a public issue (config "private_terms", a regex such as
+# your agent profile names); set in main().
+PRIVATE_TERMS = None
+PRODUCT_TERMS = None  # config "product_terms": a "report card" on a screen is no Kanban card, so the title stays
+FALLBACK_TITLE = "Engineering work"  # config "fallback_title": issue title when the card title is not public-safe
+
+
+def public_text(text):
+    """Fail closed; never disguise private instructions by deleting identifiers.
+
+    This is a conservative summary projection, not a sanitizer for full work
+    instructions. The caller must supply only a title or introductory paragraph.
+    Full requirements/evidence stay in their original source and reviewed comments.
+    """
+    text = (text or "").strip()
+    if not text or text.startswith("#") or PUBLIC_INTERNAL.search(PRODUCT_TERMS.sub("", text) if PRODUCT_TERMS else text) or (PRIVATE_TERMS and PRIVATE_TERMS.search(text)):
+        return ""
+    return text
+
+
+def week_for(text, weeks):
+    m = re.search(r"\b(\d{1,2})(?:\s*[–-]\s*\d{1,2})?\s+(" + "|".join(MONTHS) + r")\b", text or "")
+    if not m:
+        return None
+    day = f"-{MONTHS.index(m.group(2)) + 1:02d}-{int(m.group(1)):02d}"   # ISO dates compare as text; the week gives the year
+    for w in weeks:
+        if any(w["start"] <= year + day <= w["due"] for year in (w["start"][:4], w["due"][:4])):
+            return w["title"]
+    return None
+
+
+def milestone_for(card, source, conf):
+    if "milestone_steps" not in conf:
+        return week_for(card["title"] + " " + source[:400], conf.get("weeks", []))
+    steps = conf["milestone_steps"]
+    matches = re.findall(r"(?m)^Milestone step: ([0-9]{2})[ \t]*$", source)
+    return steps.get(matches[0]) if len(matches) == 1 else None
+
+
+def synced_title_edit(conf, repo, number, old_title, desired):
+    if "milestone_steps" not in conf:
+        return ["--title", desired["title"], *(["--milestone", desired["milestone"]] if desired["milestone"] else [])]
+    if desired["title"] == FALLBACK_TITLE:
+        return []  # a private card title is not a reason to erase a public issue title
+    issue = json.loads(gh("api", f"repos/{repo}/issues/{number}"))
+    if issue.get("state") == "open" and "pull_request" not in issue and issue.get("title") == old_title:
+        return ["--title", desired["title"]]
+    return []  # never overwrite closed history or an independently edited issue title
+
+
+REPORTER = re.compile(r"(?im)^[ \t]*Reporter:[ \t]*(\S+)")
+REPORTER_LINE = re.compile(r"(?im)^[ \t]*Reporter:.*$")
+
+
+def reporter(text, people):
+    """GitHub login of the person a "Reporter: <alias>" line names (who asked for the work), or None. A reporter is
+    named in the issue body and never becomes an assignee (issues they asked for show
+    "Reported by @<login>"; the raw alias line itself stays internal)."""
+    m = REPORTER.search(text or "")
+    if not m:
+        return None
+    alias = m.group(1).strip(".,;")
+    for p in people:
+        if alias.lower() in (a.lower() for a in p.get("aliases", [])) and p.get("github"):
+            return p["github"][0]
+    return None
+
+
+def owners(text, people):
+    head = REPORTER_LINE.sub("", re.split(r"\bAC ?1\b|\bAC:", text or "", maxsplit=1)[0])[:600]
+    hit = []
+    for p in people:
+        if any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", head, re.I) for a in p.get("aliases", [])):
+            hit.append(p)
+    return hit
+
+
+def status_for(status, kind, reason, people):
+    if status == "blocked":
+        return "Needs Clarification" if kind == "needs_input" else "Blocked"
+    if status == "scheduled":
+        if waiting_on(status, reason, people):
+            return "Awaiting Human Approval"
+        # a PM plan hold ("FOCUS HOLD (12 Mar): ...", "POST-LAUNCH: ...") is deferred work, not a pause
+        return "Deferred" if re.match(r"\s*(?:FOCUS HOLD|POST-LAUNCH)\b", reason or "", re.I) else "Paused"
+    if status == "triage" and not kind:  # a follow-up nobody picked yet; one sent there by repeated blocks has a kind
+        return "Backlog"
+    return STATUS.get(status)
+
+
+def board_status(status, opts):
+    """The Status option to write: a board without a Deferred lane shows deferred work as Paused."""
+    return "Paused" if status == "Deferred" and status not in opts else status
+
+
+def waiting_scope(reason):
+    """The "<who>" in "waiting on <who> for <what>" (up to " for ", a sentence end or a bracket), or ""."""
+    w = re.search(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", reason or "", re.I)
+    return w.group(1) if w else ""
+
+
+def waiting_on(status, reason, people):
+    """Names of the people a parked or blocked card waits on (from "waiting on <person> for <what>"), else ""."""
+    if status not in ("scheduled", "blocked", "triage"):
+        return ""
+    scope = waiting_scope(reason)
+    return ", ".join(p.get("display") or p.get("name") or p["key"] for p in people
+                     if any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", scope, re.I) for a in p.get("aliases", [])))
+
+
+def mirrored(card, conf):
+    if card["assignee"] in conf.get("exclude_assignees", []):
+        return False
+    if conf.get("exclude_title") and re.search(conf["exclude_title"], card["title"]):
+        return False
+    return bool(re.search(conf.get("include_title", "."), card["title"]))
+
+
+ISSUE_REF = re.compile(r"\bissues? ?#(\d{1,4})\b|/issues/(\d{1,4})\b")
+# A bare "#N" in a title, except a PR or a Dependabot / security alert / advisory number ("closes Dependabot #44"
+# linked a QA card to unrelated issue #44).
+TITLE_REF = re.compile(r"(?<!PR )(?<!PR)(?<!Dependabot )(?<!alert )(?<!Alert )(?<!alerts )(?<!advisory )#(\d{1,4})\b",
+                       re.I)
+# A title's dependency is another ticket, not the card's own ("build after A2 #87" linked A2d to #87).
+# Only a ticket code may stand between the words and the number, so "clean up after sign-out #12" still counts.
+TITLE_DEP = re.compile(r"\b(?i:after|blocked by|depends on|waiting (?:for|on)) (?:[A-Z]+\d[A-Za-z0-9-]* )?(?:issue )?#\d{1,4}\b")
+
+
+def comment_issue(comments):
+    """The issue a card's own agents keep citing in comments ("issue #N" / "issues/N", at least twice), else None.
+    Agents often name the issue they work on only in comments; without this the sync created duplicates."""
+    hits = collections.Counter(int(next(g for g in m.groups() if g)) for body in comments for m in ISSUE_REF.finditer(body or ""))
+    top = hits.most_common(2)
+    return top[0][0] if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]) else None
+
+
+CODING_ISSUE = re.compile(r"(?im)(?:^|[.!?]\s+)\W*coding issue(?: for this card)?(?: is)?[*_]*:?[*_]*\s*#(\d{1,5})(?!\d)")
+
+
+def coding_issue(comments):
+    """The issue the latest of the assignee's own comments names as "Coding issue: #N" (also "Coding issue #N",
+    "Coding issue for this card is #N"), else None. One such comment is enough to steer a card to its issue."""
+    return next((int(m[-1]) for body in reversed(comments) for m in [CODING_ISSUE.findall(body or "")] if m), None)
+
+
+def referenced_issue(card):
+    """An existing issue the card's assignee names as its coding issue, or the card names in its title, or as
+    "issue #N" / "issues/N" early in its body, or keeps citing in its comments (never a PR)."""
+    if card.get("coding_issue"):
+        return card["coding_issue"]
+    # search the whole body and keep a reference only if it STARTS early: slicing first cut "issue #114" to "issue #11"
+    early = ISSUE_REF.search(card.get("body", ""))
+    title = TITLE_DEP.sub("", card["title"])
+    m = TITLE_REF.search(title) or (early if early and early.start() < 300 else None)
+    # Matching explicit PR evidence disqualifies a bare title number as an issue.
+    # Keep the existing introductory issue preference; without one, do not fall
+    # back to the PR number (even if older comments misidentified it as an issue).
+    if m and not ISSUE_REF.search(title):
+        number = next(g for g in m.groups() if g)
+        intro = card.get("body", "")[:620]  # past 600 so a reference starting before 600 is never cut
+        if re.search(rf"/pull/{number}\b|\bPR\s*#?{number}\b", intro):
+            m = ISSUE_REF.search(intro)
+            if m is None and card.get("comment_issue") == int(number):
+                return None
+    return int(next(g for g in m.groups() if g)) if m else card.get("comment_issue")
+
+
+def issue_state(repo, n):
+    """OPEN or CLOSED for an issue number; None when it can't be read (a PR number, a deleted issue, a GitHub error)."""
+    try:
+        return json.loads(gh("issue", "view", str(n), "-R", repo, "--json", "state")).get("state")
+    except (RuntimeError, ValueError, AttributeError):
+        return None
+
+
+def linked_issue(card, mp, state):
+    """The issue a card links to this run; None: adopt a matching open issue or create one. state(n): issue_state.
+    The assignee's "Coding issue: #N" comment wins, also over an existing link, when #N is open (agents asked the admin
+    to retitle cards to steer them). A closed issue only mentioned in the body or comments, not the title, is never
+    adopted while the card isn't done (cards were linked to closed issues they merely cited)."""
+    n = mp.get(card["id"])
+    if card["status"] == "done":
+        return n or referenced_issue(card)
+    want = card.get("coding_issue")
+    if want and want != n:
+        if state(want) == "OPEN":
+            return want
+        card = dict(card, coding_issue=None)  # closed or unreadable: as if never named
+    if n:
+        return n
+    ref = referenced_issue(card)
+    if ref and not re.search(rf"#{ref}(?!\d)", card["title"]) and state(ref) == "CLOSED":
+        return None
+    return ref
+
+
+def title_key(title):
+    """(code, words) of a card or issue title: the code before " · " without a "#N" added to it, and the remaining
+    words with case and punctuation folded ("A1-APP #13 · Delete it!" and "A1-APP · delete it" compare equal)."""
+    code, sep, rest = (title or "").partition(" · ")
+    if not sep:
+        code, rest = "", code
+    return re.sub(r"\s*#\d+\b", "", code).strip().upper(), re.findall(r"[^\W_]+", rest.lower())
+
+
+INSIDERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def same_work_issues(card, issues, mp):
+    """Open issues (gh issue list rows) already carrying this card's work, so creating one would duplicate it (agents
+    opened issues by hand): not mapped to any card, and the same code and title words, or the same code and
+    named in the card body. A shared classification code (GO-LIVE) alone is not the same work: trackers carry it too."""
+    if not public_text(card["title"]):
+        return []  # a private title is published as the fallback title, which must never match
+    code, words = title_key(card["title"])
+    named = {int(n) for n in re.findall(r"(?:#|/issues/)(\d{1,5})\b", card.get("body", ""))}
+    taken = {v for k, v in mp.items() if k.startswith("t_")}
+    return sorted(i["number"] for i in issues if i["number"] not in taken and title_key(i["title"])[0] == code
+                  and (words and title_key(i["title"])[1] == words or code not in ("", *CODE_LABELS) and i["number"] in named))
+
+
+def open_issues(repo):
+    # shortcut: the newest 1000 open issues only; page through gh api if a repo ever keeps more open
+    # A stranger's issue on a public repository is never adopted as a card's own.
+    return [i for i in gh_pages(f"repos/{repo}/issues?state=open", limit=10)
+            if "pull_request" not in i and i.get("author_association") in INSIDERS]
+
+
+def insider(repo, login):
+    """True when this account has access to the repository. On a public one anyone can close or reopen their own issue."""
+    if login == "github-actions[bot]":
+        return True
+    try:
+        gh("api", f"repos/{repo}/collaborators/{login}")
+        return True
+    except RuntimeError as e:
+        if "404" in str(e):
+            return False
+        raise   # GitHub is unreachable: this run fails and the next one reads the same events again
+
+
+def unfinished_issue_work(card, all_cards, mapping):
+    """Other cards on the same issue that are not done: a finished phase must not close a shared issue or mark it Done
+    while later work on it is still live (all cards count, including ones the title filter excludes)."""
+    issue = mapping.get(card["id"]) or referenced_issue(card)
+    if not issue:
+        return []
+    # A QA phase can have a separate dashboard issue yet explicitly review the
+    # primary deliverable. Preserve its canonical mapping; protect that named
+    # issue too, not incidental "Refs" or dependency/history mentions.
+    def covers(other):
+        if (mapping.get(other["id"]) or referenced_issue(other)) == issue:
+            return True
+        primary = re.search(r"(?im)^[ \t]*Issue:[ \t]*#([0-9]{1,4})(?![0-9A-Za-z_])", other.get("body", ""))
+        return primary is not None and int(primary.group(1)) == issue
+    return [o["id"] for o in all_cards if o["id"] != card["id"] and o["status"] not in ("done", "archived")
+            and covers(o)]
+
+
+def has_open_pr(connection):
+    """Only OPEN linked PRs own the issue lane; merged references remain in GitHub's connection.
+
+    Refuse incomplete/unknown evidence rather than treating an unobserved PR as closed.
+    A zero total is sufficient even for older empty-connection fixtures.
+    """
+    total = connection.get("totalCount")
+    if type(total) is not int or total < 0:
+        raise RuntimeError("invalid linked PR total")
+    nodes = connection.get("nodes", [] if total == 0 else None)
+    if not isinstance(nodes, list) or len(nodes) != total:
+        raise RuntimeError("incomplete linked PR scope")
+    if connection.get("pageInfo", {}).get("hasNextPage", False):
+        raise RuntimeError("incomplete linked PR page")
+    states = [node.get("state") if isinstance(node, dict) else None for node in nodes]
+    if any(state not in ("OPEN", "CLOSED", "MERGED") for state in states):
+        raise RuntimeError("invalid linked PR state")
+    return "OPEN" in states
+
+
+def has_comment(card, body):
+    c = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True, timeout=10)
+    try:
+        return bool(c.execute("select 1 from task_comments where task_id=? and body=? limit 1", (card, body)).fetchone())
+    finally:
+        c.close()
+
+
+def cards(conf):
+    c = sqlite3.connect(f"file:{H}/.hermes/kanban.db?mode=ro", uri=True, timeout=10)
+    out = []
+    for tid, status, who, title, body, kind in c.execute(
+            "select id, status, assignee, title, body, coalesce(block_kind,'') from tasks where status != 'archived'"):
+        reason = c.execute("select payload from task_events where task_id=? and kind in ('blocked','scheduled') "
+                           "order by created_at desc limit 1", (tid,)).fetchone()
+        try:
+            reason = (json.loads(reason[0] or "{}") or {}).get("reason") or "" if reason else ""  # a park can carry reason None
+        except ValueError:
+            reason = ""
+        notes = [b for (b,) in c.execute("select body from task_comments where task_id=? and author != 'github'", (tid,))]
+        mine = [b for (b,) in c.execute("select body from task_comments where task_id=? and author=? order by created_at, id",
+                                        (tid, who or ""))]
+        out.append({"id": tid, "status": status, "assignee": who or "", "title": title or "", "body": body or "",
+                    "kind": kind, "reason": reason, "comment_issue": comment_issue(notes), "coding_issue": coding_issue(mine)})
+    return out
+
+
+# Network blips: retry a gh call only when it is safe to repeat.
+# PRE_SEND errors mean the request never reached GitHub, so any call may be retried;
+# other transient errors are retried only for read-only calls (a write may already have landed).
+# "unknown owner type": gh's owner lookup failed (seen with GitHub 5xx), so the item-add/edit itself was never sent
+GH_PRE_SEND = re.compile(r"dial tcp [^ ]+: (connect: |i/o timeout)|lookup [^ ]+ on [^ ]+: |TLS handshake timeout|unknown owner type")
+GH_TRANSIENT = re.compile(r"connection reset by peer|unexpected EOF|i/o timeout|no route to host|connection refused"
+                          r"|Client\.Timeout|timeout awaiting response headers|HTTP 50[234]|status code: 50[234]")
+GH_READ_VERBS = {("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "list"), ("label", "list"),
+                 ("project", "view"), ("project", "field-list"), ("project", "item-list")}
+GH_RETRY_DELAYS = (5, 15)
+
+
+def gh_read_only(args):
+    if tuple(args[:2]) in GH_READ_VERBS:
+        return True
+    if not args or args[0] != "api":
+        return False
+    rest = list(args[1:])
+    if any(a in ("-X", "--method", "--input") or a.startswith(("--method=", "-X")) for a in rest):
+        return False
+    fields = [rest[i + 1] for i, a in enumerate(rest[:-1]) if a in ("-f", "-F", "--field", "--raw-field")]
+    if rest and rest[0] == "graphql":
+        q = [f for f in fields if f.startswith("query=")]
+        return len(q) == 1 and re.match(r"query=\s*(query\b|\{)", q[0]) is not None
+    return not fields
+
+
+def gh_retryable(args, err):
+    # issue create does several requests; even a dial failure might be in a post-create request.
+    if tuple(args[:2]) == ("issue", "create"):
+        return False
+    # project item-edit sets one field to a fixed value, so repeating one that already landed changes nothing.
+    safe = gh_read_only(args) or tuple(args[:2]) == ("project", "item-edit")
+    return bool(GH_PRE_SEND.search(err)) or (bool(GH_TRANSIENT.search(err)) and safe)
+
+
+def gh(*args, check=True):
+    for delay in (*GH_RETRY_DELAYS, None):
+        r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=90)
+        if r.returncode == 0 or delay is None or not gh_retryable(args, (r.stderr or r.stdout)):
+            break
+        time.sleep(delay)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:3])}: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.stdout
+
+
+def gh_pages(path, stop=lambda page: False, limit=30):
+    """Every item of a REST list read 100 per page (a single page missed events on busy days), until a short page or
+    stop(page) says the rest is not needed."""
+    out = []
+    for p in range(1, limit + 1):  # shortcut: at most 3,000 items per list, far more than a run's window holds
+        page = json.loads(gh("api", f"{path}{'&' if '?' in path else '?'}per_page=100&page={p}"))
+        out += page
+        if len(page) < 100 or stop(page):
+            break
+    return out
+
+
+def desired(card, conf, people):
+    # The raw "Reporter: <alias>" line stays internal; only the resolved "Reported by @login" line is published.
+    source = REPORTER_LINE.sub("", card["body"])
+    who = owners(source, people)
+    logins = (sorted({g for p in who for g in p.get("github", [])}) or conf.get("role_github", {}).get(card["assignee"], [])
+              or ([conf["default_assignee"]] if conf.get("default_assignee") else []))
+    labels = list(conf.get("role_labels", {}).get(card["assignee"], []))
+    if conf.get("owner_label") and any(not p.get("github") for p in who):
+        labels.append(conf["owner_label"])
+    # Only the first introductory sentence is a public-summary candidate.
+    # Do not copy detailed work instructions, even when written on one line.
+    lead = (source.strip().splitlines() or [""])[0]
+    if "milestone_steps" in conf and re.fullmatch(r"Milestone step: [0-9]{2}", lead.strip()):
+        lead = ""
+    summary = public_text(re.split(r"(?<=[.!?])\s+", lead, maxsplit=1)[0])[:1800]
+    rep = reporter(card["body"], people)
+    body = (f"{summary}\n\n" + (f"Reported by @{rep}.\n\n" if rep else "") + "---\n"
+            "Use this issue for requirements, deliverables and review evidence. "
+            "Creating this issue does not grant implementation, merge or release approval.").strip()
+    return {"title": (public_text(card["title"]) or FALLBACK_TITLE)[:240], "body": body, "assignees": logins, "labels": sorted(set(labels)),
+            "milestone": milestone_for(card, source, conf),
+            "status": "Done" if card["status"] == "done" else status_for(card["status"], card["kind"], card["reason"], people),
+            "waiting": waiting_on(card["status"], card["reason"], people)}
+
+
+EVENTS = {"closed": "closed the issue", "reopened": "reopened the issue", "assigned": "assigned {who}",
+          "unassigned": "unassigned {who}", "milestoned": "set the week to {ms}", "demilestoned": "removed the week {ms}",
+          "labeled": "added the label {label}", "unlabeled": "removed the label {label}"}
+
+
+WAKE_EVENTS = {"closed", "reopened"}   # with people's comments, the only GitHub changes that can wake a parked card
+EVIDENCE_ONLY = "Evidence-only wait: verify the linked evidence before manually resuming."
+
+
+def can_wake_from_github(card):
+    status = card.get("status")
+    return (status in ("blocked", "scheduled") and
+            not (status == "scheduled" and (card.get("reason") or "").rstrip().endswith(EVIDENCE_ONLY)))
+
+
+def event_actor(e):
+    """Who did it. GitHub names the assignee as the actor of "assigned"/"unassigned"; the person who did it is "assigner"
+    (cards said "X assigned X" for the agents' own edits)."""
+    return ((e.get("assigner") or e.get("actor") or {}).get("login") or "")
+
+
+def describe_event(e, names):
+    who = (e.get("assignee") or {}).get("login", "")
+    text = EVENTS[e["event"]].format(who=names.get(who, who), ms=(e.get("milestone") or {}).get("title", ""),
+                                     label=(e.get("label") or {}).get("name", ""))
+    actor = event_actor(e)
+    return f"{names.get(actor, actor)} {text}"
+
+
+def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
+    """People's comments and changes on mirrored issues -> a comment on the card ("[GitHub #N] ..."). A parked or blocked
+    card is woken only for a person's comment or a close/reopen: label, assignee and week changes are copied for the
+    record but don't start a model run that would just find the same wait again. Agent logins are skipped.
+    Other cards whose wait on a person names the issue get the comment or close too, whoever was asked first."""
+    since = mp.get("back_since")
+    if not since:
+        mp["back_since"] = now_iso  # first run: start from now, don't replay history
+        return []
+    repo, agents = conf["repo"], {a.lower() for a in conf.get("agent_logins", [])}
+    if not agents:  # unset: the agents post as this token's own account, so its comments must not wake cards
+        try:
+            agents = {gh("api", "user", "--jq", ".login").strip().lower()} - {""}
+        except Exception:
+            agents = set()
+    by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and isinstance(v, int)}
+    names = {g: p.get("display") or p.get("name") or p["key"] for p in people for g in p.get("github", [])}
+    notes = []
+
+    def waiters(n):
+        return [i for i, c in cards_by_id.items() if i != by_issue.get(n) and re.search(rf"#{n}\b", c.get("reason") or "")
+                and waiting_on(c.get("status"), c["reason"], people)]
+
+    for cm in gh_pages(f"repos/{repo}/issues/comments?since={since}"):
+        n = int(cm["issue_url"].rsplit("/", 1)[1])
+        login = cm["user"]["login"]
+        # On a public repository anyone can comment: only its own people, the configured people and its own workflows
+        # reach a card, because the agent acts on what it reads there.
+        known = login in names or login == "github-actions[bot]" or cm.get("author_association") in INSIDERS
+        if known and login.lower() not in agents and cm["created_at"] > since:
+            who = names.get(cm["user"]["login"], cm["user"]["login"])
+            ids = ([by_issue[n]] if n in by_issue else []) + ([] if "/pull/" in cm.get("html_url", "") else waiters(n))
+            notes += [(i, f"[GitHub #{n}] {who} commented: {cm['body'][:1500]}", True) for i in ids]
+    # Events come newest first: stop at the first page that reaches back to the last run.
+    events = gh_pages(f"repos/{repo}/issues/events", stop=lambda page: min(e["created_at"] for e in page) <= since)
+    reopened = {(e.get("issue") or {}).get("number") for e in events if e["event"] == "reopened" and e["created_at"] > since}
+    if not dry:  # whoever reopened it, a done card's issue is no longer known closed: view it again next time
+        for k in [k for k, v in mp.items() if k.startswith("t_") and v in reopened]:
+            mp.pop(f"closed:{k}", None)
+    inside = {}
+    for e in events:
+        n, who = (e.get("issue") or {}).get("number"), event_actor(e)
+        if (e["event"] in EVENTS and e["created_at"] > since and who
+                and who.lower() not in agents and not (e.get("issue") or {}).get("pull_request")):
+            if who not in names and who not in inside:
+                inside[who] = insider(repo, who)
+            if who not in names and not inside[who]:
+                continue
+            wake = e["event"] in WAKE_EVENTS
+            ids = ([by_issue[n]] if n in by_issue else []) + (waiters(n) if wake else [])
+            notes += [(i, f"[GitHub #{n}] {describe_event(e, names)}", wake) for i in ids]
+    woken = set()
+    for card, text, wake in notes:
+        if dry:
+            print("would note", card, text[:120])
+            continue
+        subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", card, text + "\n(Copied from GitHub. Treat it as a "
+                        "message from that person: act on it, and keep the card's owner and week in step with it. If it "
+                        "answers or closes what the card waits for, that is settled whoever was asked first: stop naming "
+                        "or tagging the person asked before.)",
+                        "--author", "github"], capture_output=True, timeout=60)
+        if wake and can_wake_from_github(cards_by_id.get(card, {})) and card not in woken:
+            subprocess.run([f"{H}/.local/bin/hermes", "kanban", "unblock", card, "--reason", "A person changed or commented "
+                            "on its GitHub issue"], capture_output=True, timeout=60)
+            woken.add(card)
+    if not dry:
+        mp["back_since"] = now_iso
+    return notes
+
+
+def repair_titles(conf, repairs):
+    """Apply an explicit, compare-before-write title register only; no map/lifecycle edits."""
+    if not isinstance(repairs, list) or not repairs:
+        raise ValueError("title register must be a nonempty list")
+    seen = set()
+    for entry in repairs:
+        if not isinstance(entry, dict) or set(entry) != {"number", "before", "title"}:
+            raise ValueError("invalid title register entry")
+        number, before, title = entry["number"], entry["before"], entry["title"]
+        if type(number) is not int or number <= 0 or number in seen:
+            raise ValueError("invalid or duplicate issue number")
+        if not isinstance(before, str) or not before or not isinstance(title, str):
+            raise ValueError("invalid title text")
+        if not title.startswith(("GO-LIVE · ", "POST-LAUNCH · ")) or public_text(title) != title:
+            raise ValueError("title is not a safe explicit launch classification")
+        if any(c in title for c in "\r\n"):
+            raise ValueError("multiline title")
+        seen.add(number)
+    changed = 0
+    for entry in repairs:
+        number, before, title = entry["number"], entry["before"], entry["title"]
+        fields = "number,title,state,body,assignees,labels,milestone,url"
+        original = json.loads(gh("issue", "view", str(number), "-R", conf["repo"], "--json", fields))
+        if original["state"] != "OPEN":
+            raise ValueError(f"issue #{number} is not open; no change")
+        if original["title"] == title:
+            continue
+        if original["title"] != before:
+            raise ValueError(f"issue #{number} title changed since approved register; no overwrite")
+        gh("issue", "edit", str(number), "-R", conf["repo"], "--title", title)
+        actual = json.loads(gh("issue", "view", str(number), "-R", conf["repo"], "--json", fields))
+        expected = dict(original, title=title)
+        if actual != expected:
+            raise ValueError(f"issue #{number} readback differs beyond requested title")
+        changed += 1
+        print(f"retitled #{number}: {title}")
+    return changed
+
+
+def save_sync_map(mp):
+    """Publish a whole sync map and make the checkpoint durable before returning."""
+    checkpoint = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=D,
+                                         prefix=".map-create-", delete=False) as out:
+            checkpoint = out.name
+            json.dump(mp, out, indent=1)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(checkpoint, f"{D}/map.json")
+        directory = os.open(D, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if checkpoint is not None and os.path.exists(checkpoint):
+            os.unlink(checkpoint)
+
+
+def main(args):
+    if args[:1] == ["repair-titles"]:
+        if len(args) != 2:
+            raise ValueError("repair-titles requires one explicit JSON register")
+        conf = json.load(open(f"{D}/config.json"))
+        global PRIVATE_TERMS, PRODUCT_TERMS, FALLBACK_TITLE
+        FALLBACK_TITLE = conf.get("fallback_title") or FALLBACK_TITLE
+        PRIVATE_TERMS = re.compile(conf["private_terms"], re.I) if conf.get("private_terms") else None
+        PRODUCT_TERMS = re.compile(conf["product_terms"], re.I) if conf.get("product_terms") else None
+        import fcntl
+        with open(f"{D}/.lock", "a") as title_lock:
+            try:
+                fcntl.flock(title_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("sync is active; title repair was not run")
+            repair_titles(conf, json.load(open(args[1])))
+        return
+    if args[:1] == ["--selftest"]:
+        return selftest()
+    if args[:1] not in ([], ["plan"], ["sync"]):  # anything else (e.g. --help) used to fall through to an unlocked write sync
+        print(__doc__)
+        return
+    if args[:1] == ["sync"]:  # one sync at a time: two would race on map.json and could create duplicate issues
+        import fcntl
+        lock = open(f"{D}/.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+    conf = json.load(open(f"{D}/config.json"))
+    FALLBACK_TITLE = conf.get("fallback_title") or FALLBACK_TITLE
+    PRIVATE_TERMS = re.compile(conf["private_terms"], re.I) if conf.get("private_terms") else None
+    PRODUCT_TERMS = re.compile(conf["product_terms"], re.I) if conf.get("product_terms") else None
+    people = json.load(open(os.path.expanduser(conf["people_from"])))["people"] if conf.get("people_from") else []
+    mp = json.load(open(f"{D}/map.json")) if os.path.exists(f"{D}/map.json") else {}
+    dry = not args or args[0] == "plan"
+    keep_open = conf.get("keep_open_issues", [])
+    if not isinstance(keep_open, list) or any(type(n) is not int or n <= 0 for n in keep_open):
+        raise ValueError("keep_open_issues must be a list of positive issue numbers")
+    keep_open = set(keep_open)
+    repo, owner, num = conf["repo"], conf["owner"], str(conf["project"])
+    holds = {k.removeprefix("pending-create:") for k in mp if k.startswith("pending-create:")}
+    todo = [c for c in cards(conf) if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp or c["id"] in holds)]
+    if dry:
+        new = [c for c in todo if c["id"] not in holds and c["id"] not in mp and not referenced_issue(c)]
+        held = sum(c["id"] in holds for c in todo)
+        issues = open_issues(repo) if new else []
+        same = {c["id"]: same_work_issues(c, issues, mp) for c in new}
+        adopt = sum(len(v) == 1 for v in same.values())
+        several = sum(len(v) > 1 for v in same.values())
+        print(f"{len(todo)} cards mirrored: {len(new) - adopt - several} new issues, {len(todo) - len(new) - held} existing"
+              + (f", {adopt} open issue(s) to adopt" if adopt else "") + (f", {several} with several matching open issues" if several else "")
+              + (f", {held} create outcome(s) to check" if held else ""))
+        every = cards(conf)
+        for c in todo:
+            d = desired(c, conf, people)
+            if c["status"] == "done":
+                if (mp.get(c["id"]) or referenced_issue(c)) in keep_open:
+                    d["status"] = "Held (manual completion)"
+                elif unfinished_issue_work(c, every, mp):
+                    d["status"] = "Held (unfinished work)"
+                elif not mp.get(f"created:{c['id']}"):
+                    d["status"] = "Done only if closed"
+            tag = ("CHECK" if c["id"] in holds else
+                   f"#{mp.get(c['id']) or referenced_issue(c)}" if (c["id"] in mp or referenced_issue(c)) else
+                   f"ADOPT #{same[c['id']][0]}" if len(same[c["id"]]) == 1 else
+                   "SEVERAL " + ",".join(f"#{x}" for x in same[c["id"]]) if same[c["id"]] else "NEW")
+            print(f"  {tag:5} {d['status'] or '-':24} {d['milestone'] or '-':22} {','.join(d['assignees']) or '-':40} {d['title'][:70]}")
+        return
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # taken before reading GitHub
+    noted = pull_back(conf, mp, {c["id"]: c for c in cards(conf)}, people, now_iso)
+    save_sync_map(mp)
+    if noted:
+        print(f"kanban-github: {len(noted)} change(s) from people on GitHub copied to their cards")
+    proj = json.loads(gh("project", "view", num, "--owner", owner, "--format", "json"))
+    fields = json.loads(gh("project", "field-list", num, "--owner", owner, "--format", "json", "--limit", "200"))["fields"]
+    sf = next(f for f in fields if f["name"] == "Status")
+    opts = {o["name"]: o["id"] for o in sf.get("options", [])}
+    wf = next((f for f in fields if f["name"] == "Waiting on"), None)
+    if not wf:
+        gh("project", "field-create", num, "--owner", owner, "--name", "Waiting on", "--data-type", "TEXT")
+        fields = json.loads(gh("project", "field-list", num, "--owner", owner, "--format", "json", "--limit", "200"))["fields"]
+        wf = next(f for f in fields if f["name"] == "Waiting on")
+    ordered = "milestone_steps" in conf
+    ms = {m["title"]: m["number"] for m in json.loads(gh("api", f"repos/{repo}/milestones?state=all&per_page=100"))
+          if not ordered or (m.get("state") == "open" and m.get("due_on") is None)}
+    for w in conf.get("weeks", []) if not ordered else ():
+        if w["title"] not in ms:
+            m = json.loads(gh("api", f"repos/{repo}/milestones", "-f", f"title={w['title']}", "-f", f"due_on={w['due']}T23:59:59Z",
+                              "-f", f"description=v1.0 week {w['start']} to {w['due']}"))
+            ms[w["title"]] = m["number"]
+    have = {x["name"] for x in json.loads(gh("label", "list", "-R", repo, "--limit", "200", "--json", "name"))}
+    for lb in CODE_LABELS.values():
+        if lb not in have:
+            gh("label", "create", lb, "-R", repo, "--color", "B60205" if lb == "go-live" else "C5DEF5",
+               "--description", "Must be done before production go-live" if lb == "go-live" else "Deferred until after launch")
+    if conf.get("owner_label") and conf["owner_label"] not in have:
+        gh("label", "create", conf["owner_label"], "-R", repo, "--color", "C5DEF5", "--description", "Owned by people outside GitHub")
+    changed = 0
+    every = cards(conf)
+    # Board workflows and people can move a lane behind the sync's back; the state cache below would never notice.
+    # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself; a few
+    # cards per run, each stamped as it goes, so a refresh never makes one run long or restarts when one is cut short.
+    refresh_after = float(conf.get("full_refresh_hours", 6)) * 3600
+    refreshes = 0
+    unresolved, ambiguous = [], []
+    for c in todo:
+        if c["id"] in holds:
+            unresolved.append(c["id"])
+            continue  # an earlier issue create may have committed; no automatic retry or binding
+        old = mp.get(c["id"])
+        n = linked_issue(c, mp, lambda x: issue_state(repo, x))
+        if old and n != old:  # steered by the assignee: link the new issue afresh; the old one is left as it is
+            for k in ("created", "init", "title", "state", "noted", "closed", "code", "refreshed"):
+                mp.pop(f"{k}:{c['id']}", None)
+            mp[c["id"]] = n
+            save_sync_map(mp)
+            print(f"relinked {c['id']} from #{old} to #{n} (its assignee's 'Coding issue' comment); #{old} left unchanged")
+        # Block both explicit close and project Done (which can auto-close).
+        if c["status"] == "done" and (n in keep_open or unfinished_issue_work(c, every, mp)):
+            continue
+        d = desired(c, conf, people)
+        if ordered and d["milestone"] not in ms:
+            d["milestone"] = None  # missing or closed: don't recreate or infer a replacement
+        created = c["id"] in mp and mp.get(f"created:{c['id']}")
+        if not n:  # an open issue may already carry this work: adopt it like a referenced one instead of creating
+            same = same_work_issues(c, open_issues(repo), mp)
+            if len(same) > 1:
+                print(f"kanban-github: {c['id']} matches several open issues ({', '.join(f'#{x}' for x in same)}); none created. "
+                      "Name the right one as 'issue #N' early in the card body, or close the duplicates.", file=sys.stderr)
+                ambiguous.append(c["id"])
+                continue
+            if same:
+                n = same[0]
+                print(f"adopted open #{n} for {c['id']} (same code and title, or named in its body); no new issue")
+        if not n:
+            args_ = ["issue", "create", "-R", repo, "--title", d["title"], "--body", d["body"]]
+            for a in d["assignees"]:
+                args_ += ["--assignee", a]
+            for lb in d["labels"]:
+                args_ += ["--label", lb]
+            if d["milestone"]:
+                args_ += ["--milestone", d["milestone"]]
+            pending_key = f"pending-create:{c['id']}"
+            mp[pending_key] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            save_sync_map(mp)  # crash or error after this point is uncertain, not permission to create again
+            result = gh(*args_).strip().splitlines()
+            match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)", result[-1]) if result else None
+            if match is None:
+                raise RuntimeError("GitHub issue create returned no verified issue URL; check the pending create before retrying")
+            n = int(match[1])
+            mp[c["id"]], mp[f"created:{c['id']}"], mp[f"init:{c['id']}"] = n, True, True
+            mp[f"title:{c['id']}"] = d["title"]  # else a title changed before the next run never reached the issue
+            del mp[pending_key]
+            save_sync_map(mp)  # acknowledge before any fallible notice or project request
+            created = True
+            changed += 1
+            print(f"created #{n}: {d['title'][:80]}")
+            time.sleep(2)  # GitHub's content-creation limits
+        else:
+            mp[c["id"]] = n
+            first = not mp.get(f"init:{c['id']}")
+            # A done card whose issue was seen closed needs no view: nothing below would change it (a reopen clears this).
+            if c["status"] != "done":
+                mp.pop(f"closed:{c['id']}", None)
+            check_done = c["status"] == "done" and not mp.get(f"closed:{c['id']}")
+            if first or check_done:
+                iss = json.loads(gh("issue", "view", str(n), "-R", repo, "--json", "title,state,assignees,labels,milestone"))
+            edit = []
+            if first:  # owners, labels and week only when the issue is first linked: afterwards people's edits on GitHub win
+                cur = {a["login"] for a in iss["assignees"]}
+                edit += [x for a in d["assignees"] if a not in cur for x in ("--add-assignee", a)]
+                curl = {lb["name"] for lb in iss["labels"]}
+                edit += [x for lb in d["labels"] if lb not in curl for x in ("--add-label", lb)]
+                if d["milestone"] and not iss.get("milestone"):
+                    edit += ["--milestone", d["milestone"]]
+            if edit:
+                gh("issue", "edit", str(n), "-R", repo, *edit)
+                changed += 1
+            mp[f"init:{c['id']}"] = True
+            # A card retitled later (for example given a GO-LIVE code) carries the new title and week to the issue it
+            # created; the title code also keeps its go-live/post-launch label on the issue, created or referenced.
+            old_title = mp.get(f"title:{c['id']}")
+            if created and old_title not in (None, d["title"]):
+                title_edit = synced_title_edit(conf, repo, n, old_title, d)
+                if title_edit:
+                    gh("issue", "edit", str(n), "-R", repo, *title_edit)
+                    changed += 1
+            mp[f"title:{c['id']}"] = d["title"]
+            code = CODE_LABELS.get(c["title"].split(" ·")[0].strip())
+            if code and mp.get(f"code:{c['id']}") != code:
+                gh("issue", "edit", str(n), "-R", repo, "--add-label", code)
+                mp[f"code:{c['id']}"] = code
+                changed += 1
+            keep = conf.get("keep_open_label")
+            if check_done and keep and keep in {lb["name"] for lb in iss["labels"]}:
+                save_sync_map(mp)
+                continue  # a feature issue stays open and off Done until the feature itself ships; people close it
+            if check_done and created and iss["state"] == "OPEN":
+                gh("issue", "close", str(n), "-R", repo, "--reason", "completed")
+                changed += 1
+            if check_done and (iss["state"] != "OPEN" or created):
+                mp[f"closed:{c['id']}"] = True
+            elif check_done:
+                # The card only names this issue (a design or contract card for a build ticket) and it is still open, so the
+                # ticket is not built: board automation closes whatever is marked Done. It goes back to
+                # Backlog once; after that, lanes set by people or other cards stay. A merged PR or a person closes it.
+                d["status"], d["waiting"] = "Backlog", ""
+                if mp.get(f"state:{c['id']}") == ["Backlog", ""]:
+                    save_sync_map(mp)
+                    continue
+        if not mp.get(f"noted:{c['id']}"):  # tell the card's agents once where its GitHub issue is
+            note = (f"GitHub issue for this card: #{n} https://github.com/{repo}/issues/{n} . Post deliverables there "
+                    "as one comment each (screens and images inline, docs linked) so the team can review and approve "
+                    "on the dashboard; people's replies there come back to this card.")
+            try:
+                noted = subprocess.run([f"{H}/.local/bin/hermes", "kanban", "comment", c["id"], note, "--author", "github"],
+                                       capture_output=True, timeout=60).returncode == 0
+            except subprocess.TimeoutExpired:
+                # A slow Hermes CLI (during an update) must not stop the whole sync; unless it landed, retry next run.
+                noted = has_comment(c["id"], note)
+                print(f"kanban-github: the issue note for {c['id']} timed out ({'saved' if noted else 'retried next run'})",
+                      file=sys.stderr)
+            if noted:
+                mp[f"noted:{c['id']}"] = True
+        state = [d["status"], d["waiting"]]
+        if mp.get(f"state:{c['id']}") == state:
+            if refreshes >= REFRESH_BATCH or time.time() - float(mp.get(f"refreshed:{c['id']}", 0)) < refresh_after:
+                save_sync_map(mp)
+                continue  # nothing changed since the last run: skip the project calls
+            refreshes += 1
+        url = f"https://github.com/{repo}/issues/{n}"
+        try:
+            item = json.loads(gh("project", "item-add", num, "--owner", owner, "--url", url, "--format", "json"))["id"]
+        except (RuntimeError, ValueError, KeyError, TypeError) as e:
+            # A transient GitHub answer (empty or non-JSON) must not stop the whole sync; this card retries next run.
+            print(f"kanban-github: skipped {c['id']} this run: project item-add failed ({str(e)[:120]})", file=sys.stderr)
+            continue
+        try:
+            linked = json.loads(gh("api", "graphql", "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
+                                   "{issue(number:$n){closedByPullRequestsReferences(first:100,includeClosedPrs:true){totalCount nodes{state} pageInfo{hasNextPage}}}}}",
+                                   "-f", f"o={repo.split('/')[0]}", "-f", f"r={repo.split('/')[1]}", "-F", f"n={n}"))
+        except RuntimeError as e:
+            # A bare "#N" in a card title that is really a PR (or a deleted issue) must not stop the whole sync.
+            if "Could not resolve to an Issue" not in str(e):
+                raise
+            print(f"kanban-github: {c['id']} names #{n}, which is not an issue (a PR?); skipped. Write 'PR #{n}' in the title.",
+                  file=sys.stderr)
+            continue
+        has_pr = has_open_pr(linked["data"]["repository"]["issue"]["closedByPullRequestsReferences"])
+        lane = board_status(d["status"], opts)
+        if lane in opts and not has_pr:
+            gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", sf["id"],
+               "--single-select-option-id", opts[lane])
+        if d["waiting"]:
+            gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", wf["id"], "--text", d["waiting"])
+        else:
+            gh("project", "item-edit", "--id", item, "--project-id", proj["id"], "--field-id", wf["id"], "--clear")
+        mp[f"state:{c['id']}"] = state
+        mp[f"refreshed:{c['id']}"] = time.time()
+        save_sync_map(mp)
+    if mp.pop("_refreshed_at", None) is not None:  # the old whole-board refresh stamp
+        save_sync_map(mp)
+    if changed:
+        print(f"kanban-github: {changed} change(s)")
+    problems = ([f"{len(unresolved)} uncertain issue create outcome(s); use 'kanban-github plan' to identify CHECK rows"] if unresolved else []) + (
+        [f"{len(ambiguous)} card(s) match several open issues, so none was created ({', '.join(ambiguous)}); "
+         "see SEVERAL rows in 'kanban-github plan'"] if ambiguous else [])
+    if problems:  # a failed run is what the self-check reports
+        raise RuntimeError("; ".join(problems))
+
+
+def selftest():
+    weeks = [{"title": "Week 1 · 3–9 Mar", "start": "2031-03-03", "due": "2031-03-09"},
+             {"title": "Week 5 · 31 Mar–6 Apr", "start": "2031-03-31", "due": "2031-04-06"},
+             {"title": "Week 44 · 29 Dec–4 Jan", "start": "2031-12-29", "due": "2032-01-04"}]
+    assert week_for("A3 · 10–16 Mar: x", weeks) is None and week_for("A3 · 31 Feb: x", weeks) is None
+    assert week_for("A2 · 31 Mar–6 Apr: search page", weeks) == "Week 5 · 31 Mar–6 Apr"
+    assert week_for("A4 · 30 Dec: x", weeks) == week_for("A4 · 2 Jan: x", weeks) == "Week 44 · 29 Dec–4 Jan"
+    assert week_for("A1 · by 5 Mar: wording", weeks) == "Week 1 · 3–9 Mar"
+    people = [{"key": "a", "aliases": ["owner2"], "github": ["gh-a"]}, {"key": "f", "aliases": ["approver1"], "github": []}]
+    assert [p["key"] for p in owners("Human owner owner2; QA x. AC1 approver1 approves", people)] == ["a"]
+    # A Reporter line is private even when its alias resolves to a GitHub login.
+    rep_card = {"id": "t_r", "status": "ready", "kind": "", "reason": "", "assignee": "team-dev", "title": "R x",
+                "body": "Clean up the docs.\nReporter: owner2 (Owner Two).\nMore detail."}
+    conf = {"role_github": {"team-dev": ["gh-dev"]}}
+    d = desired(rep_card, conf, people)
+    plain = desired(dict(rep_card, body="Clean up the docs.\nMore detail."), conf, people)
+    assert dict(d, body="") == dict(plain, body="") and "owner2" not in d["body"] and "Reporter" not in d["body"], d
+    assert d["body"] == plain["body"].replace("docs.\n\n", "docs.\n\nReported by @gh-a.\n\n", 1), d  # only the attribution line
+    assert d["assignees"] == ["gh-dev"] and d["body"].startswith("Clean up the docs."), d
+    assert title_key("A1-APP #13 · 3–9 Mar: Delete it!") == ("A1-APP", ["3", "9", "mar", "delete", "it"])
+    issues = [{"number": 11, "title": "A1-APP · 3–9 Mar: delete it"}, {"number": 12, "title": "A1-QA · 3–9 Mar: delete it"}]
+    assert same_work_issues({"title": "A1-APP · 3-9 Mar: Delete it", "body": ""}, issues, {}) == [11]
+    assert same_work_issues({"title": "A1-APP · 3-9 Mar: Delete it", "body": ""}, issues, {"t_1": 11}) == []  # another card's
+    assert same_work_issues({"title": "A1-QA · other words", "body": "Checks issue #11 and #12."}, issues, {}) == [12]  # same code only
+    assert same_work_issues({"title": "Delete it", "body": "#11"}, issues, {}) == []  # no code: titles must match
+    assert same_work_issues({"title": "GO-LIVE · check x", "body": "on tracker #3"}, [{"number": 3, "title": "GO-LIVE · tracker"}], {}) == []
+    assert sanitize("See t_1234abcd and ~/work/x/docs/a.md in the Kanban card") == "See and in the task task"
+    global PRODUCT_TERMS
+    assert not public_text("Design: the report card")
+    PRODUCT_TERMS = re.compile(r"\breport cards?\b", re.I)
+    assert public_text("Design: the report card, \"This term\"") and public_text("Report cards on every page")
+    assert not public_text("Close the card") and not public_text("report card: see the parent card")
+    assert not public_text("subreport card") and not public_text("report kanban card")
+    PRODUCT_TERMS = None
+    assert status_for("scheduled", "", "waiting on approver1 for facts", people) == "Awaiting Human Approval"
+    assert status_for("scheduled", "", "waiting on capacity after v1.0", people) == "Paused"
+    assert status_for("scheduled", "", "waiting on capacity after v1.0 (guard off the path, owner2 2031-03-09)", people) == "Paused"
+    assert status_for("scheduled", "", "FOCUS HOLD (12 Mar): parked to save quota until A1 ships", people) == "Deferred"
+    assert status_for("scheduled", "", "post-launch: after go-live", people) == "Deferred"
+    assert status_for("scheduled", "", "Parked; FOCUS HOLD later", people) == "Paused"  # only a reason that starts with it
+    assert status_for("scheduled", "", "FOCUS HOLD: waiting on approver1 for facts", people) == "Awaiting Human Approval"
+    assert status_for("blocked", "", "FOCUS HOLD: x", people) == "Blocked"
+    assert status_for("triage", "", "", []) == "Backlog" and status_for("triage", "capability", "", []) == "Blocked"
+    assert board_status("Deferred", {"Deferred": "x", "Paused": "y"}) == "Deferred"
+    assert board_status("Deferred", {"Paused": "y"}) == "Paused" and board_status("Ready", {"Paused": "y"}) == "Ready"
+    names = {"gh-a": "Owner Two"}
+    assert describe_event({"event": "assigned", "actor": {"login": "gh-a"}, "assignee": {"login": "gh-b"}}, names) == "Owner Two assigned gh-b"
+    assert describe_event({"event": "assigned", "actor": {"login": "gh-b"}, "assigner": {"login": "gh-a"},
+                           "assignee": {"login": "gh-b"}}, names) == "Owner Two assigned gh-b"
+    assert describe_event({"event": "milestoned", "actor": {"login": "x"}, "milestone": {"title": "Week 2"}}, names) == "x set the week to Week 2"
+    mp0 = {}
+    assert pull_back({"repo": "o/r"}, mp0, {}, people, "2026-11-10T00:00:00Z") == [] and mp0["back_since"] == "2026-11-10T00:00:00Z"
+    assert WAKE_EVENTS == {"closed", "reopened"}   # labels, assignees and weeks are copied but don't wake a parked card
+    people[1]["name"] = "Approver One"
+    assert waiting_on("scheduled", "waiting on approver1 for facts", people) == "Approver One"
+    assert waiting_on("running", "waiting on approver1 for facts", people) == ""
+    assert waiting_on("scheduled", "waiting on capacity after v1.0", people) == ""
+    assert status_for("blocked", "needs_input", "", people) == "Needs Clarification" and status_for("running", "", "", people) == "In Progress"
+    conf = {"exclude_assignees": ["default"], "include_title": r"^[A-Z]\d+", "exclude_title": r"^Report"}
+    assert mirrored({"assignee": "dev", "title": "C3 · x"}, conf) and not mirrored({"assignee": "default", "title": "C3"}, conf)
+    assert not mirrored({"assignee": "dev", "title": "Report step"}, conf)
+    assert referenced_issue({"title": "Fix issue #54 now"}) == 54 and referenced_issue({"title": "QA PR #40 x"}) is None
+    assert referenced_issue({"title": "A6 source x", "body": "Implements issue #52 settings"}) == 52
+    assert referenced_issue({"title": "A3 x", "body": "see PR #40 first"}) is None
+    assert comment_issue(["done on issue #118", "https://github.com/o/r/issues/118 updated", "see issue #57 too"]) == 118
+    assert comment_issue(["issue #118", "issue #119"]) is None and comment_issue(["issue #5"]) is None
+    assert referenced_issue({"title": "A2-B x", "body": "", "comment_issue": 118}) == 118
+    # one "Coding issue: #N" comment by the assignee is enough; the latest one wins over the title, body and comments
+    assert coding_issue(["Coding issue: #72", "Started. Coding issue #55 (Week 5), draft PR #56"]) == 55
+    assert coding_issue(["Coding issue for this card is #72 (the sync had linked closed #68)"]) == 72
+    assert coding_issue(["**Coding issue:** #12", "Opened issue #13 and PR #14"]) == 12
+    assert coding_issue(["see issue #5", "the coding issue #6 belongs to another card"]) is None
+    assert referenced_issue({"title": "A1 #40 x", "body": "issue #41", "comment_issue": 42, "coding_issue": 43}) == 43
+    assert referenced_issue({"title": "QA PR #159: lib 1.2.3 (closes Dependabot #44)", "body": "fixes alert #44"}) is None
+    assert referenced_issue({"title": "Bump lib (security alert #7)", "body": ""}) is None
+    assert referenced_issue({"title": "Dependabot #44 fix, issue #45", "body": ""}) == 45
+    assert referenced_issue({"title": "A2d: purge (open the issue now; build after A2 #87)", "body": ""}) is None
+    assert referenced_issue({"title": "A2d #207: purge, blocked by issue #87", "body": ""}) == 207
+    assert referenced_issue({"title": "Clean up after sign-out #12", "body": ""}) == 12
+    global H
+    h0, H = H, tempfile.mkdtemp()
+    try:
+        os.makedirs(f"{H}/.hermes")
+        kc = sqlite3.connect(f"{H}/.hermes/kanban.db")
+        kc.executescript("create table tasks(id, status, assignee, title, body, block_kind);"
+                         "create table task_events(task_id, kind, payload, created_at);"
+                         "create table task_comments(id integer primary key, task_id, author, body, created_at);"
+                         "insert into tasks values ('t_a', 'ready', 'dev', 'C1 x', '', null);"
+                         "insert into task_comments(task_id, author, body, created_at) values ('t_a', 'dev', 'Coding issue: #7', 1),"
+                         "('t_a', 'admin', 'Coding issue: #8', 2), ('t_a', 'qa', 'Coding issue: #9', 3);")
+        kc.commit()
+        kc.close()
+        assert [c["coding_issue"] for c in cards({})] == [7]   # only the card's own assignee steers it
+    finally:
+        import shutil
+        shutil.rmtree(H, True)
+        H = h0
+    phase = {"id": "a", "status": "done", "title": "C18 x", "body": ""}
+    later = {"id": "b", "status": "scheduled", "title": "Report on issue #93", "body": ""}
+    assert unfinished_issue_work(phase, [phase, later], {"a": 93}) == ["b"]           # live linked work vetoes closing #93
+    assert unfinished_issue_work(phase, [phase, dict(later, status="done")], {"a": 93}) == []
+    qa = {"id": "q", "status": "ready", "title": "QA PR 12", "body": "Review the fix.\nIssue: #93 (Refs #50)\n"}
+    assert unfinished_issue_work(phase, [phase, qa], {"a": 93, "q": 99}) == ["q"]      # QA with its own issue names #93 as its deliverable
+    assert unfinished_issue_work(phase, [phase, dict(qa, body="Refs #93")], {"a": 93, "q": 99}) == []
+    sync_selftest()
+    print("kanban-github selftest ok")
+
+
+def sync_selftest():
+    """The sync loop against a fake gh: a done card whose issue is known closed is not viewed again, the refresh is
+    rolling and saved card by card, and the pull-back reads every page it needs (and no more)."""
+    import contextlib
+    import io
+    global D, cards, gh, REFRESH_BATCH
+    saved = D, cards, gh, REFRESH_BATCH
+    calls, fail, ev, cm = [], {"n=2"}, {}, {}
+
+    def fake_gh(*a, check=True):
+        calls.append(a)
+        page = re.search(r"[?&]page=(\d+)", a[1]) if a[0] == "api" else None
+        page = int(page[1]) if page else 1
+        if a[:2] == ("issue", "view"):
+            return json.dumps({"title": "x", "state": "OPEN" if a[2] == "3" else "CLOSED", "assignees": [], "labels": [], "milestone": None})
+        if a[:2] == ("project", "field-list"):
+            return json.dumps({"fields": [{"name": "Status", "id": "S", "options": [{"name": "Done", "id": "d"}, {"name": "Ready", "id": "r"},
+                                                                                         {"name": "Backlog", "id": "r2"}]},
+                                          {"name": "Waiting on", "id": "W"}]})
+        if a[:2] == ("api", "graphql"):
+            if a[-1] in fail:
+                raise RuntimeError("gh api graphql: HTTP 502")
+            return json.dumps({"data": {"repository": {"issue": {"closedByPullRequestsReferences": {
+                "totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}}}}}})
+        if a[0] == "api" and "/collaborators/" in a[1]:
+            if a[1].endswith("/stranger"):
+                raise RuntimeError("gh api: gh: Not Found (HTTP 404)")
+            return ""
+        if a[0] == "api" and "/issues?state=open" in a[1]:
+            return json.dumps([{"number": n, "title": "x", "author_association": r, **x} for n, r, x in (
+                (1, "NONE", {}), (2, "MEMBER", {}), (3, "OWNER", {"pull_request": {}}))])
+        if a[0] == "api":
+            return json.dumps(ev.get(page, []) if "/issues/events" in a[1] else cm.get(page, []) if "/issues/comments" in a[1] else [])
+        return {("project", "view"): '{"id": "P"}', ("project", "item-add"): '{"id": "I"}', ("issue", "list"): "[]",
+                ("issue", "create"): "https://github.com/o/r/issues/77\n",
+                ("label", "list"): '[{"name": "go-live"}, {"name": "post-launch"}]'}.get(a[:2], "")
+
+    def run():
+        calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                main(["sync"])
+            except RuntimeError as e:
+                assert "HTTP 502" in str(e), e
+        return (json.load(open(f"{D}/map.json")), [int(a[2]) for a in calls if a[:2] == ("issue", "view")],
+                [int(a[2]) for a in calls if a[:2] == ("issue", "close")], sum(a[:2] == ("project", "item-add") for a in calls))
+
+    board = [{"id": f"t_{i}", "status": "done" if i <= 3 else "ready", "assignee": "dev", "title": f"C{i} · work {i}",
+              "body": "", "kind": "", "reason": "", "comment_issue": None} for i in range(1, 7)]
+    mp = {"back_since": "2026-12-01T00:00:00Z", "_refreshed_at": 1, "closed:t_1": True}
+    for c in board:
+        i = int(c["id"][2:])
+        mp.update({c["id"]: i, f"created:{c['id']}": True, f"init:{c['id']}": True, f"noted:{c['id']}": True,
+                   f"title:{c['id']}": f"C{i} · work {i}", f"state:{c['id']}": ["Done" if i <= 3 else "Ready", ""]})
+    with tempfile.TemporaryDirectory() as tmp:
+        D, cards, gh, REFRESH_BATCH = tmp, (lambda conf: [dict(c) for c in board]), fake_gh, 2
+        try:
+            json.dump({"repo": "o/r", "owner": "o", "project": 1, "agent_logins": ["bot"]}, open(f"{D}/config.json", "w"))
+            json.dump(mp, open(f"{D}/map.json", "w"))
+            # a run cut short keeps the cards it already refreshed; the next run carries on from there
+            m, views, closes, adds = run()
+            assert views == [2] and "refreshed:t_1" in m and "refreshed:t_2" not in m and "_refreshed_at" in m, (views, m)
+            fail.clear()
+            m, views, closes, adds = run()
+            assert views == [2, 3] and closes == [3] and adds == 2, (views, closes, adds)  # #1 known closed: no view
+            assert all(m.get(f"closed:t_{i}") for i in (1, 2, 3)) and "_refreshed_at" not in m, m
+            assert {k for k in m if k.startswith("refreshed:")} == {"refreshed:t_1", "refreshed:t_2", "refreshed:t_3"}, m
+            m, views, closes, adds = run()
+            assert views == [] and closes == [] and adds == 2 and "refreshed:t_5" in m and "refreshed:t_6" not in m
+            # events are newest first: page 2 reaches back past the last run, so page 3 is never read; a reopen
+            # (even by an agent) makes the card's issue be viewed again
+            ev.update({1: [{"event": "labeled", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 999},
+                            "actor": {"login": "p"}, "label": {"name": "x"}}] * 100,
+                       2: [{"event": "reopened", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 2}, "actor": {"login": "bot"}},
+                           {"event": "closed", "created_at": "2000-01-01T00:00:00Z", "issue": {"number": 5}, "actor": {"login": "p"}}],
+                       3: [{"event": "closed", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 6}, "actor": {"login": "p"}}]})
+            m, views, closes, adds = run()
+            assert views == [2] and closes == [] and adds == 1 and "refreshed:t_6" in m, (views, closes, adds)
+            assert [a[1] for a in calls if "/issues/events" in a[1]] == [f"repos/o/r/issues/events?per_page=100&page={p}" for p in (1, 2)]
+            pages = dict(ev)
+            ev.clear()
+            assert run()[1:] == ([], [], 0)  # every card fresh and every done issue known closed: no per-card calls
+            ev.update(pages)
+            # a person's comment on the second page of comments reaches its card
+            cm.update({1: [{"issue_url": "https://api.github.com/repos/o/r/issues/999", "user": {"login": "p"},
+                            "created_at": "2099-01-01T00:00:00Z", "body": "x"}] * 100,
+                       2: [{"issue_url": "https://api.github.com/repos/o/r/issues/4", "user": {"login": who},
+                            "author_association": role, "created_at": "2099-01-01T00:00:00Z", "body": "hi"}
+                           for who, role in (("stranger", "NONE"), ("once", "CONTRIBUTOR"), ("p", "COLLABORATOR"))]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4, "t_6": 6},
+                                  {}, [], "x", dry=True)
+            assert notes == [("t_4", "[GitHub #4] p commented: hi", True)], notes  # #6 is only on the unread page 3
+            # anyone's answer or close also reaches the other cards whose wait on a person names the issue
+            wait = {i: {"id": i, "status": "scheduled", "reason": why} for i, why in (
+                ("t_4", "waiting on approver1 for the wording. See #4."), ("t_11", "waiting on approver1 for the wording. See #4."),
+                ("t_12", "waiting on approver1 for facts. See #44."), ("t_13", "Waiting for checks on #4"))}
+            ppl = [{"key": "f", "name": "Approver One", "discord": "1", "aliases": ["approver1"], "github": ["f-gh"]}]
+            with contextlib.redirect_stdout(io.StringIO()):
+                notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4}, wait, ppl, "x", dry=True)
+            assert [n[0] for n in notes] == ["t_4", "t_11"], notes
+            # a close by someone without access answers nothing, a colleague's does; a stranger's issue is never adopted
+            cm.clear()
+            ev.update({1: [{"event": "closed", "created_at": "2099-01-01T00:00:00Z", "issue": {"number": 4}, "actor": {"login": w}}
+                           for w in ("stranger", "colleague")]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                notes = pull_back({"repo": "o/r", "agent_logins": ["bot"]}, {"back_since": "2026-12-01T00:00:00Z", "t_4": 4}, wait, ppl, "x", dry=True)
+            assert [n[0] for n in notes] == ["t_4", "t_11"] and "stranger" not in str(notes), notes
+            assert [i["number"] for i in open_issues("o/r")] == [2]
+            # issue links (only #3 is open): a closed issue named only in the body is not adopted, one in the title is;
+            # the assignee's "Coding issue" comment relinks an already linked card to an open issue, never a closed one
+            ev.clear()
+            cm.clear()
+            board[:] = [dict(board[0], id="t_7", status="ready", title="C7 · follow-up", body="Follows up issue #5 from last week."),
+                        dict(board[0], id="t_8", status="ready", title="C8 · fix #5", body=""),
+                        dict(board[0], id="t_9", status="ready", title="C9 · x", coding_issue=3),
+                        dict(board[0], id="t_10", status="ready", title="C10 · y", coding_issue=5)]
+            json.dump({"back_since": "2026-12-01T00:00:00Z", "t_9": 9, "created:t_9": True, "init:t_9": True, "noted:t_9": True,
+                       "t_10": 10, "init:t_10": True, "noted:t_10": True}, open(f"{D}/map.json", "w"))
+            notes, real_run, real_sleep = [], subprocess.run, time.sleep
+            subprocess.run = lambda cmd, **k: (notes.append(cmd[3:5]), subprocess.CompletedProcess(cmd, 0))[1]
+            time.sleep = lambda s: None
+            try:
+                m = run()[0]
+            finally:
+                subprocess.run, time.sleep = real_run, real_sleep
+            assert sorted(t for t, _ in notes) == ["t_7", "t_8", "t_9"], notes   # each new or changed link is noted once
+            assert "GitHub issue for this card: #3 " in dict(notes)["t_9"], notes
+            assert (m["t_7"], m["t_8"], m["t_9"], m["t_10"]) == (77, 5, 3, 10), m
+            assert "created:t_9" not in m and m["created:t_7"] and "created:t_10" not in m, m
+            assert not [a for a in calls if a[:2] == ("issue", "edit") and a[2] == "9"], calls   # the old issue is left as it is
+            # a card note that times out doesn't stop the sync: the card is still synced and the note is sent next run
+            def slow(cmd, **k):
+                raise subprocess.TimeoutExpired(cmd, 60)
+            board[:] = [dict(board[0], id="t_12", status="ready", title="C12 · fix #5", body="")]
+            json.dump({"back_since": "2026-12-01T00:00:00Z"}, open(f"{D}/map.json", "w"))
+            subprocess.run, real_has = slow, has_comment
+            try:
+                for landed in (False, True):
+                    globals()["has_comment"] = lambda card, body: landed
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        m, _, _, adds = run()
+                    assert m["t_12"] == 5 and bool(m.get("noted:t_12")) == landed and (landed or adds == 1), (m, adds)
+            finally:
+                subprocess.run, globals()["has_comment"] = real_run, real_has
+            # a done card that only names open #3 (a design card for a build ticket) neither closes it nor marks it Done:
+            # Backlog once, then hands off, even when a refresh is due; a closed named issue (#5) still gets Done
+            for issue, want in ((3, "r2"), (5, "d")):
+                board[:] = [dict(board[0], id="t_11", status="done", title=f"Design for ticket (A5 #{issue})", body="")]
+                json.dump({"back_since": "2026-12-01T00:00:00Z", "t_11": issue, "init:t_11": True, "noted:t_11": True,
+                           "state:t_11": ["Ready", ""]}, open(f"{D}/map.json", "w"))
+                m, views, closes, adds = run()
+                lanes = [a[-1] for a in calls if a[:2] == ("project", "item-edit") and "--single-select-option-id" in a]
+                assert (closes, lanes) == ([], [want]), (issue, closes, lanes)
+                m["refreshed:t_11"] = 0
+                json.dump(m, open(f"{D}/map.json", "w"))
+                assert run()[2:] == ([], 0 if issue == 3 else 1), (issue, calls)
+        finally:
+            D, cards, gh, REFRESH_BATCH = saved
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

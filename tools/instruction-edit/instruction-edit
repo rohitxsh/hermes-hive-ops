@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""instruction-edit: agents ask the machine's assistant to change a repo instruction file
+(AGENTS.md, CLAUDE.md, SOUL.md, .cursorrules at any depth) instead of waiting for a person. Hermes blocks agents'
+file tools from writing these files; the assistant reviews the exact change and commits it on the branch.
+
+  instruction-edit request WORKTREE PATH [NEWFILE] --why TEXT [--card ID] [--pr N]
+        (agent) queue the full new content of PATH (relative to the git WORKTREE) for review. Without NEWFILE it
+        asks for review of PATH as it already stands on the branch (a coding CLI changed it): the diff is against
+        the branch's merge base with origin's default branch. Prints the id and the park line: park the card with
+        `claude-runs/instr-<id>` and the attention job wakes it when decided.
+  instruction-edit list                    pending requests
+  instruction-edit show ID                 the request and the full diff against the default branch that apply approves
+  instruction-edit apply ID [--note TEXT]  (assistant) write the file and commit only that path on the branch with
+        the trailers `Instruction-file-review: approved instr-<id>` and `Instruction-file-sha256: <path> <sha256>`;
+        for an as-is request, an empty commit with the same trailers approving the content already there
+  instruction-edit reject ID REASON        (assistant) decline, saying what to change; the card wakes
+  instruction-edit audit REPO [--days N] [--ref REF] [--no-fetch] [--report]
+        every `Instruction-file-sha256` trailer on the default branch in the last N days (default 3) must match an
+        approval this machine's assistant recorded (same id, path and content hash); prints mismatches and exits 1,
+        `--report` also files them with report-issue. Run daily from cron. The trailer can be forged by anything
+        that can commit as the agent account; the audit makes a forged or stray approval visible, it can't stop one.
+        All profiles share one Unix user, so a profile check is a guard rail against mistakes, not a security boundary.
+  instruction-edit --selftest
+
+apply/reject run only as the machine's assistant (default profile); agents' runs are refused. apply refuses when
+the file changed after the request (ask for a fresh one). It never pushes: the requesting agent pushes its branch.
+Requests live in ~/agents/instruction-edits/<id>/; status in ~/.local/state/claude-runs/instr-<id>.status.
+"""
+import argparse
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+
+H = os.path.expanduser("~")
+STORE = os.environ.get("INSTRUCTION_EDIT_DIR", f"{H}/agents/instruction-edits")
+RUNS = os.environ.get("CODING_RUN_DIR", f"{H}/.local/state/claude-runs")
+PROTECTED = {"agents.md", "claude.md", "soul.md", ".cursorrules"}
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def profile():
+    hermes_dir = os.path.realpath(f"{H}/.hermes")
+    home = os.path.realpath(os.environ.get("HERMES_HOME") or hermes_dir)
+    return "default" if home == hermes_dir else os.path.basename(home)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path):
+    return open(path, "rb").read() if os.path.exists(path) else None
+
+
+def committed(wt, rel):
+    r = subprocess.run(["git", "-C", wt, "show", f"HEAD:{rel}"], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def git(wt, *args, check=True):
+    return subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, check=check).stdout.strip()
+
+
+def load(rid):
+    d = os.path.join(STORE, rid)
+    if not os.path.isfile(os.path.join(d, "meta.json")):
+        sys.exit(f"no request {rid}")
+    return d, json.load(open(os.path.join(d, "meta.json")))
+
+
+def save(d, meta):
+    json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)
+
+
+def status(rid, line, summary):
+    os.makedirs(RUNS, exist_ok=True)
+    open(os.path.join(RUNS, f"instr-{rid}.summary.txt"), "w").write(summary + "\n")
+    open(os.path.join(RUNS, f"instr-{rid}.status"), "w").write(line + "\n")
+
+
+def merge_base(wt):
+    for ref in ("origin/HEAD", "origin/main", "origin/master"):
+        mb = git(wt, "merge-base", "HEAD", ref, check=False)
+        if mb:
+            return mb
+    return None
+
+
+def diff(meta, d):
+    # Everything the approval covers: the stored content against the default branch, not against the working tree, which
+    # may hold changes nobody reviewed (or hide committed ones).
+    mb = merge_base(meta["worktree"])
+    r = subprocess.run(["git", "-C", meta["worktree"], "show", f"{mb or 'HEAD'}:{meta['path']}"], capture_output=True)
+    cur = r.stdout if r.returncode == 0 else b""
+    new = open(os.path.join(d, "new"), "rb").read()
+    return "".join(difflib.unified_diff(cur.decode(errors="replace").splitlines(True), new.decode(errors="replace").splitlines(True),
+                                        f"a/{meta['path']}", f"b/{meta['path']}"))
+
+
+def assistant_only(what):
+    if profile() != "default":
+        sys.exit(f"{what}: only the machine's assistant decides instruction-file requests (this run is profile {profile()}). "
+                 "Request it with `instruction-edit request` and park on claude-runs/instr-<id>.")
+
+
+def cmd_request(a):
+    wt = os.path.realpath(a.worktree)
+    if git(wt, "rev-parse", "--show-toplevel", check=False) != wt:
+        sys.exit(f"{wt} is not the top of a git worktree")
+    hermes = os.path.realpath(f"{H}/.hermes")
+    if wt.startswith(hermes + os.sep) and not wt.startswith(os.path.join(hermes, "kanban", "workspaces") + os.sep):
+        sys.exit("only repo instruction files; a profile's own SOUL changes through soul-learn or the owner")
+    rel = os.path.normpath(a.path)
+    if rel.startswith("..") or os.path.isabs(rel):
+        sys.exit("PATH must be relative to the worktree and inside it")
+    if os.path.basename(rel).lower() not in PROTECTED:
+        sys.exit(f"{rel} is not an instruction file; edit it yourself")
+    if os.path.realpath(os.path.dirname(os.path.join(wt, rel))) != os.path.join(os.path.realpath(wt), os.path.dirname(rel)).rstrip(os.sep):
+        sys.exit(f"a folder in {rel} is a symlink; request the change on the real path")
+    if os.path.islink(os.path.join(wt, rel)):
+        sys.exit(f"{rel} is a symlink; request the change on the file it points to")
+    mode = "as-is" if a.newfile is None else "new"
+    cur = committed(wt, rel) if mode == "as-is" else read(os.path.join(wt, rel))
+    new = cur if mode == "as-is" else read(a.newfile)
+    if new is None:
+        sys.exit(f"no file {a.newfile or rel}")
+    if mode == "new" and cur == new:
+        sys.exit("NEWFILE is identical to the current file; request without NEWFILE to have it reviewed as it stands")
+    rid = secrets.token_hex(3)
+    d = os.path.join(STORE, rid)
+    os.makedirs(d)
+    open(os.path.join(d, "new"), "wb").write(new)
+    meta = {"id": rid, "mode": mode, "worktree": wt, "path": rel, "why": a.why.strip(), "card": a.card, "pr": a.pr,
+            "branch": git(wt, "rev-parse", "--abbrev-ref", "HEAD", check=False), "base_sha256": sha(cur) if cur is not None else "absent",
+            "requested_by": profile(), "requested_at": now(), "state": "pending"}
+    save(d, meta)
+    status(rid, f"RUNNING {now()}", f"instruction-file request instr-{rid} waiting for the assistant's review")
+    note = f"instruction-file edit needed: instr-{rid} {rel}" + (f" PR #{a.pr}" if a.pr else "") + (f" card {a.card}" if a.card else "") + \
+           f" — review with `instruction-edit show {rid}`, then apply or reject"
+    rep = shutil.which("report-issue")
+    if rep and not os.environ.get("INSTRUCTION_EDIT_NO_REPORT"):
+        subprocess.run([rep, note], capture_output=True)
+    print(f"instr-{rid} requested. Park the card with: claude-runs/instr-{rid} (the attention job wakes it when the assistant decides).")
+
+
+def cmd_list(a):
+    if not os.path.isdir(STORE):
+        return
+    for rid in sorted(os.listdir(STORE)):
+        p = os.path.join(STORE, rid, "meta.json")
+        if os.path.isfile(p):
+            m = json.load(open(p))
+            if a.all or m["state"] == "pending":
+                print(f"instr-{rid}  {m['state']:8} {m['requested_at'][:16]}  {m['requested_by']:14} {m['path']}  PR {m.get('pr') or '-'}  {m['why'][:80]}")
+
+
+def cmd_show(a):
+    d, m = load(a.id.removeprefix("instr-"))
+    print(json.dumps({k: m[k] for k in m if k != "worktree"} | {"worktree": m["worktree"]}, indent=1))
+    print(diff(m, d) or "(no difference from the default branch)")
+
+
+def cmd_apply(a):
+    assistant_only("apply")
+    rid = a.id.removeprefix("instr-")
+    d, m = load(rid)
+    if m["state"] != "pending":
+        sys.exit(f"instr-{rid} is already {m['state']}")
+    target = os.path.join(m["worktree"], m["path"])
+    if os.path.realpath(target) != os.path.join(os.path.realpath(m["worktree"]), m["path"]):   # changed since the request?
+        sys.exit(f"{m['path']} now leads somewhere else through a symlink; reject it")
+    cur = committed(m["worktree"], m["path"]) if m.get("mode") == "as-is" else read(target)
+    if (sha(cur) if cur is not None else "absent") != m["base_sha256"]:
+        sys.exit(f"{m['path']} changed after the request; reject it and ask for a fresh request")
+    new = open(os.path.join(d, "new"), "rb").read()
+    msg = f"docs(instructions): {m['why'].splitlines()[0][:72]}\n\n{m['why']}\n\n" \
+          f"Instruction-file-review: approved instr-{rid}\nInstruction-file-sha256: {m['path']} {sha(new)}\n"
+    if m.get("mode") == "as-is":
+        head = git(m["worktree"], "rev-parse", "HEAD")
+        new_commit = git(m["worktree"], "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", msg)
+        git(m["worktree"], "update-ref", "-m", f"instruction-edit approve instr-{rid}", "HEAD", new_commit, head)
+    else:
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        open(target, "wb").write(new)
+        git(m["worktree"], "add", "--", m["path"])
+        git(m["worktree"], "commit", "-q", "-m", msg, "--", m["path"])
+    commit = git(m["worktree"], "rev-parse", "HEAD")
+    m.update(state="applied", decided_at=now(), commit=commit, note=a.note, sha256=sha(new))
+    save(d, m)
+    status(rid, "DONE 0", f"instr-{rid} applied by the assistant: {m['path']} committed as {commit[:12]} on {m['branch']}. "
+                          f"Push your branch; do not amend or rewrite this commit." + (f" Note: {a.note}" if a.note else ""))
+    print(f"instr-{rid} applied: {commit[:12]}")
+
+
+def cmd_reject(a):
+    assistant_only("reject")
+    rid = a.id.removeprefix("instr-")
+    d, m = load(rid)
+    if m["state"] != "pending":
+        sys.exit(f"instr-{rid} is already {m['state']}")
+    m.update(state="rejected", decided_at=now(), reason=a.reason)
+    save(d, m)
+    status(rid, "DONE 1", f"instr-{rid} rejected by the assistant: {a.reason}")
+    print(f"instr-{rid} rejected")
+
+
+def cmd_audit(a):
+    repo = os.path.realpath(a.repo)
+    if not a.no_fetch:
+        git(repo, "fetch", "-q", "origin", check=False)
+    ref = a.ref or next((r for r in ("origin/HEAD", "origin/main", "origin/master")
+                         if git(repo, "rev-parse", "--verify", "-q", r, check=False)), None)
+    if not ref:
+        sys.exit(f"no default branch ref in {repo}")
+    out = git(repo, "log", ref, f"--since={a.days} days ago", "--format=%H%x1f%B%x1e")
+    records = {}
+    if os.path.isdir(STORE):
+        for rid in os.listdir(STORE):
+            p = os.path.join(STORE, rid, "meta.json")
+            if os.path.isfile(p):
+                records[rid] = json.load(open(p))
+    checked, bad = 0, []
+    for entry in filter(None, (e.strip() for e in out.split("\x1e"))):
+        commit, _, body = entry.partition("\x1f")
+        ids = re.findall(r"^Instruction-file-review: approved instr-([0-9a-f]+)\s*$", body, re.M)
+        for path, digest in re.findall(r"^Instruction-file-sha256: (\S+) ([0-9a-f]{64})\s*$", body, re.M):
+            checked += 1
+            ok = [i for i in ids if records.get(i, {}).get("state") == "applied" and records[i]["path"] == path
+                  and (records[i].get("sha256") or sha(open(os.path.join(STORE, i, "new"), "rb").read())) == digest]
+            if not ok:
+                bad.append(f"{commit[:12]} {path} {digest[:12]} (ids {', '.join(ids) or 'none'}): no matching approval recorded by this machine's assistant")
+    for b in bad:
+        print("UNRECORDED", b)
+    if bad and a.report and shutil.which("report-issue"):
+        subprocess.run([shutil.which("report-issue"), f"instruction-file audit: {len(bad)} approval trailer(s) on {ref} with no matching "
+                        f"assistant record; check who made them: " + "; ".join(bad)[:900]], capture_output=True)
+    print(f"audit {'FAILED' if bad else 'ok'}: {checked} approval trailer(s) on {ref} in {a.days} days, {len(bad)} unrecorded")
+    sys.exit(1 if bad else 0)
+
+
+def selftest():
+    tmp = tempfile.mkdtemp()
+    env = dict(os.environ, INSTRUCTION_EDIT_DIR=f"{tmp}/store", CODING_RUN_DIR=f"{tmp}/runs", INSTRUCTION_EDIT_NO_REPORT="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    env.pop("HERMES_HOME", None)
+    me = os.path.realpath(__file__)
+
+    def run(*args, home=None):
+        e = dict(env, **({"HERMES_HOME": home} if home else {}))
+        return subprocess.run([sys.executable, me, *args], capture_output=True, text=True, env=e)
+
+    wt = f"{tmp}/repo"
+    os.makedirs(f"{wt}/.github")
+    subprocess.run(["git", "init", "-q", wt], check=True)
+    open(f"{wt}/.github/AGENTS.md", "w").write("old line\n")
+    subprocess.run(["git", "-C", wt, "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", wt, "commit", "-qm", "init"], check=True, env=env)
+    open(f"{tmp}/new.md", "w").write("new line\n")
+    agent = f"{H}/.hermes/profiles/x-dev"
+    r = run("request", wt, ".github/AGENTS.md", f"{tmp}/new.md", "--why", "describe the new workflow", "--pr", "7", home=agent)
+    assert r.returncode == 0 and "claude-runs/instr-" in r.stdout, r.stderr
+    rid = r.stdout.split()[0].removeprefix("instr-")
+    assert open(f"{tmp}/runs/instr-{rid}.status").read().startswith("RUNNING")
+    assert "+new line" in run("show", rid).stdout
+    assert run("apply", rid, home=agent).returncode != 0, "agents must not apply"
+    os.symlink(".github/AGENTS.md", f"{wt}/CLAUDE.md")
+    assert "symlink" in run("request", wt, "CLAUDE.md", f"{tmp}/new.md", "--why", "x", home=agent).stderr
+    os.unlink(f"{wt}/CLAUDE.md")
+    assert run("request", wt, "README.md", f"{tmp}/new.md", "--why", "x").returncode != 0, "only instruction files"
+    r = run("apply", rid)
+    assert r.returncode == 0, r.stderr
+    log = subprocess.run(["git", "-C", wt, "log", "-1", "--format=%B"], capture_output=True, text=True).stdout
+    assert f"Instruction-file-review: approved instr-{rid}" in log and sha(b"new line\n") in log, log
+    assert open(f"{wt}/.github/AGENTS.md").read() == "new line\n"
+    assert open(f"{tmp}/runs/instr-{rid}.status").read().startswith("DONE 0")
+    open(f"{tmp}/new2.md", "w").write("third\n")
+    rid2 = run("request", wt, ".github/AGENTS.md", f"{tmp}/new2.md", "--why", "y", home=agent).stdout.split()[0].removeprefix("instr-")
+    open(f"{wt}/.github/AGENTS.md", "w").write("changed meanwhile\n")
+    assert run("apply", rid2).returncode != 0, "base changed must refuse"
+    assert run("reject", rid2, "file changed; request again").returncode == 0
+    assert open(f"{tmp}/runs/instr-{rid2}.status").read().startswith("DONE 1")
+    assert run("list").stdout.strip() == ""
+    subprocess.run(["git", "-C", wt, "commit", "-qam", "coding CLI wrote it"], check=True, env=env)
+    open(f"{wt}/staged.txt", "w").write("unrelated\n")
+    subprocess.run(["git", "-C", wt, "add", "staged.txt"], check=True)
+    subprocess.run(["git", "-C", wt, "update-ref", "refs/remotes/origin/main", "HEAD~1"], check=True)
+    rid3 = run("request", wt, ".github/AGENTS.md", "--why", "coding CLI edit", home=agent).stdout.split()[0].removeprefix("instr-")
+    open(f"{wt}/.github/AGENTS.md", "w").write("new line\n")   # an uncommitted revert must not hide the committed change
+    assert "+changed meanwhile" in run("show", rid3).stdout, "show must print what apply approves"
+    open(f"{wt}/.github/AGENTS.md", "w").write("changed meanwhile\n")
+    before = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    r = run("apply", rid3)
+    assert r.returncode == 0, r.stderr
+    log = subprocess.run(["git", "-C", wt, "log", "-1", "--format=%B"], capture_output=True, text=True).stdout
+    assert sha(b"changed meanwhile\n") in log and subprocess.run(["git", "-C", wt, "diff", "--stat", before.strip(), "HEAD"],
+        capture_output=True, text=True).stdout.strip() == "", "as-is approval is an empty commit"
+    assert "staged.txt" in subprocess.run(["git", "-C", wt, "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout, \
+        "staged work stays staged"
+    r = run("audit", wt, "--ref", "HEAD", "--no-fetch", "--days", "1")
+    assert r.returncode == 0 and "2 approval trailer(s)" in r.stdout, r.stdout + r.stderr
+    subprocess.run(["git", "-C", wt, "commit", "-q", "--allow-empty", "-m",
+                    f"forged\n\nInstruction-file-review: approved instr-{rid}\nInstruction-file-sha256: .github/AGENTS.md {'0' * 64}"],
+                   check=True, env=env)
+    r = run("audit", wt, "--ref", "HEAD", "--no-fetch", "--days", "1")
+    assert r.returncode == 1 and "UNRECORDED" in r.stdout, r.stdout
+    shutil.rmtree(tmp)
+    print("selftest ok")
+
+
+def main():
+    if sys.argv[1:] == ["--selftest"]:
+        return selftest()
+    p = argparse.ArgumentParser(prog="instruction-edit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    q = s.add_parser("request")
+    q.add_argument("worktree"); q.add_argument("path"); q.add_argument("newfile", nargs="?")
+    q.add_argument("--why", required=True); q.add_argument("--card"); q.add_argument("--pr")
+    q.set_defaults(f=cmd_request)
+    q = s.add_parser("list"); q.add_argument("--all", action="store_true"); q.set_defaults(f=cmd_list)
+    q = s.add_parser("show"); q.add_argument("id"); q.set_defaults(f=cmd_show)
+    q = s.add_parser("apply"); q.add_argument("id"); q.add_argument("--note"); q.set_defaults(f=cmd_apply)
+    q = s.add_parser("reject"); q.add_argument("id"); q.add_argument("reason"); q.set_defaults(f=cmd_reject)
+    q = s.add_parser("audit"); q.add_argument("repo"); q.add_argument("--days", type=int, default=3); q.add_argument("--ref")
+    q.add_argument("--no-fetch", action="store_true"); q.add_argument("--report", action="store_true"); q.set_defaults(f=cmd_audit)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

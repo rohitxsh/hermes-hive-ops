@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""coding-run: start, check and resume a detached Claude Code or Codex CLI coding run, the same way
+for every agent (agents had written 160+ one-off launcher scripts with eight different status formats, and some
+runs died with `claude: command not found` because PATH was missing).
+
+  coding-run start NAME --cwd DIR (--prompt-file FILE | --prompt TEXT) [--codex] [--model M] [--effort LEVEL]
+                   [--resume SESSION_ID] [--max-turns N] [--heavy] [--no-gate]
+  coding-run exec NAME --cwd DIR [--heavy] -- COMMAND [ARG ...]
+                             any other long command (local precheck, build, test suite) the same way: detached, NAME.log,
+                             RUNNING then DONE <exit code>, last log lines as the summary, same wake and status
+  coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
+  coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
+                             interactive chat run it as one background terminal job with notify_on_complete
+  coding-run log NAME        the last 60 lines of the run's output (tail works too)
+  coding-run list            the runs that are queued or running now
+  coding-run stop NAME       stop your own run (queued or running) and mark it DONE 143
+  coding-run reap            mark RUNNING runs whose process is gone as DONE 125 so their cards wake (cron every 10 min)
+  coding-run --selftest
+
+Files in ~/.local/state/claude-runs/: NAME.prompt, NAME.status ("RUNNING <start time>", then "DONE <exit code>"),
+NAME.json (Claude Code) or NAME.jsonl (Codex), NAME.summary.txt (the result and its session id for --resume) and
+NAME.stderr. Park the card with `claude-runs/NAME` in the reason: the attention job wakes it when the status leaves
+RUNNING. The run is detached in its own session with ~/.local/bin on PATH and the caller's environment (minus DROP_ENV), so it
+outlives a scheduled run. Before starting it asks `quota-status --gate --claude-code` (or `--codex-cli`, with
+--model when given): paused refuses (exit 3) unless --no-gate. When only the coding-run slots are full, the run is
+QUEUED instead (a card was woken 5 times and lost the slot each time): it starts by itself, first come, first
+served, and its status says "RUNNING waiting for slot/gate" until then, so park on it as usual. If quota runs out or
+24 h pass while it waits, it ends as DONE 75 without starting. When the gate answers "ok api-key" (both subscriptions out
+and the owner allowed it), a --codex run uses the OpenAI API key for that run only; its summary says so. Mythos coding runs take ~/.local/state/mythos.lock
+themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4). --heavy
+runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
+"""
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import time
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+H = os.path.expanduser("~")
+RUNS = os.environ.get("CODING_RUN_DIR", f"{H}/.local/state/claude-runs")
+PATH = f"{H}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
+NAME = re.compile(r"^[\w.-]{1,120}$")
+# Account-wide hosted credentials a run never needs: runs use the local stack, deploys go through branches
+DROP_ENV = ("SUPABASE_ACCESS_TOKEN",)
+API_KEYS = ("CODEX_API_KEY", "OPENAI_API_KEY")
+CODING_CLI = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI")   # heavy-slot: "a coding CLI waits for this"; a detached run has none
+
+
+def child_env():
+    """The caller's environment for a run: ~/.local/bin on PATH, DROP_ENV and CODING_CLI left out."""
+    return {k: v for k, v in dict(os.environ, PATH=PATH).items() if k not in DROP_ENV + CODING_CLI}
+
+
+def openai_key():
+    """The sealed OpenAI key, read only when a run needs it; never written to the spec, a log or the command line."""
+    r = subprocess.run(["hermes-sealed-env", "llm-api"], capture_output=True, text=True, env=child_env())
+    return next((x.split("=", 1)[1] for x in r.stdout.splitlines() if x.startswith("OPENAI_API_KEY=")), "")
+
+
+def paths(name):
+    return {k: f"{RUNS}/{name}.{k}" for k in ("prompt", "status", "json", "jsonl", "stderr", "spec", "log")} | \
+           {"summary": f"{RUNS}/{name}.summary.txt"}
+
+
+def state(name):
+    try:
+        return open(paths(name)["status"]).read().strip()
+    except OSError:
+        return ""
+
+
+def pid_alive(spec):
+    try:
+        pid = int(spec.get("pid") or 0)
+        if pid <= 0:   # kill(0, 0) would test the caller's own process group
+            return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+# Owner: coding runs use the top models only. Claude Code runs Opus (Mythos stays allowed for security review),
+# Codex runs gpt-6.2-sol (astra stays allowed as the security-review fallback). Any other or missing model becomes the default.
+PINNED = {"claude": ("claude-opus-5-6", {"claude-opus-5-6", "claude-mythos-5-2"}),
+          "codex": ("gpt-6.2-sol", {"gpt-6.2-sol", "gpt-6.2-astra"})}
+
+
+def pinned_model(engine, model):
+    default, allowed = PINNED[engine]
+    return model if model in allowed else default
+
+
+def command(spec, p):
+    """The engine command line for a spec (the prompt text is passed as an argument, never through a shell)."""
+    if spec["engine"] == "cmd":
+        return list(spec["argv"])
+    prompt = open(p["prompt"]).read()
+    if spec["engine"] == "codex":
+        cmd = ["codex", "exec"] + (["resume", spec["resume"]] if spec.get("resume") else [])
+        if spec.get("model") and not spec.get("resume"):
+            cmd += ["-m", spec["model"]]
+        if spec.get("effort"):
+            cmd += ["-c", f"model_reasoning_effort={spec['effort']}"]
+        if spec.get("api_key"):   # Codex itself reads the key; the commands it runs don't get it
+            cmd += ["-c", f"shell_environment_policy.exclude={json.dumps(API_KEYS)}"]
+        return cmd + ["--dangerously-bypass-approvals-and-sandbox", "--json", "-o", p["summary"], prompt]
+    cmd = ["claude"] + (["-r", spec["resume"]] if spec.get("resume") else []) + ["-p", prompt,
+           "--dangerously-skip-permissions", "--max-turns", str(spec.get("max_turns") or (100 if spec.get("resume") else 200)),
+           "--output-format", "json"]
+    if spec.get("model"):
+        cmd += ["--model", spec["model"]]
+    if spec.get("effort"):
+        cmd += ["--effort", spec["effort"]]
+    return cmd
+
+
+def summarize(spec, p, rc):
+    """Write NAME.summary.txt for Claude runs (Codex writes its own with -o) and add the session id for --resume."""
+    sid, text = "", ""
+    if spec["engine"] == "cmd":
+        try:
+            text = "".join(open(p["log"]).readlines()[-40:])
+        except OSError:
+            text = "no log"
+        with open(p["summary"], "w") as fh:
+            fh.write(f"command: {' '.join(spec['argv'])[:300]}  exit: {rc}\n\n{text}")
+        return
+    if spec["engine"] == "claude":
+        try:
+            r = json.loads(open(p["json"]).read().strip().splitlines()[-1])
+            sid, text = r.get("session_id", ""), str(r.get("result", ""))
+            if r.get("is_error"):
+                text = "ERROR: " + text
+        except (OSError, ValueError, IndexError):
+            text = "no result JSON (see .stderr)"
+    else:
+        try:
+            for line in open(p["jsonl"]):
+                ev = json.loads(line)
+                sid = sid or ev.get("thread_id") or ev.get("session_id") or ""
+        except (OSError, ValueError):
+            pass
+        text = open(p["summary"]).read() if os.path.exists(p["summary"]) else "no summary (see .stderr)"
+    with open(p["summary"], "w") as fh:
+        paid = "  billed to: OpenAI API key" if spec.get("api_key") else ""
+        fh.write(f"engine: {spec['engine']}  exit: {rc}  session_id: {sid or '?'}{paid}\n\n{text.strip()[:20000]}\n")
+
+
+WAITING = "RUNNING waiting for slot/gate"   # quota-status doesn't count a status starting like this as a run
+QUEUE_POLL, QUEUE_MAX = 30, 24 * 3600
+MYTHOS_LOCK = f"{H}/.local/state/mythos.lock"
+
+
+def codes_without_access(argv):
+    """`claude -p` through exec has no write or test permissions; only a read-only review (plan mode) belongs there."""
+    text = " ".join(argv)
+    return bool(re.search(r"(^|[\s/])claude\s+(-\S+\s+)*-p\b", text)) and not re.search(r"--permission-mode[ =]plan\b", text)
+
+
+def slots_full(why):
+    """The gate refused only because every coding-run slot is taken or promised (not because of quota or a pause)."""
+    return bool(re.match(r"paused: \d+ coding runs are (already running|running and \d+ queued)", why))
+
+
+def wait_for_slot(spec, p):
+    """In the detached child of a queued run: poll the gate (it keeps the first-come order) until it opens.
+    Returns "" when the run may start, else why it won't."""
+    end = time.time() + QUEUE_MAX
+    while True:
+        rc, why = ask_gate(spec)
+        if rc != 1:
+            with open(p["status"], "w") as fh:
+                fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+            return ""
+        if not slots_full(why):
+            return why
+        if time.time() >= end:
+            return f"no free coding-run slot in {QUEUE_MAX // 3600} h ({why})"
+        time.sleep(QUEUE_POLL)
+
+
+def mythos_lock(spec, p):
+    """One Mythos coding run at a time. Returns the open lock file; the lock lasts until it is closed or the run ends."""
+    if spec["engine"] != "claude" or "mythos" not in (spec.get("model") or ""):
+        return None
+    import fcntl
+    lock = open(MYTHOS_LOCK, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        with open(p["status"], "w") as fh:
+            fh.write(f"{WAITING} (another Mythos run)\n")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spec["queued"] = not spec["no_gate"]   # quota may have changed meanwhile: ask again
+        if spec["no_gate"]:
+            with open(p["status"], "w") as fh:
+                fh.write(f"RUNNING {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    return lock
+
+
+def uses_heavy_slot(cmd):
+    """Recognize a direct slot or a slot launched by plain env assignments."""
+    i = 0
+    if os.path.basename(cmd[0]) == "env":
+        i = 1
+        if cmd[i:i + 1] == ["--"]:
+            i += 1
+        while i < len(cmd) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", cmd[i]):
+            i += 1
+    return i < len(cmd) and os.path.basename(cmd[i]) == "heavy-slot"
+
+
+def execute(name):
+    """Runs in the detached child: the engine, then the summary and DONE status."""
+    p = paths(name)
+    spec = json.load(open(p["spec"]))
+    lock = mythos_lock(spec, p)  # noqa: F841 (held until this function returns)
+    if spec.get("queued"):
+        why = wait_for_slot(spec, p)
+        if why:
+            with open(p["summary"], "w") as fh:
+                fh.write(f"engine: {spec['engine']}  exit: 75  session_id: ?\n\nNever started: it was queued for a coding-run "
+                         f"slot, then the gate said {why}. Nothing was changed; start it again when the gate is open.\n")
+            with open(p["status"], "w") as fh:
+                fh.write("DONE 75\n")
+            return
+    cmd = command(spec, p)
+    # a command that already goes through heavy-slot is not wrapped again (it waited on itself for 40 min)
+    if spec.get("heavy") and not uses_heavy_slot(cmd) and shutil.which("heavy-slot", path=PATH):
+        cmd = ["heavy-slot", "--"] + cmd
+    out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
+    env = child_env()
+    try:
+        if spec.get("api_key"):
+            env["CODEX_API_KEY"] = openai_key()
+            if not env["CODEX_API_KEY"]:
+                raise OSError("both subscriptions are out and there is no sealed OpenAI API key")
+        with open(out, "w") as o, open(p["stderr"], "w") as e:
+            rc = subprocess.run(cmd, cwd=spec["cwd"], stdout=o, stderr=subprocess.STDOUT if spec["engine"] == "cmd" else e,
+                                stdin=subprocess.DEVNULL, env=env).returncode
+    except OSError as err:
+        open(p["stderr"], "a").write(f"coding-run: could not start {cmd[0]}: {err}\n")
+        rc = 127
+    summarize(spec, p, rc)
+    with open(p["status"], "w") as fh:
+        fh.write(f"DONE {rc}\n")
+
+
+def ask_gate(spec):
+    """(exit code, answer) of the quota gate for this run."""
+    flag = "--codex-cli" if spec["engine"] == "codex" else "--claude-code"
+    cmd = ["quota-status", "--gate", flag] + (["--model", spec["model"]] if spec.get("model") and flag == "--claude-code" else [])
+    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=PATH))
+    spec["api_key"] = spec["engine"] == "codex" and r.returncode == 0 and r.stdout.startswith("ok api-key")
+    return r.returncode, r.stdout.strip()
+
+
+def gate(spec):
+    """Refuse (exit 3) on a pause; True when the run must queue because only the slots are full."""
+    if spec["no_gate"] or not shutil.which("quota-status", path=PATH):
+        return False
+    rc, why = ask_gate(spec)
+    if rc == 1 and slots_full(why):
+        return True
+    if rc == 1:
+        sys.exit(print(f"coding-run: not started, quota gate says {why}", file=sys.stderr) or 3)
+    if rc == 2:
+        print(f"coding-run: note, quota gate says {why}", file=sys.stderr)
+    return False
+
+
+def start(a):
+    if not NAME.match(a.name):
+        sys.exit("coding-run: NAME may hold only letters, digits, dot, dash and underscore")
+    if not os.path.isdir(a.cwd):
+        sys.exit(f"coding-run: --cwd {a.cwd} is not a directory")
+    if codes_without_access(getattr(a, "argv", None) or []):
+        sys.exit("coding-run: `claude -p` through exec can't write files or run tests. To code, use `coding-run start NAME --cwd DIR "
+                 "--prompt-file FILE --model M --effort LEVEL` (it takes the Mythos lock itself); for a read-only review add "
+                 "`--permission-mode plan`.")
+    if getattr(a, "argv", None) is None and (a.prompt is None) == (a.prompt_file is None):
+        sys.exit("coding-run: give exactly one of --prompt or --prompt-file")
+    os.makedirs(RUNS, exist_ok=True)
+    p = paths(a.name)
+    if state(a.name).startswith("RUNNING"):
+        try:
+            old = json.load(open(p["spec"]))
+        except (OSError, ValueError):
+            old = {}
+        if pid_alive(old):
+            sys.exit(print(f"coding-run: {a.name} is still running (pid {old.get('pid')})", file=sys.stderr) or 4)
+    if getattr(a, "argv", None) is not None:
+        spec = {"engine": "cmd", "argv": a.argv, "cwd": os.path.abspath(a.cwd), "heavy": a.heavy, "no_gate": True}
+    else:
+        engine = "codex" if a.codex else "claude"
+        spec = {"engine": engine, "cwd": os.path.abspath(a.cwd), "model": pinned_model(engine, a.model), "effort": a.effort,
+                "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
+        spec["queued"] = gate(spec)
+        text = a.prompt if a.prompt is not None else open(a.prompt_file).read()
+        if os.path.abspath(a.prompt_file or "") != p["prompt"]:
+            with open(p["prompt"], "w") as fh:
+                fh.write(text)
+    for k in ("json", "jsonl", "summary", "stderr", "log"):
+        if os.path.exists(p[k]):
+            os.remove(p[k])
+    with open(p["status"], "w") as fh:
+        fh.write(f"{WAITING if spec.get('queued') else 'RUNNING'} {dt.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    with open(p["spec"], "w") as fh:
+        json.dump(spec, fh)
+    child, spec["unit"] = launch([sys.executable, os.path.abspath(__file__), "_exec", a.name], spec["cwd"], a.name)
+    spec["pid"] = child.pid
+    with open(p["spec"], "w") as fh:
+        json.dump(spec, fh)
+    if spec.get("queued"):
+        print(f"queued {a.name} (pid {child.pid}): all coding-run slots are taken; it starts by itself when its turn comes, first come, "
+              f"first served. Don't start it again; park with claude-runs/{a.name}; check: coding-run status {a.name}")
+        return
+    print(f"started {a.name} ({'command' if spec['engine'] == 'cmd' else spec['engine']}, pid {child.pid}); park with claude-runs/{a.name}; "
+          f"check: coding-run status {a.name}")
+
+
+def launch(argv, cwd, name):
+    """Start the detached child in its own systemd user scope when possible, so restarting the gateway (whose
+    cgroup the caller lives in) doesn't kill the run (a restart left a precheck "RUNNING" forever).
+    OOMPolicy=continue: a test killed for lack of memory fails alone instead of ending the whole run.
+    Falls back to a plain new session when systemd-run --user isn't usable. Returns (process, scope unit or None)."""
+    import time
+    env = child_env()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    unit = "coding-run-" + re.sub(r"[^A-Za-z0-9_.-]", "-", name)[:80] + f"-{int(time.time())}"
+    kw = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if shutil.which("systemd-run", path=PATH) and not os.environ.get("CODING_RUN_NO_SCOPE"):
+        child = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "OOMPolicy=continue",
+                                  "--unit", unit] + argv, env=env, **kw)
+        time.sleep(1)
+        if child.poll() is None or child.returncode == 0:
+            return child, unit + ".scope"
+    return subprocess.Popen(argv, env=env, **kw), None
+
+
+def stop(name):
+    """Stop a run you started (everything in its scope, queued or running) and mark it DONE 143."""
+    import signal
+    p = paths(name)
+    try:
+        spec = json.load(open(p["spec"]))
+    except (OSError, ValueError):
+        print(f"{name}: unknown"); return 3
+    if not state(name).startswith("RUNNING"):
+        print(f"{name}: not running ({state(name)})"); return 0
+    pid = int(spec.get("pid") or 0)
+    if spec.get("unit") and pid_alive(spec):   # the scope also holds children that started their own session
+        subprocess.run(["systemctl", "--user", "stop", spec["unit"]], capture_output=True, timeout=120,
+                       env=dict(os.environ, XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+    if pid_alive(spec):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    with open(p["summary"], "w") as fh:
+        fh.write(f"engine: {spec.get('engine')}  exit: 143  session_id: ?\n\nStopped on request (coding-run stop).\n")
+    with open(p["status"], "w") as fh:
+        fh.write("DONE 143\n")
+    print(f"stopped {name}")
+    return 0
+
+
+def reap(names=None):
+    """Mark RUNNING runs whose process is gone as finished (DONE 125), so the attention job wakes their cards."""
+    done = []
+    for st in sorted(glob.glob(os.path.join(RUNS, "*.status"))):
+        name = os.path.basename(st)[:-len(".status")]
+        if (names and name not in names) or name.startswith("instr-"):   # instruction-edit requests wait for a review, not a process
+            continue
+        p = paths(name)
+        try:
+            spec = json.load(open(p["spec"]))
+        except (OSError, ValueError):
+            # a RUNNING status with no run record (written by hand or another tool) can never finish by itself
+            if not (state(name).startswith("RUNNING") and time.time() - os.path.getmtime(st) > 86400):
+                continue
+            spec = {"pid": -1}
+        # a record without a pid is a run still launching, or one whose launcher died: closed after two minutes
+        if state(name).startswith("RUNNING") and not pid_alive(spec) and (spec.get("pid") or time.time() - os.path.getmtime(st) > 120):
+            with open(p["summary"], "w") as fh:
+                fh.write(f"engine: {spec.get('engine')}  exit: 125  session_id: ?\n\nLost: the run's process ended without "
+                         "writing its result (for example a gateway restart killed it). See the .log; start it again.\n")
+            with open(p["status"], "w") as fh:
+                fh.write("DONE 125\n")
+            done.append(name)
+    return done
+
+
+def status(name):
+    reap([name])
+    s, p = state(name), paths(name)
+    if not s:
+        print(f"{name}: unknown (no {p['status']})")
+        return 3
+    print(s)
+    if os.path.exists(p["summary"]):
+        print(open(p["summary"]).read()[:3000])
+    if s.startswith("RUNNING"):
+        return 2
+    m = re.match(r"DONE (-?\d+)", s)
+    return 0 if m and m.group(1) == "0" else 1
+
+
+def show_log(name):
+    """The last lines of whichever output file the run writes."""
+    p = paths(name)
+    files = [p[k] for k in ("log", "jsonl", "json", "stderr") if os.path.exists(p[k]) and os.path.getsize(p[k])]
+    print(state(name) or f"{name}: unknown")
+    for f in files[:1]:
+        with open(f, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(f) - 6000))
+            print(f"{f} (end):", *fh.read().decode(errors="replace").splitlines()[-60:], sep="\n")
+    return 0 if state(name) else 3
+
+
+def running():
+    out = [(os.path.getmtime(f), os.path.basename(f)[:-7]) for f in glob.glob(f"{RUNS}/*.status")]
+    return [f"{n}  {state(n)}" for _, n in sorted(out) if state(n).startswith("RUNNING")]
+
+
+def wait(name, timeout):
+    import time
+    end = time.time() + timeout
+    while state(name).startswith("RUNNING") and time.time() < end:
+        time.sleep(15)
+    return status(name)
+
+
+def selftest_reap(d):
+    q = paths("lost1")
+    open(q["status"], "w").write("RUNNING 2026-12-21T00:00:00+02:00\n")
+    json.dump({"engine": "cmd", "pid": 2 ** 22 + 12345}, open(q["spec"], "w"))
+    assert reap() == ["lost1"] and state("lost1").startswith("DONE 125"), state("lost1")
+    o, f = paths("orphan1"), paths("fresh1")  # RUNNING status with no run record: closed only after 24 h
+    for x in (o, f):
+        open(x["status"], "w").write("RUNNING\n")
+    os.utime(o["status"], (time.time() - 90000,) * 2)
+    assert reap() == ["orphan1"] and state("fresh1").startswith("RUNNING"), state("fresh1")
+    assert not pid_alive({}) and not pid_alive({"pid": 0})
+    n, i = paths("nopid1"), paths("instr-1")   # launcher died before the pid was saved; a pending review never expires
+    json.dump({"engine": "cmd"}, open(n["spec"], "w"))
+    for x in (n, i):
+        open(x["status"], "w").write("RUNNING\n")
+    assert reap() == [], "a run still launching must not be closed"
+    for x in (n, i):
+        os.utime(x["status"], (time.time() - 90000,) * 2)
+    assert reap() == ["nopid1"] and state("instr-1").startswith("RUNNING")
+
+
+def selftest_queue(d, spec):
+    """Slots full: the run queues, starts when the gate opens, and ends as DONE 75 when quota runs out meanwhile."""
+    global QUEUE_POLL
+    QUEUE_POLL, gatef = 0, f"{d}/bin/quota-status"
+    full = "paused: 3 coding runs are already running (limit 3); retry after x"
+    assert slots_full(full) and slots_full("paused: 2 coding runs are running and 1 queued run(s) are ahead of this one (limit 3)")
+    assert not slots_full("paused: Claude 5-hour limit is used up") and not slots_full("ok")
+
+    def fake(last, rc):   # refuses twice because of slots, then gives the last answer
+        open(f"{d}/n", "w").write("")
+        open(gatef, "w").write(f"#!/bin/sh\necho x >> {d}/n\nif [ $(wc -l < {d}/n) -le 2 ]; then echo '{full}'; exit 1; fi\necho '{last}'; exit {rc}\n")
+        os.chmod(gatef, 0o755)
+    for name, last, rc, want in (("q1", "ok", 0, "DONE 0"), ("q2", "paused: Claude weekly limit is used up", 1, "DONE 75")):
+        fake(last, rc)
+        p, sp = paths(name), dict(spec, no_gate=False)
+        sp["queued"] = gate(sp)
+        assert sp["queued"] is True
+        open(p["prompt"], "w").write("do it")
+        json.dump(sp, open(p["spec"], "w"))
+        open(p["status"], "w").write(WAITING + " x\n")
+        execute(name)
+        assert state(name) == want, (name, state(name))
+    assert "Never started" in open(paths("q2")["summary"]).read() and not os.path.exists(paths("q2")["json"])
+    fake("ok api-key: used up; used up", 0)   # both subscriptions out: Codex gets the sealed key, its commands don't
+    for f, body in (("codex", 'echo "key=$CODEX_API_KEY args=$*" >&2'), ("hermes-sealed-env", "echo OPENAI_API_KEY=k-1")):
+        open(f"{d}/bin/{f}", "w").write(f"#!/bin/sh\n{body}\n")
+        os.chmod(f"{d}/bin/{f}", 0o755)
+    p, sp = paths("q3"), dict(spec, engine="codex", model="gpt-6.2-sol", no_gate=False, queued=True)
+    open(p["prompt"], "w").write("do it")
+    json.dump(sp, open(p["spec"], "w"))
+    open(p["status"], "w").write(WAITING + " x\n")
+    execute("q3")
+    err = open(p["stderr"]).read()
+    assert state("q3") == "DONE 0" and "key=k-1" in err and "k-1" not in err.split("args=")[1], err
+    assert 'shell_environment_policy.exclude=["CODEX_API_KEY", "OPENAI_API_KEY"]' in err
+    assert "billed to: OpenAI API key" in open(p["summary"]).read()
+    open(f"{d}/bin/hermes-sealed-env", "w").write("#!/bin/sh\n")   # no key: the run fails, it never falls back silently
+    fake("ok api-key: x", 0)
+    execute("q3")
+    assert state("q3") == "DONE 127" and "no sealed OpenAI API key" in open(p["stderr"]).read()
+    fake("ok api-key: x", 0)
+    sp = dict(spec, no_gate=False, queued=True)
+    wait_for_slot(sp, p)
+    assert sp["api_key"] is False   # a Claude Code run never uses it
+    os.remove(gatef)
+    os.remove(f"{d}/bin/codex")
+
+
+def selftest_mythos(d, spec):
+    """A second Mythos run waits for the first; other models don't; exec refuses a coding `claude -p`."""
+    import fcntl
+    import threading
+    global MYTHOS_LOCK
+    MYTHOS_LOCK = f"{d}/mythos.lock"
+    sp, p = dict(spec, model="claude-mythos-5-2"), paths("m1")
+    open(p["prompt"], "w").write("do it")
+    json.dump(sp, open(p["spec"], "w"))
+    open(p["status"], "w").write("RUNNING x\n")
+    held = open(MYTHOS_LOCK, "a")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    assert mythos_lock(dict(spec, model="claude-opus-5-6"), p) is None
+    t = threading.Thread(target=execute, args=("m1",))
+    t.start()
+    t.join(1)
+    assert t.is_alive() and state("m1").startswith(WAITING), state("m1")
+    held.close()
+    t.join(20)
+    assert state("m1") == "DONE 0", state("m1")
+    assert codes_without_access(["flock", "x.lock", "claude", "-p", "do it", "--permission-mode", "acceptEdits"])
+    assert codes_without_access(["bash", "-c", "flock x.lock claude -p < prompt.md"])
+    assert not codes_without_access(["claude", "-p", "--permission-mode", "plan"]) and not codes_without_access(["flutter", "test"])
+
+
+def selftest():
+    global RUNS, PATH
+    d = tempfile.mkdtemp()
+    RUNS, bin_ = f"{d}/runs", f"{d}/bin"
+    os.makedirs(bin_)
+    with open(f"{bin_}/claude", "w") as fh:  # fake engine: echoes a Claude-style JSON result
+        fh.write('#!/bin/sh\necho \'{"result": "made PR #7", "session_id": "s-123", "is_error": false}\'\n')
+    os.chmod(f"{bin_}/claude", 0o755)
+    PATH = f"{bin_}:{PATH}"
+    os.environ["PATH"] = PATH
+    os.environ["CODING_RUN_DIR"] = RUNS
+    a = argparse.Namespace(name="t1", cwd=d, prompt="do it", prompt_file=None, codex=False, model="m", effort="high",
+                           resume=None, max_turns=None, heavy=False, no_gate=True)
+    os.makedirs(RUNS)
+    p = paths("t1")
+    spec = {"engine": "claude", "cwd": d, "model": "m", "effort": "high", "resume": None, "max_turns": None,
+            "heavy": False, "no_gate": True}
+    open(p["prompt"], "w").write("do it")
+    cmd = command(spec, p)
+    assert pinned_model("claude", "claude-sonnet-5-6") == "claude-opus-5-6" and pinned_model("claude", None) == "claude-opus-5-6"
+    assert pinned_model("claude", "claude-mythos-5-2") == "claude-mythos-5-2" and pinned_model("codex", "gpt-6.1-terra") == "gpt-6.2-sol"
+    assert cmd[:3] == ["claude", "-p", "do it"] and "--model" in cmd and cmd[cmd.index("--max-turns") + 1] == "200", cmd
+    assert command(dict(spec, resume="s-1"), p)[:3] == ["claude", "-r", "s-1"]
+    cx = command(dict(spec, engine="codex", resume="t-9"), p)
+    assert cx[:4] == ["codex", "exec", "resume", "t-9"] and "-m" not in cx, cx
+    json.dump(spec, open(p["spec"], "w"))
+    open(p["status"], "w").write("RUNNING x\n")
+    execute("t1")  # run the child step in-process
+    assert state("t1") == "DONE 0", state("t1")
+    assert "session_id: s-123" in open(p["summary"]).read() and status("t1") == 0
+    assert wait("t1", 1) == 0
+    json.dump({"engine": "cmd", "argv": ["sh", "-c", "echo line1; echo line2; exit 3"], "cwd": d, "heavy": False}, open(paths("t2")["spec"], "w"))
+    open(paths("t2")["status"], "w").write("RUNNING x\n")
+    execute("t2")
+    assert state("t2") == "DONE 3" and "line2" in open(paths("t2")["summary"]).read() and status("t2") == 1
+    os.environ["SUPABASE_ACCESS_TOKEN"] = "fake"  # the hosted token never reaches a run; other variables do
+    os.environ["CODING_RUN_KEEP"] = "kept"
+    json.dump({"engine": "cmd", "argv": ["sh", "-c", 'echo "tok=${SUPABASE_ACCESS_TOKEN-unset} keep=$CODING_RUN_KEEP"'], "cwd": d, "heavy": False}, open(paths("t3")["spec"], "w"))
+    open(paths("t3")["status"], "w").write("RUNNING x\n")
+    execute("t3")
+    os.environ["CLAUDECODE"] = "1"
+    assert "CLAUDECODE" not in child_env()
+    assert show_log("t3") == 0 and show_log("nope") == 3 and not any(r.startswith("t3 ") for r in running())
+    assert "tok=unset keep=kept" in open(paths("t3")["log"]).read() and "SUPABASE_ACCESS_TOKEN" not in child_env()
+    assert not NAME.match("bad name;rm") and NAME.match("web-app-pr-12_r2.v1")
+    slot = f"{bin_}/heavy-slot"
+    with open(slot, "w") as fh:
+        fh.write('#!/bin/sh\n[ -z "$SLOT_HELD" ] || exit 81\nexport SLOT_HELD=1\n'
+                 'while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+    os.chmod(slot, 0o755)
+    for label, argv in (
+        ("env-wrapped", ["env", f"PATH={PATH}", "heavy-slot", "--fresh", "--", "true"]),
+        ("env-delimiter", ["env", "--", "CHECK=1", slot, "--", "true"]),
+        ("direct", [slot, "--fresh", "--", "true"]),
+        ("plain", ["env", "CHECK=heavy-slot", "sh", "-c", 'test "$SLOT_HELD:$CHECK" = 1:heavy-slot']),
+    ):
+        run = paths(label)
+        with open(run["spec"], "w") as fh:
+            json.dump({"engine": "cmd", "argv": argv, "cwd": d, "heavy": True}, fh)
+        execute(label)
+        assert state(label) == "DONE 0", (label, state(label))
+    selftest_queue(d, spec)
+    selftest_mythos(d, spec)
+    selftest_reap(d)
+    shutil.rmtree(d)
+    print("coding-run selftest: ok")
+
+
+def main():
+    if sys.argv[1:2] == ["--selftest"]:
+        return selftest()
+    if sys.argv[1:2] == ["_exec"] and len(sys.argv) == 3:
+        return execute(sys.argv[2])
+    if sys.argv[1:2] == ["stop"] and len(sys.argv) == 3:
+        sys.exit(stop(sys.argv[2]))
+    if sys.argv[1:2] in (["log"], ["tail"], ["logs"]) and len(sys.argv) >= 3:
+        sys.exit(show_log(sys.argv[2]))
+    if sys.argv[1:2] == ["list"]:
+        print("\n".join(running()) or "no coding runs are running")
+        return 0
+    if sys.argv[1:2] == ["reap"]:
+        for n in reap():
+            print(f"reaped {n}: its process was gone; marked DONE 125")
+        return 0
+    ap = argparse.ArgumentParser(prog="coding-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("name")
+    s.add_argument("--cwd", required=True)
+    s.add_argument("--prompt")
+    s.add_argument("--prompt-file")
+    s.add_argument("--codex", action="store_true")
+    s.add_argument("--model")
+    s.add_argument("--effort")
+    s.add_argument("--resume")
+    s.add_argument("--max-turns", type=int)
+    s.add_argument("--heavy", action="store_true")
+    s.add_argument("--no-gate", action="store_true")
+    x = sub.add_parser("exec")
+    x.add_argument("name")
+    x.add_argument("--cwd", required=True)
+    x.add_argument("--heavy", action="store_true")
+    t = sub.add_parser("status")
+    t.add_argument("name")
+    w = sub.add_parser("wait")
+    w.add_argument("name")
+    w.add_argument("--timeout", type=int, default=6 * 3600)
+    args, cmdv = sys.argv[1:], None
+    if args[:1] == ["exec"]:
+        if "--" not in args or args.index("--") == len(args) - 1:
+            sys.exit("coding-run exec: give the command after --")
+        cmdv, args = args[args.index("--") + 1:], args[:args.index("--")]
+    a = ap.parse_args(args)
+    if a.cmd == "exec":
+        a.argv = cmdv
+        start(a)
+    elif a.cmd == "start":
+        a.argv = None
+        start(a)
+    elif a.cmd == "wait":
+        sys.exit(wait(a.name, a.timeout))
+    else:
+        sys.exit(status(a.name))
+
+
+if __name__ == "__main__":
+    main()

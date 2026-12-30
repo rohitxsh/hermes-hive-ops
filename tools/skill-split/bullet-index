@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""bullet-index: keep the first K bullets of one section, move the rest verbatim to references/<slug>.md and leave a
+list of their bold titles plus a grep line, so an agent pulls only the lessons that match.
+
+  bullet-index SKILL.md "Section heading" K [--apply]
+"""
+import datetime as dt, os, re, shutil, sys
+
+path, heading, k = sys.argv[1], sys.argv[2], int(sys.argv[3]); apply = "--apply" in sys.argv
+t = open(path).read()
+m = re.search(rf"(?m)^(#{{2,3}}) {re.escape(heading)}\s*$", t)
+assert m, "heading not found"
+start = m.end(); nxt = re.search(r"(?m)^#{1,3} ", t[start:]); end = start + nxt.start() if nxt else len(t)
+body = t[start:end]
+items = re.split(r"(?m)^(?=- )", body)
+intro, bullets = items[0], [b for b in items[1:]]
+keep, move = bullets[:k], bullets[k:]
+slug = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")
+rel = f"references/{slug}.md"
+full = os.path.join(os.path.dirname(path), rel)
+titles = []
+for b in move:
+    mt = re.match(r"- \*\*(.+?)\*\*", b)
+    titles.append(mt.group(1).rstrip(":") if mt else re.sub(r"\s+", " ", b[2:80]).strip() + "…")
+idx = (f"\nMore {heading.lower()} ({len(move)}, one line each below) live in `{rel}`. When a title matches your situation,"
+       f" pull just that entry: `grep -A1 -F '**<title>' {full.replace(os.path.expanduser('~'), '~')}` (or skill_view the file)."
+       " Add new entries there, never here.\n" + "".join(f"- {x}\n" for x in titles) + "\n")
+new_body = intro + "".join(keep).rstrip("\n") + "\n" + idx
+new = t[:start] + new_body + t[end:]
+print(f"{path.replace(os.path.expanduser('~') + '/', '')}: {len(t)} -> {len(new)} chars; kept {len(keep)} bullets, moved {len(move)}")
+if apply:
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    open(full, "w").write(f"# {heading}\n\n" + "".join(move))
+    shutil.copy2(path, f"{path}.bak-{dt.date.today()}-bullets")
+    open(path, "w").write(new)

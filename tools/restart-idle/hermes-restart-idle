@@ -1,0 +1,625 @@
+#!/usr/bin/python3
+"""hermes-restart-idle [--max-wait SECONDS] [--webui] [--dry-run] [--force]
+
+Gracefully restart this VM's Hermes gateway only when it is idle, so chat messages don't land in the restart
+window (where Hermes can refuse them with "runtime_draining"). Idle = no agent turn running (no live turn lease in
+any profile's state.db), no agent cron run in flight or due within CRON_LEAD seconds (a restart at the moment a job
+starts aborts it and pauses it "with unverified admission"), and no inbound chat message for QUIET seconds; checked
+every 15 s. A state database
+it can't read counts as busy (unknown is never idle). If it is still busy after --max-wait (default 1800 s; 3 h with
+Kanban tasks running, --max-wait-kanban), it does NOT restart: it logs and reports one issue and exits 3, and the
+restart stays the admin's call. A restart under running Kanban tasks books them crashed and starts them over (upstream
+issue NousResearch/hermes-agent#148593). --force restarts anyway after the wait (outage recovery only; Hermes still
+lets running turns finish first). --webui also restarts the
+web UI. Run it as root through systemd-run so it survives the restart it triggers:
+  sudo systemd-run --unit hermes-restart-idle --collect ~/.local/bin/hermes-restart-idle --webui
+While it waits it drains the board: kanban.dispatch_profiles is set to [] (the quota guard's pause switch) so running
+tasks finish and no new ones start; a busy board otherwise never has an idle moment. It doesn't drain while a chat turn
+has already run for 15 minutes: a two-hour turn kept the board paused for a restart that couldn't
+happen. With --force the restart does happen, so it always drains. The previous value is kept in
+~/.hermes/restart-idle-drain.json and written back after the restart, on give-up and on a crash. While that marker is
+live the quota guard writes its own allowlist into the marker instead of the config, so neither undoes the other; a
+marker whose process is gone is restored by the next restart-idle run or the quota guard (every 5 minutes).
+--reboot reboots the whole VM instead (after a kernel oops, which leaves the VM degraded): it also waits for detached
+coding runs and in-flight script-only cron executions, stops the gateway, writes the dispatch list back, syncs, then reboots.
+--poweroff does the same but powers the VM off, for changes the hypervisor applies only on a cold start (VM RAM); the host
+starts the VM again.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import pwd
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+# it runs as root (systemd-run), so "~" would be /root: use the home of whoever owns this script
+HERMES_DIR = os.path.join(pwd.getpwuid(os.stat(os.path.realpath(__file__)).st_uid).pw_dir, ".hermes")
+GATEWAY_LOG = os.path.join(HERMES_DIR, "logs", "gateway.log")
+LOG = os.path.join(HERMES_DIR, "logs", "restart-idle.log")
+UNIT = "agent-worker@hermes"
+QUIET = 30
+CRON_LEAD = 90
+CLAIM_STALE = 6 * 3600   # a claimed/running execution older than this is a leftover, not a live run
+DRAIN = os.path.join(HERMES_DIR, "restart-idle-drain.json")  # same path and format in quota_lib (DRAIN)
+
+
+def log(msg):
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line)
+    try:
+        with open(LOG, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def count(dbs, sql, args=()):
+    """Sum of a count over the databases, or None when any of them can't be read: unknown must never look idle.
+    A database without the table (an older or unused profile) counts 0."""
+    n = 0
+    for db in dbs:
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                n += con.execute(sql, args).fetchone()[0]
+            finally:
+                con.close()
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):
+                return None
+        except sqlite3.Error:
+            return None
+    return n
+
+
+def live_leases(now):
+    return count([os.path.join(HERMES_DIR, "state.db")] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*", "state.db")),
+                 "select count(*) from session_turn_leases where expires_at > ?", (now,))
+
+
+LONG_TURN = 900
+LONG_SQL = ("select count(*) from session_turn_leases where expires_at > ? and acquired_at < ? "
+            "and holder not like '%platform=kanban'")
+
+
+def long_turns(now):
+    """Chat turns already running for LONG_TURN seconds: draining the board for them only stops work.
+    Kanban workers hold leases too; those are what the drain is for, so they don't count."""
+    return count([os.path.join(HERMES_DIR, "state.db")] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*", "state.db")),
+                 LONG_SQL, (now, now - LONG_TURN))
+
+
+def kanban_running():
+    """Kanban tasks a worker is running right now. Workers are separate processes that talk to the gateway, so a
+    restart under them fails the run ("Gateway disconnected", then "runtime_draining") and counts against its retries."""
+    return count([os.path.join(HERMES_DIR, "kanban.db")] + glob.glob(os.path.join(HERMES_DIR, "kanban", "boards", "*", "kanban.db")),
+                 "select count(*) from tasks where status = 'running'")
+
+
+BG_WAIT = 1800  # background terminal runs (prechecks, builds) get this long to finish before a restart kills them
+
+
+def background_procs(home=None):
+    """Live Hermes background processes (terminal runs started in the background, every profile): a gateway restart
+    kills them (exit 143), as it did two devops prechecks."""
+    home = home or HERMES_DIR
+    n = 0
+    for f in [os.path.join(home, "processes.json")] + glob.glob(os.path.join(home, "profiles", "*", "processes.json")):
+        try:
+            entries = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        for e in entries if isinstance(entries, list) else []:
+            pid = e.get("pid") if isinstance(e, dict) else None
+            if isinstance(pid, int) and pid > 1 and os.path.exists(f"/proc/{pid}"):
+                n += 1
+    return n
+
+
+def spec_alive(status):
+    """The process coding-run recorded for this status file still exists (a heavy run can queue for hours)."""
+    try:
+        pid = json.load(open(status[:-len(".status")] + ".spec")).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(pid, int) and pid > 1 and os.path.exists(f"/proc/{pid}")
+
+
+def coding_runs(now, d=None, procs=None):
+    """Detached Claude Code / Codex runs still going: a reboot kills them, a gateway restart does not. Counts RUNNING
+    status files and live `claude -p` / `codex exec` process trees and takes the larger: a run started from a
+    chat thread wrote no status file, and a reboot killed it mid-run."""
+    runs = glob.glob(os.path.join(d or os.path.join(os.path.dirname(HERMES_DIR), ".local", "state", "claude-runs"), "*.status"))
+    n = 0
+    for f in runs:
+        try:
+            if os.path.basename(f).startswith("instr-"):   # an instruction-file request waiting for review, no process
+                continue
+            if open(f).read(16).startswith("RUNNING") and (now - os.path.getmtime(f) < CLAIM_STALE or spec_alive(f)):
+                n += 1
+        except OSError:
+            pass
+    return max(n, live_coding_runs(procs))
+
+
+def is_coding_cli(argv):
+    names = [os.path.basename(a) for a in argv]
+    # Hermes's own Claude subscription model transport (`claude -p --tools "" --system-prompt-file
+    # .../claude-directsdk-*/system.md`) is part of a turn already counted as a lease, not a detached coding run
+    # (two of them held the reboot drain as "detached coding runs: 2").
+    if any("/claude-directsdk-" in a for a in argv):
+        return False
+    if "claude" in names and "-p" in names[names.index("claude"):]:
+        return True
+    return any(x.startswith("codex") for x in names) and "exec" in names
+
+
+def live_coding_runs(procs=None):
+    """Live coding CLI process trees (a wrapper and the CLI it starts count once); 0 when /proc can't be read."""
+    if procs is None:
+        procs = {}
+        try:
+            pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return 0
+        for p in pids:
+            try:
+                argv = [a.decode(errors="replace") for a in open(f"/proc/{p}/cmdline", "rb").read().split(b"\0") if a]
+                ppid = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            procs[int(p)] = (ppid, argv)
+    hits = {pid for pid, (_, argv) in procs.items() if is_coding_cli(argv)}
+    n = 0
+    for pid in hits:
+        seen, cur = {pid}, procs[pid][0]
+        while cur in procs and cur not in seen and cur not in hits:
+            seen.add(cur)
+            cur = procs[cur][0]
+        n += cur not in hits
+    return n
+
+
+def cron_busy(now, homes=None, *, include_active_scripts=False):
+    """Count admissions, recent active claims, and agent jobs due within CRON_LEAD s (or 60 s overdue).
+
+    A host reboot kills even restart-safe script workers. Count their active claims for reboots, but do not
+    count script schedules that haven't fired: the every-minute jobs would never leave a gap.
+    An unreadable jobs file or ledger returns None, which never counts as idle.
+    """
+    if homes is None:
+        homes = [HERMES_DIR] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*"))
+    n = 0
+    for home in homes:
+        n += len(glob.glob(os.path.join(home, "cron", "admissions", "*.json")))
+        path = os.path.join(home, "cron", "jobs.json")
+        if not os.path.exists(path):
+            continue
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+            jobs = data.get("jobs", []) if isinstance(data, dict) else data
+            for j in jobs:
+                if not j.get("enabled", True) or j.get("state") == "paused" or j.get("no_agent"):
+                    continue
+                nxt = j.get("next_run_at")
+                if nxt and -60 <= datetime.datetime.fromisoformat(nxt).timestamp() - now <= CRON_LEAD:
+                    n += 1
+            # The ledger catches claimed runs before any admission journal, and script workers that never write one.
+            active_ids = {j.get("id") for j in jobs if include_active_scripts or not j.get("no_agent")}
+            ex = os.path.join(home, "cron", "executions.db")
+            if os.path.exists(ex) and active_ids:
+                con = sqlite3.connect(f"file:{ex}?mode=ro", uri=True, timeout=5)
+                try:
+                    rows = con.execute("select job_id, claimed_at from executions "
+                                       "where status in ('claimed', 'running')").fetchall()
+                finally:
+                    con.close()
+                for job_id, claimed in rows:
+                    if job_id in active_ids and now - datetime.datetime.fromisoformat(claimed).timestamp() <= CLAIM_STALE:
+                        n += 1
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):
+                return None
+        except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            return None
+    return n
+
+
+def last_inbound():
+    """Epoch of the latest inbound chat message: the newest user message in any profile's state.db (Hermes >= 0.23 no
+    longer logs "inbound message:" at INFO), or the gateway log line older versions write, whichever is later."""
+    best = 0.0
+    for db in [os.path.join(HERMES_DIR, "state.db")] + glob.glob(os.path.join(HERMES_DIR, "profiles", "*", "state.db")):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            best = max(best, con.execute("select coalesce(max(timestamp), 0) from messages where role = 'user'").fetchone()[0] or 0)
+            con.close()
+        except sqlite3.Error:
+            continue
+    try:
+        with open(GATEWAY_LOG, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(GATEWAY_LOG) - 400_000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return best
+    for line in reversed(lines):
+        if "inbound message:" in line:
+            try:
+                return max(best, time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S")))
+            except ValueError:
+                break
+    return best
+
+
+def systemctl(*args):
+    cmd = ["systemctl", *args] if os.geteuid() == 0 else ["sudo", "-n", "systemctl", *args]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def main_pid():
+    return systemctl("show", "-p", "MainPID", "--value", UNIT).stdout.strip()
+
+
+def is_idle(leases, tasks, quiet_for, cron=0):
+    return leases == 0 and tasks == 0 and cron == 0 and quiet_for >= QUIET   # None (unreadable) is never 0
+
+
+def report(text):
+    """One issue for the VM assistant, filed as the owner (this runs as root)."""
+    owner = pwd.getpwuid(os.stat(os.path.realpath(__file__)).st_uid)
+    tool = os.path.join(owner.pw_dir, ".local", "bin", "report-issue")
+    if os.path.exists(tool):
+        cmd = [tool, text] if os.geteuid() != 0 else ["runuser", "-u", owner.pw_name, "--", tool, text]
+        subprocess.run(cmd, capture_output=True)
+
+
+def read_dispatch():
+    """kanban.dispatch_profiles from the main config: a list, else None (absent = any profile; no value to restore)."""
+    try:
+        import yaml
+        with open(os.path.join(HERMES_DIR, "config.yaml")) as fh:
+            value = ((yaml.safe_load(fh) or {}).get("kanban") or {}).get("dispatch_profiles")
+    except Exception:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def set_dispatch(value):
+    """Write kanban.dispatch_profiles the way the quota guard does (`hermes config set`), as the owner."""
+    owner = pwd.getpwuid(os.stat(os.path.realpath(__file__)).st_uid)
+    cmd = [os.path.join(owner.pw_dir, ".local", "bin", "hermes"), "config", "set", "kanban.dispatch_profiles", json.dumps(value)]
+    if os.geteuid() == 0:
+        cmd = ["runuser", "-u", owner.pw_name, "--", "env", f"HOME={owner.pw_dir}", *cmd]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=180).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def read_marker():
+    try:
+        with open(DRAIN) as fh:
+            m = json.load(fh)
+        return m if isinstance(m, dict) and isinstance(m.get("saved"), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_marker(m):
+    tmp = f"{DRAIN}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(m, fh)
+    if os.geteuid() == 0:  # owned like ~/.hermes, so the quota guard can update it
+        st = os.stat(os.path.dirname(DRAIN))
+        os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, DRAIN)
+
+
+def drain_live(m, now=None):
+    """The run that wrote the marker is still going and before its deadline (quota_lib.restart_drain does the same)."""
+    try:
+        with open(f"/proc/{int(m['pid'])}/cmdline", "rb") as fh:
+            return b"restart-idle" in fh.read() and (now or time.time()) < float(m.get("until", 0))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def drain_start(until):
+    """Stop new Kanban claims while waiting. True when this run now owns the drain; not when another run drains, the
+    key is absent, or the quota guard already dispatches nothing."""
+    current = read_dispatch()
+    if os.path.exists(DRAIN) or not current:
+        return False
+    write_marker({"saved": current, "pid": os.getpid(), "until": until})
+    if set_dispatch([]):
+        return True
+    os.unlink(DRAIN)
+    return False
+
+
+def drain_end():
+    """Write back the saved allowlist; the quota guard may have replaced it in the marker during the wait."""
+    m = read_marker()
+    if m is None:
+        return
+    if set_dispatch(m["saved"]):
+        os.unlink(DRAIN)
+        log(f"Kanban dispatch restored ({len(m['saved'])} profiles)")
+    else:
+        log("could not restore kanban.dispatch_profiles; the quota guard restores it from the marker once this run ends")
+
+
+def recover_stale():
+    m = read_marker()
+    if m is not None and not drain_live(m):
+        log("an earlier run stopped while Kanban dispatch was paused for its restart: restoring dispatch")
+        drain_end()
+
+
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as h:
+        os.makedirs(os.path.join(h, "profiles", "p"))
+        with open(os.path.join(h, "processes.json"), "w") as fh:
+            __import__("json").dump([{"pid": os.getpid()}, {"pid": 2 ** 22 + 7}, "junk"], fh)
+        with open(os.path.join(h, "profiles", "p", "processes.json"), "w") as fh:
+            fh.write("not json")
+        assert background_procs(h) == (1 if os.path.isdir("/proc") else 0)   # live pid only; dead pid, junk, bad file skipped
+    with tempfile.TemporaryDirectory() as d:
+        for name, body, age in (("a", "RUNNING\n", 0), ("b", "DONE:0\n", 0), ("c", "RUNNING\n", CLAIM_STALE + 60)):
+            p = os.path.join(d, name + ".status")
+            with open(p, "w") as fh:
+                fh.write(body)
+            os.utime(p, (time.time() - age,) * 2)
+        assert coding_runs(time.time(), d, {}) == 1   # DONE and a stale RUNNING leftover don't count ({}: no real processes)
+        with open(os.path.join(d, "instr-1.status"), "w") as fh:
+            fh.write("RUNNING\n")
+        with open(os.path.join(d, "c.spec"), "w") as fh:
+            json.dump({"pid": os.getpid()}, fh)
+        assert coding_runs(time.time(), d, {}) == (2 if os.path.isdir("/proc") else 1)   # old but still queued counts; a review request doesn't
+    with tempfile.TemporaryDirectory() as d:
+        ok, bad, old = (os.path.join(d, n) for n in ("ok.db", "bad.db", "old.db"))
+        c = sqlite3.connect(ok); c.execute("create table tasks (status)"); c.execute("insert into tasks values ('running')"); c.commit(); c.close()
+        sqlite3.connect(old).close()                                  # no tasks table: an unused profile, counts 0
+        with open(bad, "w") as fh:
+            fh.write("not a database " * 200)
+        q = "select count(*) from tasks where status = 'running'"
+        assert count([ok, old], q) == 1
+        assert count([ok, bad], q) is None and count([os.path.join(d, "missing", "x.db")], q) is None
+    assert not is_idle(None, 0, 999) and not is_idle(0, None, 999) and not is_idle(0, 1, 999) and is_idle(0, 0, 999)
+    assert not is_idle(0, 0, 999, 1) and not is_idle(0, 0, 999, None)
+    with tempfile.TemporaryDirectory() as d:
+        now = 1_800_000_000
+        iso = lambda s: datetime.datetime.fromtimestamp(now + s).astimezone().isoformat()
+        os.makedirs(os.path.join(d, "cron", "admissions"))
+        jobs = [{"id": "soon", "next_run_at": iso(30)}, {"id": "later", "next_run_at": iso(600)},
+                {"id": "script", "no_agent": True, "next_run_at": iso(10)},
+                {"id": "paused", "state": "paused", "next_run_at": iso(10)}, {"id": "stale", "next_run_at": iso(-3600)}]
+        json.dump({"jobs": jobs}, open(os.path.join(d, "cron", "jobs.json"), "w"))
+        assert cron_busy(now, [d]) == 1                       # only the agent job about to start
+        open(os.path.join(d, "cron", "admissions", "x.json"), "w").close()
+        assert cron_busy(now, [d]) == 2                       # plus a run in flight
+        json.dump({"jobs": [{"id": "later", "next_run_at": iso(600)}]}, open(os.path.join(d, "cron", "jobs.json"), "w"))
+        os.unlink(os.path.join(d, "cron", "admissions", "x.json"))
+        assert cron_busy(now, [d]) == 0
+        # claimed by the scheduler, admission not written yet: busy; script jobs and stale leftovers are not
+        json.dump({"jobs": [{"id": "later", "next_run_at": iso(600)}, {"id": "script", "no_agent": True}]},
+                  open(os.path.join(d, "cron", "jobs.json"), "w"))
+        c = sqlite3.connect(os.path.join(d, "cron", "executions.db"))
+        c.execute("create table executions (id, job_id, status, claimed_at)")
+        c.execute("insert into executions values ('a', 'later', 'running', ?)", (iso(-5),))
+        c.execute("insert into executions values ('b', 'script', 'running', ?)", (iso(-5),))
+        c.execute("insert into executions values ('c', 'later', 'running', ?)", (iso(-CLAIM_STALE - 60),))
+        c.execute("insert into executions values ('d', 'later', 'completed', ?)", (iso(-5),))
+        c.commit(); c.close()
+        assert cron_busy(now, [d]) == 1
+        c = sqlite3.connect(os.path.join(d, "cron", "executions.db")); c.execute("update executions set status = 'completed'"); c.commit(); c.close()
+        assert cron_busy(now, [d]) == 0
+        open(os.path.join(d, "cron", "jobs.json"), "w").write("{broken")
+        assert cron_busy(now, [d]) is None
+    with tempfile.TemporaryDirectory() as d:
+        c = sqlite3.connect(os.path.join(d, "s.db"))
+        c.execute("create table session_turn_leases (holder, acquired_at, expires_at)")
+        c.executemany("insert into session_turn_leases values (?, ?, ?)", [
+            ("x:platform=discord", 0, 9999), ("x:platform=kanban", 0, 9999),       # a long chat turn; a worker
+            ("x:platform=discord", 4900, 9999), ("x:platform=discord", 0, 4000)])  # just started; expired
+        c.commit(); c.close()
+        assert count([os.path.join(d, "s.db")], LONG_SQL, (5000, 5000 - LONG_TURN)) == 1
+    selftest_drain()
+    fake = {1: (0, ["bash"]), 10: (1, ["flock", "x", "claude", "-p", "go"]), 11: (10, ["node", "/x/claude", "-p", "go"]),
+            20: (1, ["codex", "exec", "y"]), 30: (1, ["claude"]),
+            40: (1, ["/h/.local/bin/claude", "-p", "--tools", "--system-prompt-file",
+                     "/h/.hermes/cache/scratch/claude-directsdk-ab12/system.md"])}  # model transport: not a run
+    assert live_coding_runs(fake) == 2, live_coding_runs(fake)  # wrapper+CLI once, codex once, interactive claude not
+    print("hermes-restart-idle selftest ok")
+
+
+def selftest_drain():
+    """A busy board is drained while waiting and gets its allowlist back on success, give-up and crash; a quota-guard
+    pause ([] or a narrower list written into the marker) is what comes back; a stale marker is restored."""
+    import tempfile
+    g, sleep, argv = globals(), time.sleep, sys.argv
+    names = ("DRAIN", "long_turns", "log", "read_dispatch", "set_dispatch", "live_leases", "kanban_running", "cron_busy",
+             "last_inbound", "systemctl", "main_pid", "report", "restore_extras", "background_procs")
+    keep = {k: g[k] for k in names}
+    cfg, writes, seen = {}, [], []
+
+    def setv(v):
+        writes.append(v)
+        cfg["v"] = v
+        return True
+
+    def run(cfg_value, tasks, *args):
+        cfg["v"], seq = cfg_value, iter(tasks)
+        writes.clear(); seen.clear()
+
+        def running():
+            seen.append(cfg["v"])
+            v = next(seq)
+            if callable(v):
+                v = v()
+            if isinstance(v, Exception):
+                raise v
+            return v
+        g["kanban_running"] = running
+        sys.argv = ["hermes-restart-idle", *args]
+        return main()
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            pids = iter(range(100, 10 ** 6))
+            g.update(DRAIN=os.path.join(d, "drain.json"), log=lambda msg: None, read_dispatch=lambda: cfg["v"],
+                     set_dispatch=setv, live_leases=lambda now: 0, long_turns=lambda now: 0, cron_busy=lambda now, **_: 0, last_inbound=lambda: 0,
+                     background_procs=lambda: 0,
+                     report=lambda text: None, restore_extras=lambda: None, main_pid=lambda: str(next(pids)),
+                     systemctl=lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+            time.sleep = lambda s: None
+            ab = ["a", "b"]
+            assert run(ab, [1, 0]) is None                                     # success: drained, then restored
+            assert seen == [ab, []] and writes == [[], ab] and not os.path.exists(DRAIN), (seen, writes)
+            assert run(ab, [1], "--max-wait-kanban", "0") == 3                  # give-up
+            assert writes == [[], ab] and not os.path.exists(DRAIN), writes
+            try:                                                               # crash mid-wait
+                run(ab, [1, RuntimeError("boom")])
+                raise AssertionError("no crash")
+            except RuntimeError:
+                pass
+            assert writes == [[], ab] and not os.path.exists(DRAIN), writes
+            g["long_turns"] = lambda now: 1                                    # a long chat turn: wait, but never drain
+            assert run(ab, [1, 0]) is None and writes == [], writes
+            g["long_turns"] = lambda now: 0
+            assert run([], [1, 0]) is None and writes == []                    # quota guard paused everything: untouched
+            assert run(None, [1, 0]) is None and writes == []                  # key absent: nothing to drain or restore
+
+            def quota_guard_narrows():                                         # quota guard pauses a profile mid-drain
+                m = read_marker()
+                m["saved"] = ["a"]
+                write_marker(m)
+                return 0
+            assert run(ab, [1, quota_guard_narrows]) is None and writes == [[], ["a"]], writes
+            write_marker({"saved": ab, "pid": 2 ** 22 + 7, "until": time.time() + 999})   # killed run: restored next run
+            assert run([], [0]) is None and writes == [ab] and not os.path.exists(DRAIN), writes
+            write_marker({"saved": ab, "pid": os.getpid(), "until": time.time() + 999})    # another live run: hands off
+            assert drain_live(read_marker()) and not drain_live(read_marker(), time.time() + 1000)
+            assert run(["x"], [1, 0]) is None and writes == [] and read_marker()["saved"] == ab, writes
+    finally:
+        g.update(keep)
+        time.sleep, sys.argv = sleep, argv
+
+
+def main():
+    if "--selftest" in sys.argv:
+        return selftest()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--max-wait", type=int, default=1800)
+    ap.add_argument("--max-wait-kanban", type=int, default=3 * 3600,
+                    help="how long to wait for running Kanban tasks before restarting anyway (default 3 h)")
+    ap.add_argument("--webui", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="restart anyway after the wait (outage recovery only)")
+    ap.add_argument("--reboot", action="store_true", help="reboot the VM instead of restarting the gateway")
+    ap.add_argument("--poweroff", action="store_true",
+                    help="like --reboot, but power the VM off (the host starts it again, e.g. to apply a RAM change)")
+    a = ap.parse_args()
+    a.reboot = a.reboot or a.poweroff   # same drain and checks; only the last step differs
+    if not a.dry_run:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # systemctl stop: still restore dispatch below
+        recover_stale()
+    start = time.time()
+    draining = None  # one drain attempt per run
+    cleared_at = start  # when Kanban tasks and detached coding runs were last seen at 0 (None while they run)
+    try:
+        while True:
+            now = time.time()
+            leases, quiet_for, tasks = live_leases(now), now - last_inbound(), kanban_running()
+            cron = cron_busy(now, include_active_scripts=a.reboot)
+            runs = coding_runs(now) if a.reboot else 0
+            bg = background_procs() if now - start < BG_WAIT else 0   # after BG_WAIT they no longer hold the restart
+            if a.dry_run:
+                print(f"turns running: {leases}; Kanban tasks running: {tasks}; cron runs in flight or due: {cron}; "
+                      f"last inbound message {quiet_for:.0f} s ago; detached coding runs: {coding_runs(now)}; background processes: {background_procs()}; "
+                      f"idle: {is_idle(leases, tasks, quiet_for, cron)}  (None = state unreadable, counted as busy)")
+                m = read_marker()
+                if m is not None:
+                    print(f"Kanban drain marker: saved {m['saved']}, live: {drain_live(m)}")
+                return
+            if is_idle(leases, tasks, quiet_for, cron) and runs == 0 and bg == 0:
+                log(f"idle (no turns running, {quiet_for:.0f} s since the last message): "
+                    + ("rebooting" if a.reboot else "restarting"))
+                break
+            if draining is None and (a.force or not long_turns(now)):   # --force restarts for sure, so always drain
+                draining = drain_start(start + max(a.max_wait, a.max_wait_kanban) + 1800)
+                if draining:
+                    log(f"busy ({tasks} Kanban task(s) running): new Kanban claims paused until the restart")
+            # The short wait counts from when Kanban tasks and coding runs last cleared, not from the start: after a long
+            # Kanban drain the first moment with 0 tasks would otherwise give up at once on a passing cron run.
+            if tasks != 0 or runs:
+                cleared_at = None
+            elif cleared_at is None:
+                cleared_at = now
+            if (now - start >= a.max_wait_kanban if cleared_at is None
+                    else now - max(start, cleared_at) >= a.max_wait and now - start >= a.max_wait):
+                busy = (f"{leases} turn(s), {tasks} Kanban task(s), {cron} cron run(s), {runs} detached coding run(s) "
+                        "running or due (None = unreadable)")
+                if a.force:
+                    log(f"still busy after {now - start:.0f} s ({busy}): --force, restarting anyway; running turns finish first")
+                    break
+                log(f"still busy after {now - start:.0f} s ({busy}): NOT restarting; the restart is still pending")
+                report(f"hermes-restart-idle: the gateway restart is still pending after {now - start:.0f} s because the VM "
+                       f"stayed busy ({busy}). Queue it again when idle, or rerun with --force only for outage recovery.")
+                return 3
+            time.sleep(15)
+        if a.reboot:
+            # stop the gateway before writing the dispatch list back: restoring it first let the still-running
+            # dispatcher claim four cards seconds before the reboot killed them
+            systemctl("stop", UNIT)
+            if draining:
+                drain_end()      # the gateway starts after the reboot with the normal dispatch list
+                draining = None
+            os.sync()
+            log("dispatch restored and disks synced: " + ("powering the VM off" if a.poweroff else "rebooting the VM"))
+            systemctl("poweroff" if a.poweroff else "reboot")
+            return 0
+        old = main_pid()
+        systemctl("kill", "-s", "SIGUSR1", "--kill-whom=main", UNIT)
+        for _ in range(150):
+            time.sleep(4)
+            new = main_pid()
+            if new not in (old, "", "0"):
+                break
+        else:
+            # The graceful exit can hang after the drain (a gateway started mid-update ran old code and never
+            # exited). Nothing is running by now, so a plain restart loses nothing.
+            log(f"gateway pid {old} still running 600 s after SIGUSR1: hard restart")
+            systemctl("restart", UNIT)
+        if a.webui and systemctl("is-enabled", "agent-worker@webui").stdout.strip() == "enabled":  # never revive a removed WebUI
+            systemctl("restart", "agent-worker@webui")
+        log(f"gateway pid {old} -> {main_pid()}, {systemctl('is-active', UNIT).stdout.strip()}" + (", webui restarted" if a.webui else ""))
+    finally:
+        if draining:
+            drain_end()
+    restore_extras()
+
+
+def restore_extras():
+    """A local patch or update changes Hermes's source, so the restarted gateway builds a new managed venv without our
+    document/chart extras (self-check found them missing three times). Reinstall them as the owner once it is up."""
+    script = os.path.join(os.path.dirname(HERMES_DIR), "agents/src/venv-extras-restore.sh")
+    if not os.path.exists(script):
+        return
+    owner = pwd.getpwuid(os.stat(script).st_uid).pw_name
+    time.sleep(120)  # the managed bootstrap runs at gateway start
+    cmd = ["bash", script] if os.geteuid() == pwd.getpwnam(owner).pw_uid else ["runuser", "-u", owner, "--", "bash", script]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        log(f"venv extras restore exit {r.returncode}: {((r.stdout or r.stderr).strip().splitlines() or [''])[-1]}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"venv extras restore failed: {e}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

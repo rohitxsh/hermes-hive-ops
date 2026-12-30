@@ -1,0 +1,870 @@
+#!/usr/bin/python3
+"""inbox: one Discord forum post per person, so what waits on each person doesn't get lost in busy threads.
+No model calls.
+
+  inbox setup                create the forum channel and one post per person (idempotent; ids saved in the config)
+  inbox digest               post each person's full list in their post (daily cron), mentioning them once
+  inbox new                  post only items that became theirs since the last run (cron every 10 min; silent if none);
+                             also asks again about blockers, and reports offline CI runners (config, see below)
+  inbox show [KEY]           print what would be posted, without posting
+  inbox note KEY... < FILE   post a one-off note (stdin) in these people's posts, mentioning each once
+  inbox --selftest
+
+Config ~/agents/inbox/config.json:
+  {"guild": "...", "category": "...", "forum": null, "profile": "<PM profile for pending-human's repo>",
+   "default": "<key of the person who gets items with no named owner>",
+   "focus": "<optional regex on titles: matching PRs and cards are the current focus and come first>",
+   "reask_hours": <optional: ask again about a blocker nobody answered for this long, by day, at most this often>,
+   "runners": <optional: {"repo": "owner/name", "owner": "<person key>", "channel": "<id>"}: a self-hosted CI runner that
+              goes offline becomes this person's action item, in the channel (once per outage) and in their inbox>,
+   "people": [{"key": "...", "name": "...", "discord": "<user id>", "aliases": ["..."], "github": ["..."], "post": null}]}
+A blocker is a question in the current focus, or one whose card holds up other open cards; backlog questions are not.
+Items come from `pending-human` (Kanban cards waiting on people, with their latest reason) and open PRs that need a
+person (assignees and review requests by GitHub login). A card belongs to everyone whose alias or <@id> appears in
+its reason (the waiting-on-people rule writes "waiting on <person> for <what>"); a card naming nobody goes to the
+default person under "Needs an owner". The bot token is read from the sealed credential and never printed."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+H = os.path.expanduser("~")
+CONF = f"{H}/agents/inbox/config.json"
+STATE = f"{H}/agents/inbox/state.json"
+CRED = "/etc/credstore.encrypted/discord_bot_token"
+API = "https://discord.com/api/v10"
+
+
+def load_pending_human():
+    path = next(p for p in (f"{H}/.local/bin/pending-human", f"{H}/agents/src/pending-human/pending-human",
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pending-human", "pending-human"))
+                if os.path.exists(p))
+    loader = importlib.machinery.SourceFileLoader("pending_human", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pending_human", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def token():
+    r = subprocess.run(["sudo", "-n", "systemd-creds", "decrypt", CRED, "-"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        sys.exit("inbox: can't read the bot token credential")
+    return r.stdout.strip()
+
+
+def api(tok, method, path, body=None):
+    req = urllib.request.Request(API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bot {tok}", "Content-Type": "application/json",
+                                          "User-Agent": "DiscordBot (hermes-hive-ops inbox, 1.0)"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 2:
+                time.sleep(float(json.loads(e.read() or b"{}").get("retry_after", 2)) + 0.5)
+                continue
+            raise
+
+
+LATER = re.compile(r"^deferred\b|post-?launch|after (?:the )?launch|backlog prioriti[sz]ation", re.I)
+WAIT = re.compile(r"waiting (?:on|for) (.{0,120}?)(?= for |[.;](?:\s|$)|\(|$)", re.I)
+
+
+def waiting_scope(reason):
+    """The "<who>" in "waiting on <who> for <what>" (up to " for ", a sentence end or a bracket), or None."""
+    w = WAIT.search(reason or "")
+    return w.group(1) if w else None
+
+
+def waiting_scopes(reason):
+    """Every "<who>": a card can wait on the assistant and, separately, on a person."""
+    return [m.group(1) for m in WAIT.finditer(reason or "")]
+
+
+def items_from(cards, prs, people, default, focus=None):
+    """{key: [item]} where item = {id, title, summary, link, hours, thread, owner_missing, priority}."""
+    out = {p["key"]: [] for p in people}
+    for c in cards:
+        reason = c.get("reason") or ""
+        named = lambda text: [p["key"] for p in people if f"<@{p['discord']}>" in text
+                              or any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", text, re.I) for a in p["aliases"])]
+        ws = waiting_scopes(reason)
+        if ws:
+            # "waiting on <person> for <what>" names the owner; "waiting on capacity/another card" is no person's item
+            hit = list(dict.fromkeys(k for w in ws for k in named(w)))
+            if not hit:
+                continue
+        elif c.get("status") == "scheduled":
+            continue  # parked on time or another event, with no person named: not a human wait
+        else:
+            hit = named(reason)
+        link = re.search(r"https://(?:discord\.com/channels/\S+|github\.com/\S+/(?:pull|issues)/\d+)", reason)
+        thread = re.search(r"\b(1[0-9]{17,19})\b", reason)
+        item = {"id": c["id"], "title": c.get("title") or "", "summary": ask_summary(reason),
+                "hours": c.get("waiting_hours"),
+                "link": link.group(0).rstrip(").,;") if link else None, "thread": thread.group(1) if thread else None,
+                "owner_missing": not hit, "later": bool(LATER.search(reason))}
+        for k in hit or [default]:
+            # each person sees the wait that names them, not an earlier wait on someone else
+            m = next((m for m in WAIT.finditer(reason) if k in named(m.group(1))), None)
+            mine = dict(item, summary=ask_summary(reason[m.start():])) if m else dict(item)
+            mine["others"] = [x for x in hit if x != k]
+            out[k].append(mine)
+    for pr in prs or []:
+        logins = {a.get("login", "").lower() for a in pr.get("assignees") or []}
+        logins |= {(r.get("login") or "").lower() for r in pr.get("reviewRequests") or []}
+        hit = [p["key"] for p in people if logins & {g.lower() for g in p.get("github", [])}] or [default]
+        ci = pr.get("_ci")
+        note = {"running": " (CI still running)", "failing": " (CI failing: agents fix it first)",
+                "none": " (CI hasn't started)"}.get(ci, "")
+        for k in hit:
+            out[k].append({"id": f"pr{pr['number']}", "title": f"PR #{pr['number']}: {pr['title']}",
+                           "summary": (pr.get("_wait") or pr_state(pr)) + note, "hours": None, "link": pr["url"],
+                           "thread": None, "owner_missing": False,
+                           "priority": 0 if ci in (None, "green") and (not focus or re.search(focus, pr["title"])) else 2})
+    # current-focus cards (config "focus" regex on the title) come right after focus PRs ready for a person; the rest by age
+    for items in out.values():
+        for it in items:
+            if "priority" not in it:
+                it["priority"] = 1 if focus and re.search(focus, it["title"]) else 3
+            if it.get("later"):
+                it["priority"] = 4   # post-launch backlog waits never lead the morning list
+    return out
+
+
+MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+
+
+def past_date_note(text, now=None):
+    """" (that date has passed)" when the ask names a day-and-month that is already over (briefs still asked
+    people about a session two days after it), else "". Dates up to 3 months ahead are taken as this year."""
+    now = now or time.time()
+    today = time.localtime(now)
+    for d, m in re.findall(r"\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b", text or ""):
+        mon = MONTHS[m.lower()]
+        year = today.tm_year + (1 if mon < today.tm_mon - 9 else 0)
+        try:
+            when = time.mktime((year, mon, int(d), 23, 59, 0, 0, 0, -1))
+        except (OverflowError, ValueError):
+            continue
+        if when < now:
+            return " (that date has passed)"
+    return ""
+
+
+def the_ask(reason):
+    """The "waiting on <who> for <what>" sentence, which says what the person must do; agents often put a
+    "Partly done — ..." status first. An "Ask: ... Why: ... See #N" after that sentence comes along (people got only
+    the topic, without the question). Falls back to the first sentence."""
+    text = re.sub(r"\s+", " ", reason or "").strip()
+    m = re.search(r"waiting (?:on|for) .*?(?:[.;](?=\s|$)|$)", text, re.I)
+    if not m:
+        return first_sentence(text)
+    one_wait = re.split(r"(?i)(?<=[.;])\s+(?=waiting (?:on|for) )", text[m.start():])[0]
+    if re.search(r"\bAsk:\s*\S", one_wait):
+        full = re.split(r"\s*\bSCHEDULED_UNTIL=|(?<=[.?!]) (?=See #\d+)", one_wait)
+        see = re.match(r"See #\d+", full[1]) if len(full) > 1 else None
+        return full[0][0].upper() + full[0][1:] + (f" {see.group(0)}." if see else "")
+    ask = m.group(0)
+    ask = ask[0].upper() + ask[1:]
+    return ask if len(ask) <= 220 else ask[:217].rsplit(" ", 1)[0] + "…"
+
+
+def ask_summary(reason):
+    """the_ask plus the note on a past date; with an explicit "Ask:" the note goes on the question itself (see shape)."""
+    s = the_ask(reason)
+    return s if re.search(r"\bAsk:", s) else s + past_date_note(s)
+
+
+def first_sentence(text):
+    text = re.sub(r"\s+", " ", text).strip()
+    m = re.match(r"(.{20,180}?[.;:])(\s|$)", text)
+    return (m.group(1) if m else text[:180]).strip()
+
+
+def pr_state(pr):
+    labels = {lb["name"] for lb in pr.get("labels") or []}
+    if "human-signoff" in labels:
+        return "needs a person's sign-off"
+    return {"CHANGES_REQUESTED": "changes requested", "REVIEW_REQUIRED": "review requested"}.get(pr.get("reviewDecision"), "needs a person")
+
+
+DO_FIRST = 4
+CODE = re.compile(r"^(?:(?:[A-Z][A-Z0-9]*(?:[-–][A-Z0-9]+)*(?: approval tracking| review)?|#\d+)(?:\s*[·/]\s*|\s+)?)+(?:#\d+)?\s*[:·]\s*")
+ISSUE = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/(\d+)")
+REVIEW = re.compile(r"^Do(?:es)? (?:the |these )?(.+?) (?:requirements|screens?|screen set)\b.*\bmatch", re.I)
+
+
+def clean_title(title):
+    """Card title without planning codes ("GO-LIVE · SEC-1: ", "A12: ", "A20 #113: ") or a "PR #N:" prefix."""
+    t = CODE.sub("", title or "").strip()
+    return (t[0].upper() + t[1:]) if t else (title or "")
+
+
+def the_question(summary):
+    """What the person is asked, in plain words: an explicit "Ask:", else the text after "waiting on <who> for"."""
+    text = re.sub(r"\s+", " ", summary or "").strip()
+    m = re.search(r"\bAsk:\s*(.+?)(?=\s*\bWhy:|$)", text)
+    if m:
+        q = m.group(1)
+    else:
+        q = re.sub(r"^Waiting (?:on|for) .+? for ", "", text, count=1, flags=re.I)
+        q = re.sub(r"^the (?:existing|same|single) (?:question:\s*)?", "", q, flags=re.I)
+        q = re.sub(r"^(#\d+ review|[\w -]{0,40} decision)[:\s]+", "", q)
+    q = re.sub(r"^In the [^:]*?#\d+:\s*", "", q, flags=re.I)       # "in the design thread or issue #47: keep ..."
+    q = re.sub(r"\s*(?:See #\d+\.?|→.*)$", "", q).strip().rstrip(";,. ")
+    q = re.sub(r"\s+on issue #\d+$", "", q)
+    q = re.sub(r"^the ", "", q, flags=re.I)
+    return up(q) if q else text
+
+
+def up(t):
+    return t[:1].upper() + t[1:] if t and not t[:3].isupper() else t
+
+
+def the_why(summary):
+    m = re.search(r"\bWhy:\s*(.+?)(?=\s*\b(?:Ask:|See:|See #)|$)", re.sub(r"\s+", " ", summary or ""))
+    return m.group(1).strip() if m else None
+
+
+def issue_no(it):
+    m = ISSUE.search(it.get("link") or "")
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?:See|issue|on|PR) #(\d+)", it.get("summary") or "") or re.search(r"#(\d+)", it.get("title") or "")
+    return int(m.group(1)) if m else None
+
+
+def shape(items, person, people, repo_url):
+    """Items as display entries: plain topic, question, reason, link, co-owners; one entry per GitHub issue."""
+    names = {p["key"]: p.get("display") or p.get("name") or p["key"] for p in people}
+    out = {}
+    for it in sorted(items, key=lambda i: (i.get("priority", 3), -(i["hours"] or 0))):
+        n = None if it["id"].startswith("pr") else issue_no(it)
+        q = the_question(it["summary"])
+        if re.search(r"\bAsk:", it["summary"] or ""):
+            q += past_date_note(q)
+        rev = REVIEW.match(q)
+        e = {"id": it["id"], "topic": clean_title(it["title"]), "ask": q, "why": the_why(it["summary"]),
+             "hours": it["hours"], "priority": it.get("priority", 3), "missing": it["owner_missing"], "count": 1,
+             "golive": bool(re.search(r"GO-LIVE", it["title"] or "")), "kind": "pr" if it["id"].startswith("pr") else
+             "review" if rev else "decision", "short": up(rev.group(1).replace("-", " ")) if rev else None,
+             "with": [names[k] for k in it.get("others", []) if k in names]}
+        if it["id"].startswith("pr"):
+            e["topic"] = it["title"]
+            e["link"] = f"[PR #{it['id'][2:]}]({it['link']})"
+        elif n and it.get("recorded_wait"):
+            e["link"] = f"[#{n}]({it['link']})"
+        elif n and repo_url:
+            e["link"] = f"[#{n}]({repo_url}/issues/{n})"
+        elif it.get("link"):
+            e["link"] = f"[link]({it['link']})"
+        elif it.get("thread"):
+            e["link"] = "[thread](https://discord.com/channels/{guild}/" + it["thread"] + ")"
+        else:
+            e["link"] = ""
+        key = ("issue", n) if n and not it["id"].startswith("pr") else ("item", it["id"])
+        if key in out:
+            out[key]["count"] += 1
+            out[key]["golive"] |= e["golive"]
+        else:
+            out[key] = e
+    return list(out.values())
+
+
+def group_same(entries, min_n=3):
+    """Entries with the same ask, kind and people collapse into one block listing their titles: a batch of new tickets
+    that all asked for one confirmation arrived as 12 separate items."""
+    key = lambda e: (e["ask"], tuple(e["with"]), e["kind"])
+    groups = {}
+    for e in entries:
+        groups.setdefault(key(e), []).append(e)
+    out = []
+    for e in entries:
+        g = groups[key(e)]
+        if len(g) < min_n:
+            out.append(e)
+        elif g[0] is e:
+            out.append(dict(e, topic=f"{len(g)} items: " + "; ".join(short(x["topic"], 50) for x in g), grouped=True,
+                            count=sum(x["count"] for x in g), link=next((x["link"] for x in g if x["link"]), ""),
+                            hours=max((x["hours"] or 0) for x in g) or None, missing=any(x["missing"] for x in g)))
+    return out
+
+
+FULL_LIST_WDAY = 0   # Monday: the morning post lists everything; other days only the current work
+
+
+def render(person, items, guild, full, repo_url=None, people=(), today=None, collapse=True, title=None):
+    today = today or time.localtime()
+    if full and collapse and today.tm_wday != FULL_LIST_WDAY:
+        # Questions outside the current focus (config "focus") stay on their cards; on other mornings they are one line,
+        # so the list people read daily is what they can act on now.
+        cur = [i for i in items if i.get("priority", 3) < 3]
+        older = [i for i in items if i.get("priority", 3) >= 3]
+        if older:
+            body = (render(person, cur, guild, True, repo_url, people, today, collapse=False) if cur
+                    else f"<@{person['discord']}> Nothing in the current work is waiting on you today.")
+            n = len(group_same(shape(older, person, people or [person], repo_url)))
+            oldest = max((i.get("hours") or 0) for i in older)
+            return (body + f"\n\n-# {n} older question{'s' if n != 1 else ''} outside the current work"
+                    + (f" (oldest {fmt_age(oldest)})" if oldest else "") + " are left out today; the full list comes on Mondays.")
+    entries = group_same(shape(items, person, people or [person], repo_url))
+    for e in entries:
+        e["link"] = e["link"].replace("{guild}", str(guild))
+    me = f"<@{person['discord']}>"
+    if not entries:
+        return f"{me} Nothing is waiting on you today." if full else ""
+    order = sorted(entries, key=lambda e: (e["priority"] if e["priority"] < 3 else 3, not e["golive"], -e["count"], -(e["hours"] or 0)))
+    first = order if not (full or title) else order[:DO_FIRST]
+    rest = [e for e in order if e not in first]
+
+    def block(i, e):
+        age = f" · {fmt_age(e['hours'])}" if e["hours"] else ""
+        more = f" · answers {e['count']} open items" if e["count"] > 1 else ""
+        flag = "Needs an owner: " if e["missing"] else ""
+        head = f"**{i}. {flag}{short(e['topic'], 600 if e.get('grouped') else 90)}**" + (f" · {e['link']}" if e["link"] else "") + age + more
+        lines = [head, f"> **Ask:** {e['ask']}"] + ([f"> **Why:** {e['why']}"] if e["why"] else [])
+        if e["with"]:
+            lines.append(f"> **With:** {', '.join(e['with'])}")
+        return "\n".join(lines)
+
+    total = sum(e["count"] for e in entries)
+    if not full:
+        return (f"{me} **{title or 'New for you'}** ({len(entries)}):\n\n" + "\n\n".join(block(i + 1, e) for i, e in enumerate(first))
+                + (f"\n\n-# {len(rest)} more in your morning list." if rest else ""))
+    shared = [n for e in entries for n in e["with"]]
+    top = max(set(shared), key=shared.count) if shared else None
+    if top and shared.count(top) * 2 >= len(entries):
+        for e in entries:
+            e["with"] = [n for n in e["with"] if n != top]
+    head = (f"{me} Good morning: **{len(entries)} question{'s' if len(entries) != 1 else ''} "
+            f"{'are' if len(entries) != 1 else 'is'} waiting on you**"
+            + (f" ({total} open items)" if total != len(entries) else "")
+            + (f", most shared with {top}" if top and shared.count(top) * 2 >= len(entries) else "")
+            + (f". Start with these {len(first)}." if rest else "."))
+    parts = [head, "### 🔴 Do first"] + [block(i + 1, e) for i, e in enumerate(first)]
+    decisions = [e for e in rest if e["kind"] != "review"]
+    reviews = [e for e in rest if e["kind"] == "review"]
+    if decisions:
+        rows = []
+        for e in decisions:
+            line = f"- **{e['ask'][:200]}**" + (f" {e['link']}" if e["link"] else "") + (f" *(with {', '.join(e['with'])})*" if e["with"] else "")
+            rows.append(line + (f"\n-# {e['why']}" if e["why"] else ""))
+        parts.append("### 🟡 Quick decisions (one answer each)\n" + "\n".join(rows))
+    if reviews:
+        cells = [f"{e['short']} {e['link']}".strip() for e in reviews]
+        parts.append(f"### ⚪ Screen reviews ({len(reviews)})\nDoes each screen set match the intended flow?\n"
+                     + "\n".join("- " + " · ".join(cells[k:k + 2]) for k in range(0, len(cells), 2)))
+    parts.append("-# Reply on the GitHub issue (the agents pick it up there), or here with the issue number.")
+    return "\n\n".join(parts)
+
+
+def short(text, n):
+    """Text cut at a word boundary with an ellipsis, never mid-word."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
+
+
+def fmt_age(h):
+    return f"{h:.0f}h" if h < 48 else f"{h / 24:.0f} days"
+
+
+def chunks(text, n=1900):
+    """Messages under Discord's limit, split between items (blank lines) and only then between lines."""
+    out, cur = [], ""
+    for para in text.split("\n\n"):
+        pieces = [para] if len(para) <= n else para.split("\n")
+        for piece in pieces:
+            if cur and len(cur) + len(piece) + 2 > n:
+                out.append(cur)
+                cur = ""
+            cur += ("\n\n" if cur and piece is para else "\n" if cur else "") + piece
+    return [c for c in out + [cur] if c.strip()]
+
+
+def wait_from_comments(db_path, cards):
+    """A card created blocked keeps a placeholder reason ("initial_status") while its worker names the wait in a
+    comment: use the newest comment that says "waiting on/for <who>" as the reason for such cards."""
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        for c in cards:
+            if waiting_scope(c.get("reason")) is not None or c.get("status") == "scheduled":
+                continue
+            for (body,) in db.execute("select body from task_comments where task_id=? order by created_at desc, id desc limit 20",
+                                      (c["id"],)):
+                m = re.search(r"waiting (?:on|for) .*?(?:[.;](?=\s|$)|$)", re.sub(r"\s+", " ", body or ""), re.I)
+                if m and waiting_scope(m.group(0)):
+                    c["reason"] = m.group(0)
+                    break
+    finally:
+        db.close()
+    return cards
+
+
+def append_recorded_waits(out, conf, repo):
+    """Show previously delivered decisions without taking over a card's operational wait."""
+    if not repo:
+        return
+    target = rf"https://github\.com/{re.escape(repo)}/issues/([1-9]\d*)#issuecomment-([1-9]\d*)"
+    for record in conf.get("recorded_waits", []):
+        if not isinstance(record, dict):
+            continue
+        owner, link, title, summary = (record.get(k) for k in ("owner", "link", "title", "summary"))
+        if not all(isinstance(v, str) and v.strip() for v in (owner, link, title, summary)) or owner not in out:
+            continue
+        match = re.fullmatch(target, link)
+        if not match or any(issue_no(it) == int(match[1]) for it in out[owner] if not it["id"].startswith("pr")):
+            continue
+        out[owner].append(dict(id=f"recorded-{match[2]}", title=title, summary=summary, link=link,
+                               hours=None, thread=None, owner_missing=False, priority=1, recorded_wait=True))
+
+
+def new_items(items, seen):
+    return [i for i in items if not i.get("recorded_wait") and i["id"] not in seen]
+
+
+DAY = range(9, 21)      # local hours in which people are asked again or told about a runner
+RUNNER_MIN = 30 * 60    # a runner offline for less than this is a restart, not an outage
+
+
+def holding_up(db_path):
+    """Cards with an open card behind them."""
+    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+        return {r[0] for r in db.execute("select distinct l.parent_id from task_links l join tasks t on t.id = l.child_id "
+                                         "where t.status not in ('done', 'archived')")}
+
+
+def blockers(items, held, hours):
+    """Unanswered for `hours`, and either current-focus work or a card other cards wait behind; never post-launch backlog."""
+    return [i for i in items if (i.get("hours") or 0) >= hours and not i.get("later")
+            and (i.get("priority", 3) < 3 or i["id"] in held)]
+
+
+def reask_due(conf, state, key, now):
+    """True by day, once `reask_hours` have passed since this person last got a list, a new question or a re-ask."""
+    last = max(state.get(k, {}).get(key, 0) for k in ("_last_new", "_last_digest", "_last_reask"))
+    return bool(conf.get("reask_hours")) and time.localtime(now).tm_hour in DAY and now - last >= conf["reask_hours"] * 3600
+
+
+def offline_runners(repo):
+    """Names of the repo's offline self-hosted runners, or None when GitHub can't be asked (keep what we knew)."""
+    try:
+        r = subprocess.run([f"{H}/.local/bin/gh", "api", f"repos/{repo}/actions/runners"], capture_output=True, text=True, timeout=30)
+        return [x["name"] for x in json.loads(r.stdout)["runners"] if x["status"] == "offline"] if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return None
+
+
+def runner_items(names, state, now):
+    """Action items for runners offline over RUNNER_MIN. state["_runners"] = {name: {"since", "told"}}; back online clears it."""
+    known = state.setdefault("_runners", {})
+    if names is not None:
+        for n in [n for n in known if n not in names]:
+            del known[n]
+        for n in names:
+            known.setdefault(n, {"since": now})
+    return [{"id": f"runner-{n}-{int(r['since'])}", "title": f"CI runner {n} is offline",
+             "summary": "Ask: Can you bring it back online? Why: Until then checks run on slower or paid machines. "
+                        "Nothing to reply: this closes by itself when it is back.",
+             "hours": (now - r["since"]) / 3600, "link": None, "thread": None, "owner_missing": False, "priority": 0, "runner": n}
+            for n, r in sorted(known.items()) if now - r["since"] >= RUNNER_MIN]
+
+
+def add_runner_items(items, conf, state, now):
+    """Puts them in the owner's list, in place of a card that asks for the same runner."""
+    c = conf.get("runners")
+    if not c:
+        return []
+    down = runner_items(offline_runners(c["repo"]), state, now)
+    names = [d["runner"] for d in down]
+    items[c["owner"]] = down + [i for i in items[c["owner"]] if not any(n in i["title"] for n in names)]
+    return down
+
+
+def runner_notice(discord, item):
+    since = time.strftime("%d %b %H:%M", time.localtime(time.time() - item["hours"] * 3600))
+    return (f"<@{discord}> **Action item: bring the CI runner {item['runner']} back online.** It has been offline since {since}.\n"
+            "Until then checks run on slower or paid machines. Nothing to reply: this closes by itself when it is back. "
+            "It is in your inbox too.")
+
+
+def gather(conf):
+    ph = load_pending_human()
+    db_path = f"{H}/.hermes/kanban.db"
+    cards = wait_from_comments(db_path, ph.waiting_cards(db_path, time.time()))
+    repo = ph.REPOS.get(conf.get("profile"), (None, None))[0]
+    prs = None
+    if repo:
+        r = subprocess.run([f"{H}/.local/bin/gh", "pr", "list", "-R", repo, "--json",
+                            ph.PR_FIELDS + ",assignees,reviewRequests"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            allp = json.loads(r.stdout or "[]")
+            ph.annotate(repo, allp)
+            prs = [dict(p, _wait=ph.pr_wait(p), _ci=ph.ci_state(p)) for p in allp if ph.needs_human(p)]
+    conf["_repo"] = f"https://github.com/{repo}" if repo else None
+    out = items_from(cards, prs, conf["people"], conf["default"], conf.get("focus"))
+    for key, it in route_requests(admin_requests(), conf["people"], conf["default"]):
+        out.setdefault(key, []).append(it)
+    append_recorded_waits(out, conf, repo)
+    return out
+
+
+def route_requests(reqs, people, default):
+    """[(key, item)]: an escalated issue goes to whoever the assistant's note says it waits on ("Waiting on Sam
+    to ..."), with that note as the ask; with no named person it stays with the default person, and the note (when
+    there is one) replaces the generic text. A note saying there is no new ask drops the item (two drift
+    reports that waited on someone else sat in the owner's Do first as "see the issues list")."""
+    out = []
+    for it in reqs:
+        note = it.pop("note", "") or ""
+        if re.search(r"\bno (?:new )?ask\b", note, re.I):
+            continue
+        hit = []
+        for w in waiting_scopes(note):
+            hit += [p["key"] for p in people if any(re.search(rf"(?<![\w@]){re.escape(a)}(?!\w)", w, re.I)
+                                                   for a in p.get("aliases", []) + [p.get("name", "")] if a)]
+        hit = list(dict.fromkeys(hit))
+        if hit:
+            ask = re.sub(r"(?i)^waiting (?:on|for) .+? to (?=\w)", "", the_ask(note), count=1)
+            ask = ask[:1].upper() + ask[1:]   # the person's own list says what to do, not "Waiting on <them> to ..."
+            for k in hit:
+                out.append((k, dict(it, summary=ask, priority=1)))
+        elif (re.match(r"no (?:person|human|one) (?:is )?needed\b", note, re.I)
+              or re.search(r"\bno\b[^.;]*\bhuman (?:decision|action|input)(?: is)?(?: now| needed)?\s*(?:[.;]|$)", note, re.I)):
+            continue   # the note says nobody is needed and names no one it waits on
+        else:
+            out.append((default, dict(it, summary="Needs you: " + first_sentence(note)) if note else it))
+    return out
+
+
+def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5,
+                   state=f"{H}/agents/issues/assistant-handled.json"):
+    """Open issues the assistant marked blocked or asked about (it can't finish them alone), each with the assistant's
+    note from the issue state ("note") for route_requests."""
+    if not os.path.exists(path):
+        return []
+    notes = {}
+    try:   # the issue handler's outcomes: {"<id>": {"outcome", "note", "at"}} (issues handled; the digest never writes it)
+        for k, r in json.load(open(state, encoding="utf-8")).items():
+            if isinstance(r, dict):
+                notes[k] = (r.get("note") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    now = now or time.time()
+    out, section = [], ""
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("## "):
+            section = line
+        if "Resolved" in section or not line.startswith("| "):
+            continue
+        cols = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cols) < 8 or not re.fullmatch(r"[0-9a-f]{6}", cols[0]) or cols[5] != "REPORTED":
+            continue  # only requests agents filed with report-issue; log warnings have their own digest
+        msg = cols[-1]
+        if not re.match(r"\[assistant: (blocked|asked)\]", msg):
+            continue
+        try:
+            first = time.mktime(time.strptime(f"{time.localtime(now).tm_year}-{cols[2]}", "%Y-%m-%d %H:%M"))
+        except ValueError:
+            first = now
+        hours = (now - first) / 3600
+        if hours < min_hours:
+            continue
+        text = re.sub(r"^\[assistant: \w+\]\s*", "", msg)
+        text = re.sub(r"^[\w-]+:\s+(?=\S)", "", text, count=1)          # "default: " / "team-devops: " reporter prefix
+        text = re.sub(r"\s*\([A-Z][A-Z0-9_-]{2,}\)", "", text)        # planning codes such as "(DRIFT)"
+        out.append({"id": f"iss{cols[0]}", "title": short(text, 90),
+                    "summary": "Needs you: the assistant can't finish this alone (see the issues list).",
+                    "hours": hours, "link": None, "thread": None, "owner_missing": False, "priority": 0,
+                    "note": notes.get(cols[0], "")})
+    return out
+
+
+def stalled_summary(items, people, default, min_hours=72):
+    """One line per other person with items waiting at least min_hours, for the default person's daily digest."""
+    lines = []
+    for p in people:
+        if p["key"] == default:
+            continue
+        old = [i for i in items[p["key"]] if (i.get("hours") or 0) >= min_hours]
+        if old:
+            oldest = max(i["hours"] for i in old)
+            lines.append(f"- {p.get('display') or p['name']}: {len(old)} item(s) waiting 3+ days, oldest {fmt_age(oldest)} (see their inbox post)")
+    return ("\n\n### Stalled on others\n" + "\n".join(lines)) if lines else ""
+
+
+def setup(conf):
+    tok = token()
+    if not conf.get("forum"):
+        ch = api(tok, "POST", f"/guilds/{conf['guild']}/channels", {
+            "name": "inbox", "type": 15, "parent_id": conf.get("category"),
+            "topic": "One post per person: what is waiting on you, refreshed every morning, plus a note when something new "
+                     "becomes yours. Follow your own post. Reply in each item's own thread."})
+        conf["forum"] = ch["id"]
+        save(conf)
+    for p in conf["people"]:
+        if p.get("post"):
+            continue
+        th = api(tok, "POST", f"/channels/{conf['forum']}/threads", {
+            "name": f"Inbox · {p['name']}", "auto_archive_duration": 10080,
+            "message": {"content": f"<@{p['discord']}> this is your inbox: every morning the list of what waits on you, "
+                                   f"and a short note when something new becomes yours. Follow this post so it stays in "
+                                   f"your list.", "allowed_mentions": {"users": [p["discord"]]}}})
+        p["post"] = th["id"]
+        save(conf)
+    print(f"inbox ready: forum {conf['forum']}, {len(conf['people'])} posts")
+
+
+def post(tok, p, text):
+    for part in chunks(text):
+        api(tok, "POST", f"/channels/{p['post']}/messages",
+            {"content": part, "flags": 4, "allowed_mentions": {"users": [p["discord"]]}})   # 4: no link previews
+
+
+def save(conf):
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    json.dump(conf, open(CONF, "w"), indent=1)
+
+
+def main(args):
+    if args[:1] == ["--selftest"]:
+        return selftest()
+    if not os.path.exists(CONF):
+        return  # not configured on this machine: nothing to do
+    conf = json.load(open(CONF))
+    cmd = args[0] if args else "show"
+    if cmd == "setup":
+        return setup(conf)
+    if cmd == "note":
+        text = sys.stdin.read().strip()
+        who = [p for p in conf["people"] if p["key"] in args[1:] and p.get("post")]
+        if not text or not who or len(who) != len(set(args[1:])):
+            sys.exit("inbox note: needs the note on stdin and known people keys that have a post")
+        tok = token()
+        for p in who:
+            post(tok, p, f"<@{p['discord']}> {text}")
+            print(f"noted in {p['key']}'s inbox")
+        return
+    items = gather(conf)
+    now = time.time()
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    down = add_runner_items(items, conf, state, now)
+    if cmd == "show":
+        for p in conf["people"]:
+            if not args[1:] or p["key"] in args[1:]:
+                extra = stalled_summary(items, conf["people"], conf["default"]) if p["key"] == conf["default"] else ""
+                print(f"== {p['key']}\n{render(p, items[p['key']], conf['guild'], True, conf.get('_repo'), conf['people'], collapse=False)}{extra}\n")
+        return
+    tok = None
+    if cmd == "new" and time.localtime(now).tm_hour in DAY:
+        for d in down:
+            if not state["_runners"][d["runner"]].get("told"):
+                owner = next(p["discord"] for p in conf["people"] if p["key"] == conf["runners"]["owner"])
+                tok = tok or token()
+                api(tok, "POST", f"/channels/{conf['runners']['channel']}/messages",
+                    {"content": runner_notice(owner, d), "allowed_mentions": {"users": [owner]}})
+                state["_runners"][d["runner"]]["told"] = now
+    held = holding_up(f"{H}/.hermes/kanban.db") if cmd == "new" and conf.get("reask_hours") else set()
+    for p in conf["people"]:
+        mine = items[p["key"]]
+        seen = set(state.get(p["key"], []))
+        fresh = new_items(mine, seen)
+        collapse = cmd == "digest" and bool(conf.get("focus"))   # without a focus nothing counts as "older"
+        text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"], collapse=collapse)
+        if cmd == "digest" and p["key"] == conf["default"]:
+            text += stalled_summary(items, conf["people"], conf["default"])
+        # "new" notes: at most one per person every 6 h; deferred items stay new and go in the next note
+        last = state.setdefault("_last_new", {})
+        wait = cmd == "new" and fresh and time.time() - last.get(p["key"], 0) < 6 * 3600
+        if wait and p.get("post") and p["key"] in state:
+            continue
+        if text and p.get("post") and (cmd == "digest" or (fresh and seen is not None and p["key"] in state)):
+            tok = tok or token()
+            post(tok, p, text)
+            state.setdefault("_last_new" if cmd == "new" else "_last_digest", {})[p["key"]] = now
+        elif cmd == "new" and p.get("post") and not fresh and reask_due(conf, state, p["key"], now):
+            again = blockers(mine, held, conf["reask_hours"])
+            if again:
+                tok = tok or token()
+                post(tok, p, render(p, again, conf["guild"], False, conf.get("_repo"), conf["people"],
+                                    title="Still waiting on you, and it holds up other work"))
+                state.setdefault("_last_reask", {})[p["key"]] = now
+        # a new question the digest left out as "older" was not shown yet: keep it new, so the next note carries it
+        hidden = {i["id"] for i in fresh if i.get("priority", 3) >= 3} if collapse and time.localtime().tm_wday != FULL_LIST_WDAY else set()
+        state[p["key"]] = sorted(i["id"] for i in mine if i["id"] not in hidden)
+    json.dump(state, open(STATE, "w"))
+
+
+def selftest():
+    same = [{"ask": "Confirm the ticket order", "with": ["Priya"], "kind": "decision", "topic": f"0{n}: ticket {n}",
+             "count": 1, "link": None, "hours": n, "missing": False, "priority": 3} for n in range(1, 5)]
+    other = dict(same[0], ask="Something else", topic="other")
+    g = group_same(same + [other])
+    assert len(g) == 2 and g[0]["grouped"] and g[0]["count"] == 4 and g[0]["topic"].startswith("4 items: 01: ticket 1")
+    assert group_same(same[:2]) == same[:2]                                  # two alike stay separate
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        md = f"{d}/open.md"
+        now = time.mktime(time.strptime("2026-12-04 18:00", "%Y-%m-%d %H:%M"))
+        open(md, "w").write("## Reported (2)\n| Id | Last | First | Count | Profiles | Level | Source | Msg |\n|---|---|---|---|---|---|---|---|\n"
+                            "| abc123 | 12-04 17:00 | 12-04 17:00 | 1 | team-dev | REPORTED | report-issue | [assistant: blocked] edit the guarded file |\n"
+                            "| def456 | 12-04 17:50 | 12-04 17:50 | 1 | team-dev | REPORTED | report-issue | [assistant: fixed] done |\n"
+                            "## Resolved (1)\n| old999 | 12-01 10:00 | 12-01 10:00 | 1 | x | REPORTED | r | [assistant: blocked] old |\n")
+        got = admin_requests(md, now, state=f"{d}/none.json")
+        assert [g["id"] for g in got] == ["issabc123"] and got[0]["priority"] == 0, got
+        ppl = [{"key": "r", "name": "R", "aliases": ["Owner"]}, {"key": "sam", "name": "Sam", "aliases": ["Sam"]}]
+        base = {"id": "issx", "title": "drift", "summary": "x", "hours": 1, "priority": 0}
+        routed = route_requests([dict(base, note="Waiting on Sam to add the secret name to the inventory.")], ppl, "r")
+        assert routed[0][0] == "sam" and routed[0][1]["summary"].startswith("Add the secret name"), routed
+        assert route_requests([dict(base, note="Existing decision updated; no new ask.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No person needed (replaces the wait on Sam). PR in QA.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No person needed for A. Waiting on Sam to do B.")], ppl, "r")[0][0] == "sam"
+        assert route_requests([dict(base, note="Tests pass, no person needed there; approve the cost.")], ppl, "r")[0][0] == "r"
+        assert route_requests([dict(base, note="The team owns it. No redeploy, settings change, or human decision.")], ppl, "r") == []
+        assert route_requests([dict(base, note="No human decision was recorded; choose A or B.")], ppl, "r")[0][0] == "r"
+        assert route_requests([dict(base, note="")], ppl, "r")[0] == ("r", dict(base))
+    later = items_from([{"id": "c1", "title": "LATER-1 backlog", "status": "scheduled",
+                         "reason": "waiting on Bee for separate post-launch backlog prioritization."}],
+                       [], [{"key": "b", "name": "Bee", "discord": "9", "aliases": ["Bee"]}], "b", r"(?i)LATER")
+    assert later["b"][0]["priority"] == 4, later
+    t0 = time.mktime(time.strptime("2026-12-18 12:00", "%Y-%m-%d %H:%M"))
+    assert past_date_note("Is 16 December 18:00 fine?", t0) == " (that date has passed)"
+    assert past_date_note("Is 20 Dec fine?", t0) == "" and past_date_note("due 5 Jan", t0) == ""
+    assert past_date_note("no date here", t0) == ""
+    me = {"key": "b", "name": "Bee", "discord": "9", "aliases": ["Bee"]}
+    mk = lambda i, pr, h: {"id": f"c{i}", "title": f"Item {i}", "summary": f"Waiting on Bee for answer {i}.", "hours": h,
+                           "link": None, "thread": None, "owner_missing": False, "priority": pr, "others": []}
+    fri, mon = time.localtime(t0), time.localtime(t0 + 3 * 86400)
+    txt = render(me, [mk(1, 1, 5), mk(2, 3, 200), mk(3, 3, 100)], "g", True, people=[me], today=fri)
+    assert "Item 1" in txt and "Item 2" not in txt and "2 older questions outside the current work (oldest 8 days)" in txt, txt
+    assert "Item 2" in render(me, [mk(1, 1, 5), mk(2, 3, 200)], "g", True, people=[me], today=mon)
+    nolink = render(me, [dict(mk(n, 1, 5), summary="Waiting on Bee for the same answer.") for n in range(3)], "g", False, people=[me])
+    assert "3 items: " in nolink, nolink                                      # a group without any link renders
+    only_old = render(me, [mk(2, 3, 200)], "g", True, people=[me], today=fri)
+    assert only_old.startswith("<@9> Nothing in the current work") and "1 older question outside" in only_old, only_old
+    people = [{"key": "a", "name": "A", "discord": "1"}, {"key": "b", "name": "B", "discord": "2"}]
+    summ = stalled_summary({"a": [], "b": [{"hours": 100}, {"hours": 10}]}, people, "a")
+    assert "B: 1 item(s) waiting 3+ days, oldest 4 days" in summ, summ
+    assert stalled_summary({"a": [], "b": [{"hours": 5}]}, people, "a") == ""
+    # asking again: blockers only, by day, not sooner than reask_hours after the last list, note or re-ask
+    old = [mk(1, 1, 7), mk(2, 3, 90), mk(3, 3, 90), mk(4, 1, 2), dict(mk(5, 4, 90), later=True)]
+    assert [i["id"] for i in blockers(old, {"c3", "c5"}, 6)] == ["c1", "c3"]
+    noon, conf = time.mktime(time.strptime("2026-12-24 12:00", "%Y-%m-%d %H:%M")), {"reask_hours": 6}
+    assert reask_due(conf, {}, "b", noon) and not reask_due({}, {}, "b", noon) and not reask_due(conf, {}, "b", noon + 10 * 3600)
+    assert not reask_due(conf, {"_last_digest": {"b": noon - 3600}}, "b", noon)
+    assert reask_due(conf, {"_last_digest": {"b": noon - 9000 * 3}, "_last_reask": {"a": noon}}, "b", noon)
+    again = render(me, [mk(n, 1, 9) for n in range(6)], "g", False, people=[me], title="Still waiting on you")
+    assert again.startswith("<@9> **Still waiting on you** (6):") and again.endswith("-# 2 more in your morning list."), again
+    st = {}                                                  # a runner: quiet for 30 min, kept when GitHub fails, cleared when back
+    assert runner_items(["runner-1"], st, noon) == [] and runner_items(None, st, noon + 60) == []
+    it = runner_items(None, st, noon + 3600)
+    assert [i["runner"] for i in it] == ["runner-1"] and it[0]["hours"] == 1 and "bring it back online?" in render(me, it, "g", False, people=[me])
+    assert runner_items([], st, noon + 7200) == [] and st["_runners"] == {}
+    assert runner_notice("9", it[0]).startswith("<@9> **Action item: bring the CI runner runner-1 back online.**")
+    return _selftest_orig()
+
+
+def _selftest_orig():
+    people = [{"key": "r", "name": "R", "discord": "1", "aliases": ["owner1", "Owner"], "github": ["owner-gh"]},
+              {"key": "a", "name": "A", "discord": "2", "aliases": ["devops1"], "github": ["ops-gh"]}]
+    cards = [{"id": "t_1", "title": "Email sender", "reason": "Waiting on devops1 (provider) and owner1 (DNS) for the answers. "
+              "https://discord.com/channels/9/1000000000000000040", "waiting_hours": 30},
+             {"id": "t_2", "title": "Notice facts", "reason": "Awaiting the team's answer in thread 1000000000000000050.", "waiting_hours": 3},
+             {"id": "t_3", "title": "x", "reason": "Ask <@2> about it.", "waiting_hours": 1},
+             {"id": "t_4", "title": "y", "reason": "Ownerly-bot detail and @Owner2 aren't Owner's alias? Owner is.", "waiting_hours": 1},
+             {"id": "t_5", "title": "z", "reason": "Owner asked for this earlier. Waiting on devops1 for the provider.", "waiting_hours": 2},
+             {"id": "t_6", "title": "parked", "status": "scheduled", "waiting_hours": 1,
+              "reason": "waiting on capacity after v1.0 (guard off the path, Owner 2031-03-09)"},
+             {"id": "t_7", "title": "event", "status": "scheduled", "reason": "Partly done; resumes on the build event.", "waiting_hours": 9}]
+    prs = [{"number": 5, "title": "Builds", "url": "https://github.com/o/r/pull/5", "labels": [{"name": "human-signoff"}],
+            "assignees": [{"login": "Ops-GH"}], "reviewRequests": []}]
+    out = items_from(cards, prs, people, "r")
+    assert [i["id"] for i in out["a"]] == ["t_1", "t_3", "t_5", "pr5"], out["a"]   # t_5: only the waiting-on person
+    assert [i["id"] for i in out["r"]] == ["t_2", "t_4"], out["r"]   # t_1: one primary owner (before the bracket); t_6/t_7: no person
+    assert out["r"][0]["owner_missing"] and not out["r"][1]["owner_missing"]
+    assert waiting_scope("waiting on capacity after v1.0 (x, Owner)") == "capacity after v1.0 "
+    two = items_from([{"id": "t_9", "title": "Prod", "status": "scheduled", "reason": "waiting on the assistant to resolve the "
+                      "timeout. Separately waiting on Owner for whether to shorten tokens (https://github.com/o/r/issues/7)."}],
+                     [], people, "a")
+    assert [i["id"] for i in two["r"]] == ["t_9"] and two["r"][0]["summary"].startswith("Waiting on Owner"), two
+    assert two["r"][0]["link"] == "https://github.com/o/r/issues/7"
+    assert out["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000040"
+    assert items_from([{"id": "t_8", "title": "q", "reason": "waiting on devops1 for x (https://discord.com/channels/9/1000000000000000060);"}], [], people, "r")["a"][0]["link"] == "https://discord.com/channels/9/1000000000000000060"
+    txt = render(people[0], out["r"], "9", True, "https://github.com/o/r", people, collapse=False)
+    assert txt.startswith("<@1> Good morning: **2 questions are waiting on you**") and "Needs an owner: " in txt, txt
+    assert "discord.com/channels/9/1000000000000000050" in txt
+    assert render(people[0], [], "9", False) == "" and "Nothing is waiting" in render(people[0], [], "9", True)
+    assert all(len(c) <= 1900 for c in chunks("x" * 100 + "\n" + ("y" * 80 + "\n") * 60))
+    assert first_sentence("Blocked — needs the four answers: provider, account. More text here.") == "Blocked — needs the four answers:"
+    assert the_ask("Partly done — brief v0.2 published. waiting on Owner for the A12 verdict by13Mar and draft screens. "
+                   "More status.") == "Waiting on Owner for the A12 verdict by13Mar and draft screens."
+    assert the_ask("Blocked — needs the four answers: provider, account.") == "Blocked — needs the four answers:"
+    assert the_ask("waiting on Owner for " + "x " * 200).endswith("…") and len(the_ask("waiting on Owner for " + "x " * 200)) <= 220
+    asked = the_ask("Waiting on owner1 for the colour choice; devops1’s answer also settles it. Ask: Should the page keep waiting for "
+                    "the reply? Why: The rule ends the wait. See #50. No change without an answer. SCHEDULED_UNTIL=2026-12-31T04:00")
+    assert the_question(asked) == "Should the page keep waiting for the reply?" and the_why(asked) == "The rule ends the wait.", asked
+    assert issue_no({"summary": asked}) == 50 and "No change" not in asked
+    assert the_ask("Waiting on owner1 for a yes. Waiting on devops1 for the key. Ask: Which key?") == "Waiting on owner1 for a yes."
+    assert the_question(ask_summary("Waiting on owner1 for a date. Ask: Is Friday fine? SCHEDULED_UNTIL=2026-12-31T04:00")) == "Is Friday fine?"
+    assert out["a"][2]["summary"] == "Waiting on devops1 for the provider."
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        dbp = f"{d}/k.db"
+        db = sqlite3.connect(dbp)
+        db.execute("create table task_comments (id integer primary key, task_id text, body text, created_at integer)")
+        db.executemany("insert into task_comments (task_id, body, created_at) values (?,?,?)",
+                       [("t_9", "Held. waiting on devops1 for the token. More.", 1), ("t_9", "status only, no wait", 2)])
+        db.commit(); db.close()
+        got = wait_from_comments(dbp, [{"id": "t_9", "status": "blocked", "reason": "initial_status"},
+                                       {"id": "t_10", "status": "blocked", "reason": "waiting on owner1 for x"}])
+        assert got[0]["reason"] == "waiting on devops1 for the token." and got[1]["reason"] == "waiting on owner1 for x", got
+    # order: PRs ready for a person, then current-focus cards, then the rest by age; long lists split into Act next
+    pr_ok = {"number": 6, "title": "Login fix", "url": "u6", "labels": [], "_wait": "review requested", "_ci": "green",
+             "assignees": [{"login": "owner-gh"}], "reviewRequests": []}
+    pr_ci = dict(pr_ok, number=7, title="Login later", url="u7", _ci="running")
+    cs = [{"id": f"t_{n}", "title": t, "reason": f"waiting on owner1 for {t}.", "waiting_hours": h}
+          for n, t, h in ((20, "old later feature", 90), (21, "login journey", 2), (22, "b", 50), (23, "c", 40), (24, "d", 30))]
+    o = items_from(cs, [pr_ok, pr_ci], people, "r", r"(?i)login")["r"]
+    order = [i["id"] for i in sorted(o, key=lambda i: (i["priority"], -(i["hours"] or 0)))]
+    assert order == ["pr6", "t_21", "pr7", "t_20", "t_22", "t_23", "t_24"], order
+    dep = dict(pr_ok, number=8, title="bump deps", url="u8")
+    assert items_from([], [dep], people, "r", r"(?i)login")["r"][0]["priority"] == 2   # green but outside the focus
+    txt = render(people[0], o, "9", True, "https://github.com/o/r", people, collapse=False)
+    assert "### 🔴 Do first" in txt and "### 🟡 Quick decisions" in txt and txt.index("PR #6") < txt.index("Login journey"), txt
+    assert "(CI still running)" in txt and "Start with these 4." in txt
+    # plain wording: no planning codes, the question itself, Why when given, one entry per issue, reviews in a grid
+    assert clean_title("GO-LIVE · SEC-1: carry form checks") == "Carry form checks"
+    assert clean_title("A20 #113: record search verdict") == "Record search verdict"
+    assert clean_title("APP-REVIEW · #31: review remaining profile") == "Review remaining profile"
+    assert clean_title("A7–A10: record help-page verdict") == "Record help-page verdict"
+    assert the_question("Waiting on owner1 and devops1 for the existing question: Should lists hide dates? See #117.") == "Should lists hide dates?"
+    rv = [{"id": f"t_{n}", "title": f"A{n}: thing {n}", "summary": f"Waiting on owner1 for the existing question: Do the "
+           f"route-{n} screens match the flow? See #{n}.", "hours": 300, "link": None, "thread": None, "owner_missing": False,
+           "priority": 3} for n in (40, 41, 42, 43, 44, 45)]
+    rv += [dict(rv[0], id="t_99"), {"id": "t_50", "title": "A1: colour", "summary": "Waiting on owner1 for x. Ask: Can readers "
+           "change the colour? Why: Decides the settings page. See #50.", "hours": 10, "link": None, "thread": None,
+           "owner_missing": False, "priority": 3, "others": ["a"]}]
+    t2 = render(people[0], rv, "9", True, "https://github.com/o/r", people, collapse=False)
+    assert "answers 2 open items" in t2 and "[#40](https://github.com/o/r/issues/40)" in t2 and "t_" not in t2, t2
+    assert "### ⚪ Screen reviews" in t2 or "Do first" in t2
+    assert "**Can readers change the colour?**" in t2 or "> **Ask:** Can readers change the colour?" in t2
+    assert "Decides the settings page." in t2 and ("(with A)" in t2 or "**With:** A" in t2), t2
+    assert short("Team notes that are far too long (with a bracket): 39 lines", 40) == "Team notes that are far too long (with…"
+    assert the_question("Waiting on owner1 for the existing scope decision in the original design thread or issue #47: keep setup short.") == "Keep setup short"
+    assert the_question("Waiting on owner1 for the combined scope and design review on issue #51;") == "Combined scope and design review"
+    assert all(len(c) <= 1900 for c in chunks(t2 * 3)) and "\n\n".join(chunks(t2)) == t2
+    print("inbox selftest ok")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

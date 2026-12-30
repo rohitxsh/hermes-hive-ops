@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TITLE</title>
+<!-- Ready-made blocks: number tiles, comparison table, labelled bars, flow, timeline. Keep the one or two you need, delete the rest. -->
+<style>
+  :root { color-scheme: dark; --bg:#0f172a; --panel:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#a8b5c7; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:18px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:1160px; margin:0 auto; padding:28px 20px; }
+  h1 { font-size:30px; margin:0 0 4px; }
+  .lede { color:var(--muted); margin:0 0 20px; }
+  section { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; margin:0 0 16px; overflow-x:auto; }
+  .src { color:var(--muted); font-size:15px; margin:0; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:16px; margin:0; }
+  .tiles dt { color:var(--muted); font-size:16px; }
+  .tiles dd { margin:0; font-size:34px; font-weight:650; }
+  table { width:100%; border-collapse:collapse; table-layout:fixed; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--border); vertical-align:top; }
+  tr:last-child > * { border-bottom:0; }
+  thead th { color:var(--muted); font-size:16px; }
+  .num { text-align:right; font-variant-numeric:tabular-nums; }
+  .pick { background:rgba(56,189,248,.13); }
+  .bar { display:grid; grid-template-columns:minmax(110px, 260px) 1fr 6em; gap:14px; align-items:center; padding:7px 0; }
+  .bar i { height:14px; border-radius:5px; background:var(--accent); width:calc(var(--v) * 1%); }
+  .flow { display:flex; flex-wrap:wrap; gap:10px 0; margin:0; padding:0; list-style:none; }
+  .flow li { display:flex; align-items:center; }
+  .flow li > span { border:1px solid var(--accent); border-radius:10px; padding:10px 14px; }
+  .flow li:not(:last-child)::after { content:"→"; color:var(--muted); padding:0 10px; font-size:22px; }
+  .timeline { margin:0; padding:0 0 0 22px; border-left:2px solid var(--border); list-style:none; }
+  .timeline li { position:relative; padding:0 0 14px; }
+  .timeline li:last-child { padding-bottom:0; }
+  .timeline li::before { content:""; position:absolute; left:-29px; top:7px; width:12px; height:12px; border-radius:50%; background:var(--accent); }
+  .timeline time { color:var(--muted); display:inline-block; min-width:110px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>TITLE</h1>
+  <p class="lede">One-line takeaway goes here.</p>
+
+  <!-- Number tiles: two to four headline numbers -->
+  <section><dl class="tiles">
+    <div><dt>LABEL</dt><dd>00</dd></div>
+    <div><dt>LABEL</dt><dd>00</dd></div>
+    <div><dt>LABEL</dt><dd>00</dd></div>
+  </dl></section>
+
+  <!-- Comparison table: class="pick" on every cell of the recommended option, and say so in words -->
+  <section><table>
+    <thead><tr><th scope="col">Compare</th><th scope="col" class="pick">OPTION A (recommended)</th><th scope="col">OPTION B</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">COST</th><td class="pick">00</td><td>00</td></tr>
+      <tr><th scope="row">EFFORT</th><td class="pick">TEXT</td><td>TEXT</td></tr>
+    </tbody>
+  </table></section>
+
+  <!-- Labelled bars: --v is the percentage of the largest value -->
+  <section>
+    <div class="bar"><span>LABEL</span><i style="--v:100"></i><b class="num">00</b></div>
+    <div class="bar"><span>LABEL</span><i style="--v:45"></i><b class="num">00</b></div>
+  </section>
+
+  <!-- Flow: one straight path; use Mermaid when it branches -->
+  <section><ol class="flow"><li><span>STEP 1</span></li><li><span>STEP 2</span></li><li><span>STEP 3</span></li></ol></section>
+
+  <!-- Timeline -->
+  <section><ol class="timeline">
+    <li><time>DATE</time> EVENT</li>
+    <li><time>DATE</time> EVENT</li>
+  </ol></section>
+
+  <p class="src">Source: REPLACE WITH DATA SOURCE.</p>
+</main>
+</body>
+</html>

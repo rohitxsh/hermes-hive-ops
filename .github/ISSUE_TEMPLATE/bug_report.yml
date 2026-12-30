@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in the kit doesn't work as described
+labels: [bug]
+body:
+  - type: input
+    id: hermes
+    attributes:
+      label: Hermes Agent version
+      description: Output of `hermes --version`
+      placeholder: Hermes Agent v0.23.5
+    validations:
+      required: true
+  - type: input
+    id: part
+    attributes:
+      label: Which part of the kit
+      description: Patch, tool, plugin, rule or installer step, with its path
+      placeholder: patches/kanban-reschedule-apply.py
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: For a patch that no longer applies, paste its `--check` output. Remove tokens, IDs and hostnames.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you submit
+      options:
+        - label: I removed secrets, chat or user IDs and hostnames from logs and output above
+          required: true

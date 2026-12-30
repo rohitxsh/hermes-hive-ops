@@ -1,0 +1,2198 @@
+#!/usr/bin/python3
+"""attention (inspired by always-on assistants; event-only alerts, no morning briefs). No model calls.
+
+  attention check            scheduled (Hermes cron, no agent): prints only NEW events, so nothing is posted when
+                             nothing happened: renewals due in <=7 days, <=1 day or expired (GitHub tokens, domains via RDAP
+                             and any renewal_commands in config.json detected automatically, the rest from `renewals add`), items
+                             waiting on a person for over 24 h (blocked Kanban cards, unanswered approvals), follow-ups
+                             past due, and failed CI runs on the default branch of the GitHub checkouts under ~/work.
+  waiting-on-me [--all]      what waits on a person in the caller's area: its own profile and its project team
+                             (acme with acme-dev, ...); the admin profile, or --all, sees every agent on this VM.
+                             Includes open issues assigned to github_owner in configured waiting_issue_repos.
+  attention asks [DAYS]      questions agents put to named people in the last DAYS (default 7) and how long each waited
+  follow-up add --due DATE [--by PROFILE] TEXT | close ID [NOTE] | list
+  renewals add --date DATE NAME [--note TEXT] | remove NAME | list
+  attention pr-resume        scheduled every few minutes: unblocks a blocked Kanban card whose GitHub PR (full URL in the
+                             card) was approved, merged, labelled `approved`, or approved in a comment by the owner
+                             (config github_owner; unset: any human but the agents) after the card was blocked; the agent then carries on by itself.
+                             Finished hosted checks wake a card that waits for them; when they are green on a head that only
+                             merged or rebased the base branch since the card's "QA passed at <sha>" (same PR diff), the QA
+                             pass carries and the card goes to its implementer to merge instead of waking QA again.
+                             The latest "QA round N — changes requested" verdict wakes a card carrying that PR or explicitly
+                             waiting on its QA, not a card waiting just for the merge. A verdict tied to a different PR head
+                             is ignored. Whatever its park reason says, a parked card naming
+                             exactly one open PR that is approved by a person, all green and mergeable (CLEAN) wakes once
+                             per PR head; one review wakes a card at most once, whatever heads it moves to.
+                             An approval (also approved+green+CLEAN) wakes only the card that carries the PR (a review
+                             handoff on it names the PR; when no card does, the naming cards except merge waits and a
+                             QA-held card), and not while the PR's checks still run (it is sent once they finish); a merge
+                             wakes them all. A parked card naming a detached run (`claude-runs/<name>` or the bare name)
+                             wakes when a teammate files `admin: unblock <card> <what cleared it>` (not past a person
+                             or a hold), and once that run's .status leaves RUNNING/QUEUED, or its .json is complete and newer than the park
+                             (several runs named: as each one finishes)
+  attention --selftest
+State and lists: ~/agents/attention/ (state.json, followups.json, renewals.json, config.json). Tokens are read only in
+memory; only expiry dates are cached."""
+import contextlib
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+
+H = os.path.expanduser("~")
+D = f"{H}/agents/attention"
+NOW = dt.datetime.now().astimezone()
+TODAY = NOW.date()
+
+
+def load(name, default):
+    try:
+        return json.load(open(f"{D}/{name}"))
+    except (OSError, ValueError):
+        return default
+
+
+def save(name, data):
+    os.makedirs(D, exist_ok=True)
+    tmp = f"{D}/{name}.tmp"
+    json.dump(data, open(tmp, "w"), indent=1, default=str)
+    os.replace(tmp, f"{D}/{name}")
+
+
+def run(cmd, cwd=None, timeout=60):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def parse_date(s):
+    """Date from 'YYYY-MM-DD...' (GitHub, RDAP, renewal commands) or 'DD/MM/YYYY'; None otherwise."""
+    s = str(s).strip()
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", s) or re.match(r"(\d{2})/(\d{2})/(\d{4})", s)
+    if not m:
+        return None
+    y, mo, d = (m.group(1), m.group(2), m.group(3)) if len(m.group(1)) == 4 else (m.group(3), m.group(2), m.group(1))
+    try:
+        return dt.date(int(y), int(mo), int(d))
+    except ValueError:
+        return None
+
+
+def clip(text, n):
+    """At most n characters, cut at a word boundary with an ellipsis (never mid-word)."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= n:
+        return text
+    cut = text[:n - 1]
+    return (cut.rsplit(" ", 1)[0] if " " in cut[n // 2:] else cut).rstrip(" ,;:.") + "…"
+
+
+# ---------- renewals ----------
+def github_expiries(cache):
+    """{credential name: expiry date} for sealed github_* tokens; re-read once a day."""
+    if cache.get("checked") == str(TODAY):
+        return cache.get("dates", {})
+    rc, out = run(["sudo", "-n", "ls", "/etc/credstore.encrypted"])
+    dates = {}
+    for name in sorted(n for n in out.split() if n.startswith("github") and "." not in n):
+        rc, tok = run(["sudo", "-n", "systemd-creds", "decrypt", f"/etc/credstore.encrypted/{name}", "-"])
+        tok = tok.strip()
+        if rc or not tok:
+            continue
+        try:
+            req = urllib.request.Request("https://api.github.com/rate_limit", headers={"Authorization": f"Bearer {tok}", "User-Agent": "attention"})
+            exp = urllib.request.urlopen(req, timeout=20).headers.get("github-authentication-token-expiration")
+        except Exception:
+            exp = None
+        finally:
+            tok = None
+        if exp:
+            dates[name] = str(parse_date(exp))
+    cache.update(checked=str(TODAY), dates=dates)
+    return dates
+
+
+def domain_expiry(domain):
+    try:
+        data = json.load(urllib.request.urlopen(f"https://rdap.org/domain/{domain}", timeout=20))
+        return next((str(parse_date(e["eventDate"])) for e in data.get("events", []) if e.get("eventAction") == "expiration"), None)
+    except Exception:
+        return None
+
+
+def renewals():
+    items = {r["name"]: r for r in load("renewals.json", [])}
+    cache = load("auto-cache.json", {})
+    gh = github_expiries(cache.setdefault("github", {}))
+    for name, date in gh.items():
+        items.setdefault(f"GitHub token {name}", {"name": f"GitHub token {name}", "date": date,
+                                                  "note": "regenerate it on GitHub, then re-seal it (owner types it on the VM)"})
+    dcache = cache.setdefault("domains", {})
+    if dcache.get("checked") != str(TODAY):
+        dcache.update(checked=str(TODAY), dates={d: domain_expiry(d) for d in load("config.json", {}).get("domains", [])})
+    for d, date in (dcache.get("dates") or {}).items():
+        if date:
+            items.setdefault(f"domain {d}", {"name": f"domain {d}", "date": date, "note": "renew at the registrar"})
+    # config.json "renewal_commands": [{"name", "command", "pattern" (regex, group 1 = the date), "note"}], one run a day each
+    ccache = cache.setdefault("commands", {})
+    for c in load("config.json", {}).get("renewal_commands", []):
+        if ccache.get(c["name"], {}).get("checked") != str(TODAY):
+            rc, out = run(["bash", "-lc", c["command"]])
+            m = re.search(c.get("pattern", r"(\d{4}-\d{2}-\d{2})"), out)
+            ccache[c["name"]] = {"checked": str(TODAY), "date": m.group(1) if m else None}
+        if ccache[c["name"]].get("date"):
+            items.setdefault(c["name"], {"name": c["name"], "date": ccache[c["name"]]["date"], "note": c.get("note", "")})
+    save("auto-cache.json", cache)
+    return list(items.values())
+
+
+def renewal_events(sent):
+    out = []
+    for r in renewals():
+        date = parse_date(r["date"])
+        if not date:
+            continue
+        days = (date - TODAY).days
+        stage = "expired" if days < 0 else "1d" if days <= 1 else "7d" if days <= 7 else None
+        key = f"renewal:{r['name']}:{date}:{stage}"
+        if stage and key not in sent:
+            when = f"expired {-days} day(s) ago" if days < 0 else "expires today" if days == 0 else f"expires in {days} day(s)"
+            out.append((key, f"⏰ {r['name']} {when} ({date}). Next: {r.get('note') or 'renew it'}."))
+    return out
+
+
+# ---------- waiting on people ----------
+def kanban_waiting():
+    db = f"{H}/.hermes/kanban.db"
+    if not os.path.exists(db):
+        return []
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    rows = c.execute(f"""select t.id, t.assignee, t.title, coalesce(t.block_kind, 'needs_input'),
+        (select max(created_at) from task_events e where e.task_id = t.id and e.kind in ('blocked', 'block_loop_detected', 'scheduled')),
+        (select payload from task_events e where e.task_id = t.id and e.kind in ('blocked', 'block_loop_detected', 'scheduled')
+         order by created_at desc limit 1), t.status, coalesce(t.priority, 0), coalesce(t.model_override, '')
+        from tasks t where t.status in ('blocked', 'scheduled') or (t.status = 'triage' and {LOOP_HELD_SQL})
+        order by coalesce(t.priority, 0) desc""").fetchall()
+    out = []
+    for tid, who, title, kind, since, payload, status, priority, model in rows:
+        if kind in ("dependency", "transient") and status != "scheduled":
+            continue   # block_kind describes a block; a parked (scheduled) card keeps a stale one from an earlier block
+        reason = ""
+        try:
+            reason = (json.loads(payload or "{}") or {}).get("reason") or ""
+        except ValueError:
+            pass
+        if reason in ("initial_status", "blocked"):  # placeholder reasons Hermes records at creation
+            reason = ""
+        out.append({"id": tid, "who": who, "title": title, "since": since, "reason": reason, "status": status,
+                    "priority": priority, "model": model})
+    return out
+
+
+def model_slots(conn):
+    """Ready or running cards per pinned model (model_override)."""
+    try:
+        return dict(conn.execute("select model_override, count(*) from tasks where status in ('ready', 'running') "
+                                 "and coalesce(model_override, '') != '' group by model_override").fetchall())
+    except sqlite3.Error:
+        return {}
+
+
+def model_wake_ok(task, limits, active):
+    """config.json "model_wake_limits" {"<model>": N}: at most N cards pinned to that model are ready or running at
+    once. Cards come highest priority first, so a scarce model's window goes to the most important card instead of
+    whichever woke first (several parallel runs can use up a 5-hour window in under an hour)."""
+    m = task.get("model") or ""
+    return m not in limits or active.get(m, 0) < int(limits[m])
+
+
+# A card Hermes moved to triage after repeated blocks of one kind (limit 2) still waits on a person; the loop-hold
+# patch keeps it there until its owner routes it. Same test as that patch: the latest routing event is the loop.
+LOOP_HELD_SQL = """(select e.kind from task_events e where e.task_id = t.id and e.kind in
+    ('block_loop_detected', 'promoted', 'specified', 'decomposed', 'created') order by e.created_at desc, e.id desc limit 1)
+    = 'block_loop_detected'"""
+
+
+def resume_card(t, reason):
+    """Unblock a blocked card; release a loop-held triage card to its assignee as written (reason as a comment)."""
+    hermes = f"{H}/.local/bin/hermes"
+    if t.get("status") != "triage":
+        return run([hermes, "kanban", "unblock", t["id"], "--reason", reason])
+    rc, out = run([hermes, "kanban", "comment", t["id"], reason])
+    if rc:
+        return rc, out
+    try:
+        f = sorted(glob.glob(f"{H}/.hermes/installs/*/facts.json"), key=os.path.getmtime)[-1]
+        py = json.load(open(f))["packages"]["venv"]["environment"] + "/bin/python"
+    except (IndexError, OSError, ValueError, KeyError):
+        return 1, "no Hermes venv"
+    code = ("import sys; from hermes_cli import kanban_db as kb, kanban_db_connect as kbc\n"
+            "with kbc.connect_closing() as c: sys.exit(0 if kb.specify_triage_task(c, sys.argv[1]) else 1)")
+    return run([py, "-I", "-c", code, t["id"]])
+
+
+def implementer(conn, task_id, assignee):
+    """Who asked for review on this card (latest review_requested), when the card now sits with someone else.
+    An approved or reviewed PR goes back to them: the reviewer that parked the card can't act on it, and Hermes's
+    duplicate-PR guard holds a reviewer that posted the PR link until a real handoff."""
+    row = conn.execute("select payload from task_events where task_id = ? and kind = 'review_requested' "
+                       "order by created_at desc, id desc limit 1", (task_id,)).fetchone()
+    try:
+        who = (json.loads(row[0] or "{}") or {}).get("implementer") if row else None
+    except ValueError:
+        who = None
+    return who if isinstance(who, str) and who.strip() and who != assignee else None
+
+
+def approvals_waiting():
+    f = f"{H}/.hermes/approval-queue.jsonl"
+    req, done = {}, set()
+    for line in open(f) if os.path.exists(f) else []:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("event") == "request":
+            req[e["id"]] = e
+        elif e.get("event") == "resolved":
+            done.add(e.get("id"))
+    return [e for i, e in req.items() if i not in done]
+
+
+def unanswered(headings, open_md):
+    """Decision headings whose issue is still marked asked/blocked in open.md (answered or fixed ones drop out)."""
+    open_md = re.split(r"^## (?:Resolved|Known)", open_md, flags=re.M)[0]  # closed rows keep their old "asked" text
+    waiting = {m.group(1) for m in re.finditer(r"^\| ([0-9a-f]{6}) \|.*\[\w+: (?:asked|blocked)\]", open_md, re.M)}
+    return [h for h in headings if waiting & set(re.findall(r"\b[0-9a-f]{6}\b", h))]
+
+
+def open_decisions():
+    out = []
+    issues = f"{H}/agents/issues/open.md"
+    open_md = open(issues, encoding="utf-8").read() if os.path.exists(issues) else ""
+    for f in [f"{H}/agents/issues/decisions.md"] + load("config.json", {}).get("decision_files", []):
+        f = os.path.expanduser(f)
+        if os.path.exists(f):
+            out += unanswered([l[3:].strip() for l in open(f, encoding="utf-8") if l.startswith("## ")], open_md)
+    return out
+
+
+def review_items(lines, pattern):
+    """List items still to decide. An APPROVED line settles its batch (items above or right below it);
+    only items under a heading added after the last APPROVED line count."""
+    ok = [i for i, l in enumerate(lines) if l.startswith("APPROVED")]
+    if ok:
+        new = [i for i, l in enumerate(lines) if i > ok[-1] and l.startswith("#")]
+        lines = lines[new[0]:] if new else []
+    return sum(1 for l in lines if re.match(pattern, l))
+
+
+# A wait on a PR, checks, CI or another agent's step, not on a person ("waiting on a person" posts skip these)
+AGENT_WAIT = re.compile(r"^\W*(?:EXTERNAL_EVENT_WAIT:\s*)?(?:waiting (?:on|for) (?:the )?(?:PR #|pull request|automatic|hosted|"
+                        r"GitHub Actions|checks?\b|CI\b|card\b|t_[0-9a-f]{8}|[a-z]+-(?:dev|devops|qa|pm|architect|design|growth|ops)\b|"
+                        r"(?:dev|devops|qa|pm|architect|architecture|design|growth|ops)\b)|(?:dev|devops|qa|pm|architect|architecture|design|growth|ops)\s+to\b)", re.I)
+
+# "waiting for Acme #48" is another project's issue, not a person; a person asked for later in the same text still counts
+PROJECT_ISSUE = r"(?!PR\b)[A-Z][\w-]*\s+#[1-9][0-9]*\b"
+PROJECT_WAIT = re.compile(r"^\W*(?:EXTERNAL_EVENT_WAIT:\s*)?[Ww]aiting (?:on|for) " + PROJECT_ISSUE)
+
+
+def person_wait(reason):
+    """True unless the park waits on a model quota or on a PR, checks or another agent: those aren't people."""
+    r = reason or ""
+    if QUOTA_WAIT.search(r) and not PERSON_WAIT.search(r.lower()):
+        return False
+    if PROJECT_WAIT.match(r):
+        return bool(PERSON_NAMED.search(wait_part(r)) or re.search(r"\bAsk:", wait_part(r)))
+    return not AGENT_WAIT.search(r)
+
+
+def first_sentences(text, n=260):
+    """The opening sentence(s) of a park reason, cut at a word boundary, without a trailing full stop."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    m = re.match(r"(.{20,%d}?[.;])(?:\s|$)" % n, text)
+    out = m.group(1) if m else text
+    if len(out) > n:
+        out = out[:n].rsplit(" ", 1)[0] + "…"
+    return out.rstrip(".;")
+
+
+def waiting_ask(reason):
+    """The "waiting on <who> for <what>" sentence when the reason has one (it says what the person must do), else the
+    reason's opening sentence."""
+    text = re.sub(r"\s+", " ", reason or "").strip()
+    if PROJECT_WAIT.match(text):
+        person = PERSON_NAMED.search(wait_part(text)) or re.search(r"\bAsk:", wait_part(text))
+        if person:
+            return first_sentences(text[person.start():])
+    m = re.search(r"\b[Ww]aiting (?:on|for) [^.;]{3,}", text)
+    return first_sentences(m.group(0)[0].upper() + m.group(0)[1:] if m else text)
+
+
+def waiting_alert(t, hours):
+    """A 24-hour person wait, readable at a glance: headline, the ask, the card in small text."""
+    days = f"{hours // 24} days" if hours >= 48 else f"{hours} h"
+    return (f"⏳ **Waiting on a person for {days}** · {clip(t['title'], 120).rstrip('.')}\n"
+            f"> {waiting_ask(t['reason']) or 'See the card for what it needs.'}\n"
+            f"-# {t.get('who') or 'unassigned'} · card `{t['id']}` · answer in the card's thread or unblock it on the board")
+
+
+def waiting_events(sent):
+    out = []
+    for t in kanban_waiting():
+        if not person_wait(t["reason"]):
+            continue
+        if t["since"] and NOW.timestamp() - t["since"] > 86400 and f"kanban:{t['id']}:{t['since']}" not in sent:
+            hours = int((NOW.timestamp() - t["since"]) // 3600)
+            out.append((f"kanban:{t['id']}:{t['since']}", waiting_alert(t, hours)))
+    for e in approvals_waiting():
+        at = e.get("at") or e.get("ts") or 0
+        if at and NOW.timestamp() - float(at) > 86400 and f"approval:{e['id']}" not in sent:
+            out.append((f"approval:{e['id']}", f"⏳ An approval from {e.get('profile', 'an agent')} has waited {int((NOW.timestamp() - float(at)) // 3600)} h. "
+                        f"Next: answer it in that chat (/approve or /deny)."))
+    return out
+
+
+# ---------- follow-ups ----------
+def followup_events(sent):
+    out = []
+    for f in load("followups.json", []):
+        due = parse_date(f["due"])
+        if f.get("closed") or not due or due > TODAY or f"followup:{f['id']}" in sent:
+            continue
+        out.append((f"followup:{f['id']}", f"🔁 Follow-up due ({due}): {f['text']} (set by {f.get('by', '?')}, id {f['id']}). "
+                    f"Next: check it, then `follow-up close {f['id']}`."))
+    return out
+
+
+# ---------- CI ----------
+def repos():
+    for g in glob.glob(f"{H}/work/*/.git") + glob.glob(f"{H}/work/*/*/.git"):
+        d = os.path.dirname(g)
+        rc, url = run(["git", "-C", d, "remote", "get-url", "origin"])
+        if "github.com" in url:
+            yield d, re.sub(r"^(https://github\.com/|git@github\.com:)|\.git$", "", url.strip())
+
+
+CI_FAILED = ("failure", "timed_out", "startup_failure")
+
+
+def ci_new_failures(runs, last, done):
+    """Completed runs not seen before, and which of them failed.
+    Tracks completed run IDs (not only the newest ID), so a slow run that fails after a newer quick run
+    completed is still reported. `done` is None for a repo still on the old watermark
+    state: then only IDs above `last` count as new, once."""
+    new, failed = [], []
+    for r in sorted(runs, key=lambda r: r["databaseId"]):
+        i = r["databaseId"]
+        if r.get("status") != "completed":
+            continue
+        if (i in done) if done is not None else (i <= last):
+            continue
+        new.append(i)
+        if r.get("conclusion") in CI_FAILED:
+            failed.append(r)
+    return new, failed
+
+
+def ci_events(state):
+    out, seen = [], state.setdefault("ci_seen", {})
+    done_map = state.setdefault("ci_done", {})
+    gh = f"{H}/.local/bin/gh"
+    if not os.path.exists(gh):
+        return out
+    pushable = state.setdefault("ci_pushable", {})
+    for d, slug in repos():
+        # only the team's own repos: a checked-out SDK or upstream project (flutter/flutter) isn't ours to fix
+        known = pushable.get(slug)
+        if not known or NOW.timestamp() - known[1] > 7 * 86400:
+            rc, perm = run([gh, "api", f"repos/{slug}", "--jq", ".permissions.push"], cwd=d)
+            if rc:
+                continue
+            known = pushable[slug] = [perm.strip() == "true", NOW.timestamp()]
+        if not known[0]:
+            continue
+        rc, head = run(["git", "-C", d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        branch = head.strip().split("/", 1)[-1] or "main"
+        rc, js = run([gh, "run", "list", "-R", slug, "-b", branch, "-L", "50", "--json",
+                      "databaseId,conclusion,status,workflowName,url,displayTitle"], cwd=d)
+        if rc:
+            continue
+        runs = json.loads(js or "[]")
+        first = slug not in seen and slug not in done_map
+        last = seen.get(slug, 0)
+        done = set(done_map[slug]) if slug in done_map else None
+        new, failed = ci_new_failures(runs, last, done)
+        if not first:
+            for r in failed:
+                out.append((f"ci:{r['databaseId']}", f"❌ **CI failed on `{branch}`** · {r['workflowName']}\n"
+                                                      f"-# {slug} · [{clip(r['displayTitle'], 60).rstrip('.')}](<{r['url']}>)"))
+        done_map[slug] = sorted((done or set()) | set(new) | {r["databaseId"] for r in runs if r.get("status") == "completed"})[-300:]
+        seen[slug] = max([last] + new)
+    return out
+
+
+# ---------- PR approval -> resume ----------
+PR_URL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+PR_NUM = re.compile(r"\bPR #(\d+)\b")
+PR_SLUG = re.compile(r"(?<![\w/.-])([\w.-]+/[\w.-]+)#(\d+)\b")   # "owner/repo#N" in a reason, for another repo
+APPROVE_WORDS = re.compile(r"^\s*(approved?|lgtm|looks good|ship it)\b(?![^\n]*\b(?:(?:don['\u2019]?t|do not) merge|not yet)\b)", re.I)
+INSIDERS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def insider(row):
+    """True when GitHub lists the author as owner, member or collaborator. On a public repository anyone can comment and
+    review, so other people's words never approve, wake or instruct. A reading without the field doesn't count."""
+    return (row.get("authorAssociation") or row.get("author_association") or "").upper() in INSIDERS
+
+
+def card_repo(who, default):
+    """The repository "PR #N" means on this profile's cards: its project's own (config waiting_issue_repos), else
+    default_repo (a second project's card must not be looked up in the first one's repo)."""
+    for profile, slug in load("config.json", {}).get("waiting_issue_repos", {}).items():
+        if in_scope(profile, who or ""):
+            return slug
+    return default
+
+
+def pr_refs(text, reason, repo):
+    """PRs a waiting card names: full PR URLs anywhere, plus "PR #N" in its park/block reason when config sets
+    default_repo. Agents write "PR #N": a PR URL in the assignee's own comment makes Hermes hold the card for 24 h."""
+    refs = set(PR_URL.findall(text)) | set(PR_SLUG.findall(reason or ""))
+    if repo:
+        refs |= {(repo, n) for n in PR_NUM.findall(reason or "")}
+    return sorted(refs)
+
+
+APPROVAL_WAIT = re.compile(r"\b(?:human|GitHub|owner|merge|required)\s+(?:GitHub\s+)?(?:merge\s+)?approval\b"
+                           r"|\bawaiting\s+(?:a\s+)?(?:human\s+)?(?:GitHub\s+)?approval\b", re.I)
+# "QA and human approval carry" says the approval is already there: such a park waits on checks, not on a person
+APPROVAL_HELD = re.compile(r"\bapprovals?\s+carr(?:y|ies)\b|\bexisting\s+(?:\w+\s+)?approvals?\b|\balready\s+approved\b"
+                           r"|\bapproved\s+at\b", re.I)
+
+
+def approval_wait(reason):
+    return bool(APPROVAL_WAIT.search(APPROVAL_HELD.sub(" ", reason or "")))
+
+
+def holds_for_approval(reason, who):
+    """A card that waits for a person's approval as well as checks: green checks alone don't wake it. Never a QA card:
+    QA's next step after green checks is its own (pass, mark ready, label), whatever approval its reason mentions
+    (a QA park noting "human merge approval remains separate" slept 4 h past its green checks)."""
+    return approval_wait(reason) and not str(who or "").endswith("-qa")
+
+
+def card_first(conn, t):
+    """True while the park's first sentence waits for another card that is still open: green checks are that card's to
+    use, and its end wakes this one (39 of 138 such wakes in two days only parked again). Never a QA card."""
+    if str(t.get("who") or "").endswith("-qa"):
+        return False
+    first = re.split(r"\.(?:\s|$)", wait_part(t["reason"]), maxsplit=1)[0]
+    ids = set(CARD_ID.findall(first)) - {t["id"]}
+    rows = [conn.execute("select status from tasks where id = ?", (i,)).fetchone() for i in ids]
+    return any(r and r[0] not in ("done", "archived") for r in rows)
+
+
+# "waiting on Sam for approval of PR #5": a named person's yes (roles and tools aren't people)
+PERSON_YES = re.compile(r"\b[Ww]aiting (?:on|for) (?!(?:Dev|Design|Architect|Growth|Claude|Codex|Hermes|Git|Actions|Supabase)\w*\b)"
+                        r"[A-Z][a-z]+\b(?=[^.;]*\b(?:approv(?:e|al)|go-ahead|sign-?off|yes|review)\b)[^.;]*")
+
+
+def waits_for_qa(reason, num):
+    """True when the park's first sentence waits for QA on this PR: its QA round is this card's to answer, even when the
+    card never linked the PR ("Waiting for independent source QA on draft PR #N" slept through the verdict)."""
+    first = re.split(r"\.(?:\s|$)", reason or "", maxsplit=1)[0]
+    return bool(re.match(r"\s*waiting (?:for|on)\b.*\bQA\b", first, re.I | re.S)
+                and re.search(rf"(?:#|/pull/){num}(?!\d)", first))
+
+
+def waits_for_yes(reason, num):
+    """True when the park waits for a named person's yes on this PR. QA's qa-passed label is no answer to that:
+    a card asking the owner to merge with auto mode off woke on the label it already had. A wait sentence that names
+    other PRs only doesn't count; one that names none counts for all."""
+    for m in PERSON_YES.finditer(APPROVAL_HELD.sub(" ", wait_part(reason))):
+        nums = re.findall(r"(?:#|/pull/)(\d+)", m.group(0))
+        if not nums or str(num) in nums:
+            return True
+    return False
+
+
+CI_WAIT = re.compile(r"hosted (?:run|checks?|CI)|current(?:[- ]head)? (?:hosted )?(?:checks?|CI|runs?)\b|\brun\s?\d{8,}"
+                     r"|\bCI\b.{0,20}\b(?:finish|complete)"
+                     r"|^\s*waiting for (?:the )?automatic GitHub Actions checks for PR #[1-9]\d*\b", re.I)
+# "On wake: check results and hosted checks" plans the next step; it is not what the card waits for (a card
+# parked on a Claude Code run woke on every checks result because its plan mentioned them)
+ON_WAKE = re.compile(r"\bOn (?:wake|resume|waking)\b\s*:", re.I)
+
+
+def wait_part(reason):
+    m = ON_WAKE.search(reason or "")
+    return (reason or "")[:m.start()] if m else (reason or "")
+
+
+def ci_timestamp(value):
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def ci_finished(prs):
+    """All-terminal current-head rollups: (display, evidence keys, last completion)."""
+    done = []
+    gh = f"{H}/.local/bin/gh"
+    for slug, num in prs:
+        rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json",
+                      "state,isDraft,headRefOid,statusCheckRollup"], timeout=60)
+        try:
+            d = json.loads(js or "{}") if rc == 0 else {}
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        head, checks = d.get("headRefOid"), d.get("statusCheckRollup")
+        if (d.get("state") != "OPEN" or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)):
+            continue
+        if any(not isinstance(c.get(k), (str, type(None))) for c in checks for k in
+               ("status", "conclusion", "state", "detailsUrl", "targetUrl", "name", "context")):
+            continue
+        # A skipped standalone CodeSmith Proof is PR tracking, not a hosted run.
+        # Do not let it supply the only completion or a new deduplication key.
+        checks = [c for c in checks if not (
+            c.get("__typename") == "CheckRun" and c.get("name") == "Proof"
+            and c.get("workflowName") == "" and c.get("status") == "COMPLETED"
+            and c.get("conclusion") == "SKIPPED"
+            and re.fullmatch(r"https://dashboardbackend\.blacksmith\.sh/track/run-proof\?"
+                             r"(?:[^#&]+&)*ref=codesmith_check(?:&[^#&]+)*", c.get("detailsUrl") or "")
+        )]
+        if not checks:
+            continue
+        states = [(c.get("name") or c.get("context") or "?",
+                   (c.get("conclusion") or "").upper() if c.get("__typename") != "StatusContext" else (c.get("state") or "").upper(),
+                   (c.get("status") or "COMPLETED").upper()) for c in checks]
+        if any(status != "COMPLETED" or concl in ("", "PENDING", "EXPECTED") for _, concl, status in states):
+            continue
+        only_noop = all(concl in ("SKIPPED", "NEUTRAL") for _, concl, _ in states)
+        if d.get("isDraft") is True and only_noop:
+            continue  # draft PR: nothing ran, so there is no result to act on (a ready docs-only PR still wakes)
+        evidence, times, action_attempts = set(), [], {}
+        for check, (name, conclusion, _) in zip(checks, states):
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            completed = check.get("completedAt")
+            action = re.fullmatch(rf"https://github\.com/{re.escape(slug)}/actions/runs/([1-9]\d*)/job/([1-9]\d*)",
+                                  url, re.I)
+            if action:
+                run_id, job_id = map(int, action.groups())
+                rc, js = run([gh, "api", f"repos/{slug}/actions/jobs/{job_id}"], timeout=15)
+                try:
+                    job = json.loads(js) if rc == 0 else None
+                except ValueError:
+                    job = None
+                attempt = job.get("run_attempt") if isinstance(job, dict) else None
+                if (type(attempt) is not int or attempt < 1 or job.get("id") != job_id or job.get("run_id") != run_id
+                        or job.get("head_sha") != head or job.get("status") != "completed"
+                        or job.get("conclusion") != conclusion.lower()):
+                    break  # don't assign an unverified or changing job to an attempt
+                identity = ("actions", run_id, attempt)
+                completed = job.get("completed_at")
+                action_attempts.setdefault((run_id, attempt), []).append(ci_timestamp(completed))
+            else:
+                # Other providers needn't expose an Actions identity. Keep a check-level fallback.
+                identity = ("check", str(num), check.get("__typename"), name, url,
+                            completed or check.get("startedAt"), conclusion)
+            evidence.add(json.dumps((slug.lower(), head, *identity), separators=(",", ":")))
+            times.append(ci_timestamp(completed))
+        else:
+            workflow_failures = set()
+            # Marking a PR ready can expose the same skipped draft jobs before
+            # replacement CI appears. A terminal job row alone is not proof
+            # that any workflow actually ran. Leave non-Actions checks alone.
+            if action_attempts and only_noop:
+                ran = {}
+                for run_id, attempt in sorted(action_attempts):
+                    rc, js = run([gh, "api", f"repos/{slug}/actions/runs/{run_id}/attempts/{attempt}"], timeout=15)
+                    try:
+                        workflow = json.loads(js) if rc == 0 else None
+                    except ValueError:
+                        workflow = None
+                    if (not isinstance(workflow, dict) or workflow.get("id") != run_id
+                            or type(workflow.get("run_attempt")) is not int or workflow["run_attempt"] != attempt
+                            or workflow.get("head_sha") != head or workflow.get("status") != "completed"
+                            or workflow.get("conclusion") not in ("success", "failure", "cancelled", "timed_out",
+                                                                 "action_required", "startup_failure", "stale",
+                                                                 "skipped", "neutral")):
+                        ran.clear()
+                        break  # incomplete or changing workflow evidence
+                    conclusion = workflow["conclusion"]
+                    if conclusion not in ("skipped", "neutral"):
+                        ran[run_id, attempt] = action_attempts[run_id, attempt]
+                        if conclusion != "success":
+                            workflow_failures.add(f"run {run_id} ({conclusion})")
+                if not ran:
+                    continue
+                evidence = {json.dumps((slug.lower(), head, "actions", run_id, attempt), separators=(",", ":"))
+                            for run_id, attempt in ran}
+                times = [stamp for stamps in ran.values() for stamp in stamps]
+            rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json", "headRefOid,state"], timeout=15)
+            try:
+                current = json.loads(js) if rc == 0 else None
+            except ValueError:
+                current = None
+            if not isinstance(current, dict) or current.get("headRefOid") != head or current.get("state") != "OPEN":
+                continue
+            failed = sorted(workflow_failures | {n for n, concl, _ in states if concl not in ("SUCCESS", "SKIPPED", "NEUTRAL")})
+            passed = sum(1 for _, concl, _ in states if concl == "SUCCESS")
+            display = (f"{slug}#{num} hosted checks finished at {head[:7]}: "
+                       + (f"FAILED {', '.join(failed)}" if failed else f"{passed} passed"))
+            done.append((display, evidence, max(times) if None not in times else None))
+    return done
+
+
+PR_VIEWS = {}   # "repo#N" -> gh pr view of this pr-resume run (pr_approved's read or merge_ready's own), None if unreadable
+MERGE_FIELDS = "isDraft,headRefOid,reviewDecision,mergeStateStatus,latestReviews,statusCheckRollup"
+# The PM picking a backlog item is a manual event, not approval of the PR cited as background.
+PM_SELECTION = re.compile(r"\s*waiting (?:on|for) (?:the )?(?:\w+ )?PM(?:\s*\([\w-]+\))? to explicitly select\b", re.I)
+# the card waits for someone else to merge the PR: the merged-PR path wakes it, a merely CLEAN PR would only cost a re-park
+MERGE_WAIT = re.compile(r"(?:\bPR\s*#\d+|[\w.-]+/[\w.-]+#\d+|(?<![\w/])#\d+|/pull/\d+|\bthe PR)\s+(?:to\s+(?:be\s+)?merged?"
+                        r"|must\s+(?:be\s+)?merged?|(?:is|was|gets|has(?:\s+been)?)\s+merged|merges)\b", re.I)
+
+
+def checks_pending(slug, num):
+    """True while any check on the PR is queued or running. Reads pr_approved's view of this run (an approval always
+    comes with one); no view means unknown, which doesn't hold a wake back."""
+    d = PR_VIEWS.get(f"{slug}#{num}")
+    checks = d.get("statusCheckRollup") if isinstance(d, dict) else None
+    return any(isinstance(c, dict) and ((c.get("status") or "COMPLETED").upper() != "COMPLETED"
+                                        or (c.get("state") or "").upper() in ("PENDING", "EXPECTED"))
+               for c in (checks if isinstance(checks, list) else []))
+
+
+def merge_ready(slug, num, agents=()):
+    """(open, head) for one PR; head only when it is ready to merge: not a draft, mergeStateStatus CLEAN, a person's
+    non-dismissed approval stands, and every check finished green (at least one SUCCESS, the rest SKIPPED/NEUTRAL).
+    Wording-independent: parks that name the PR but match no wait pattern sat forever on mergeable PRs.
+    Reads PR_VIEWS first, so a PR costs at most one GraphQL view per run however many cards name it."""
+    if f"{slug}#{num}" not in PR_VIEWS:
+        rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "state," + MERGE_FIELDS],
+                     timeout=60)
+        try:
+            PR_VIEWS[f"{slug}#{num}"] = json.loads(js) if rc == 0 else None
+        except ValueError:
+            PR_VIEWS[f"{slug}#{num}"] = None
+    d = PR_VIEWS[f"{slug}#{num}"]
+    if not isinstance(d, dict) or d.get("state") != "OPEN":
+        return False, None
+    head, checks, bots = d.get("headRefOid"), d.get("statusCheckRollup"), {a.lower() for a in agents}
+    human = any(r.get("state") == "APPROVED" and (login := ((r.get("author") or {}).get("login") or "").lower())
+                and login not in bots and not login.endswith("[bot]") and not login.startswith("app/") and insider(r)
+                for r in d.get("latestReviews") or [] if isinstance(r, dict))
+    if (d.get("isDraft") is not False or d.get("mergeStateStatus") != "CLEAN" or d.get("reviewDecision") != "APPROVED"
+            or not human or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)):
+        return True, None
+    states = {((c.get("state") if c.get("__typename") == "StatusContext" else c.get("conclusion")) or "").upper()
+              if (c.get("status") or "COMPLETED").upper() == "COMPLETED" else "PENDING" for c in checks}
+    return True, head if "SUCCESS" in states and states <= {"SUCCESS", "SKIPPED", "NEUTRAL"} else None
+
+
+QA_PASS = re.compile(r"\bQA passed at ([0-9a-f]{40})\b")
+
+
+def qa_passed_head(conn, task_id):
+    """The newest full SHA a card records as "QA passed at <sha>" (comments, park and block reasons), else None."""
+    try:
+        rows = conn.execute("select body, created_at from task_comments where task_id = ? union all "
+                            "select payload, created_at from task_events where task_id = ? and kind in "
+                            "('blocked', 'block_loop_detected', 'scheduled') order by 2 desc", (task_id, task_id)).fetchall()
+    except sqlite3.Error:
+        return None
+    return next((QA_PASS.findall(text)[-1] for text, _ in rows if QA_PASS.search(text or "")), None)
+
+
+def pr_diff_id(slug, base, sha):
+    """Digest of a revision's own changes (three-dot compare from its merge base with the base branch); None if unreadable."""
+    rc, out = run([f"{H}/.local/bin/gh", "api", "-H", "Accept: application/vnd.github.diff",
+                   f"repos/{slug}/compare/{base}...{sha}"], timeout=60)
+    if rc or not out.strip():
+        return None
+    # shortcut: hunk positions and blob ids drop out but context lines stay, so a base change right next to the PR's
+    # own lines counts as a PR change (QA wakes as before); compare with git range-diff if that proves too strict
+    # A binary file has no lines to compare: its new blob id counts instead.
+    lines = out.splitlines()
+    keep = [l for l in lines if not l.startswith(("index ", "@@"))]
+    keep += [i.split("..")[-1] for i, b in zip(lines, lines[1:]) if i.startswith("index ") and b.startswith(("Binary files", "GIT binary"))]
+    return hashlib.sha256("\n".join(keep).encode()).hexdigest()
+
+
+def qa_carry(conn, task_id, prs, fresh):
+    """Why the card's QA pass carries, when every fresh hosted result is green and is for a head that differs from the
+    QA-passed revision only by merging or rebasing the base branch (the PR's own diff is identical). None otherwise:
+    a failure, a changed or unreadable diff, or a head that moved again wakes the card as before."""
+    passed = qa_passed_head(conn, task_id)
+    if not passed or any(": FAILED " in f for f in fresh):
+        return None
+    notes = []
+    for slug, num in prs:
+        if not any(f.startswith(f"{slug}#{num} hosted checks ") for f in fresh):
+            continue
+        rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json", "headRefOid,baseRefName"], timeout=60)
+        try:
+            d = json.loads(js) if rc == 0 else None
+        except ValueError:
+            d = None
+        head, base = (d.get("headRefOid"), d.get("baseRefName")) if isinstance(d, dict) else (None, None)
+        if (not isinstance(head, str) or not isinstance(base, str) or not base or head == passed
+                or not any(f.startswith(f"{slug}#{num} hosted checks finished at {head[:7]}:") for f in fresh)):
+            return None
+        old = pr_diff_id(slug, base, passed)
+        if old is None or old != pr_diff_id(slug, base, head):
+            return None
+        notes.append(f"QA carries to {head[:8]}: only {base} changed since the QA pass at {passed[:8]} (same PR diff)")
+    return "; ".join(notes) or None
+
+
+def pr_approved(slug, num, since, owner, person_yes=False):
+    """(approved, why) for one PR, via the gh wrapper (it picks the repo's sealed token from -R). person_yes: the card
+    waits for a person's yes, so the qa-passed label alone doesn't release it."""
+    rc, js = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug, "--json",
+                  "state,reviewDecision,labels,comments,mergedAt,reviews," + MERGE_FIELDS], timeout=60)
+    if rc:
+        # "PR #N" in a reason is sometimes an issue number; an issue can't approve, so it doesn't hold the card
+        rc2, kind = run([f"{H}/.local/bin/gh", "api", f"repos/{slug}/issues/{num}", "--jq",
+                         'if .pull_request then "pr" else "issue" end'], timeout=60)
+        return (None, "not a pull request") if rc2 == 0 and kind.strip() == "issue" else (False, "unreadable")
+    try:
+        d = json.loads(js or "{}")
+        PR_VIEWS[f"{slug}#{num}"] = dict(d)   # merge_ready reuses this read instead of a second view
+        # gh pr view's aggregate approval can survive a push. Fetch every review,
+        # including its commit binding; a failed/incomplete read grants nothing.
+        if d.get("state") == "OPEN":
+            rc, reviews = run([f"{H}/.local/bin/gh", "api", "--paginate", "--slurp",
+                              f"repos/{slug}/pulls/{num}/reviews?per_page=100"], timeout=60)
+            if rc:
+                return False, "reviews unreadable"
+            pages = json.loads(reviews)
+            if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
+                return False, "reviews unreadable"
+            d["reviews"] = [{"id": r.get("id"), "author": {"login": (r.get("user") or {}).get("login"),
+                                          "__typename": (r.get("user") or {}).get("type")},
+                             "state": r.get("state"), "submittedAt": r.get("submitted_at"),
+                             "authorAssociation": r.get("author_association"),
+                             "body": r.get("body"), "commit": {"oid": r.get("commit_id")}}
+                            for page in pages for r in page]
+        for k in ("comments", "reviews"):
+            d[k] = [r for r in d.get(k) or [] if insider(r)]
+        cfg = load("config.json", {})
+        ok, why = pr_verdict(d, since, owner, cfg.get("agent_github_logins", []), cfg.get("owner_gate_labels", ["human-signoff"]),
+                                 cfg.get("qa_passed_releases", False) and not person_yes)
+        if ok is True and d.get("state") == "OPEN":
+            rc, current = run([f"{H}/.local/bin/gh", "pr", "view", str(num), "-R", slug,
+                               "--json", "headRefOid,state"], timeout=60)
+            current = json.loads(current or "{}")
+            if rc or current.get("state") != "OPEN" or current.get("headRefOid") != d.get("headRefOid"):
+                return False, "candidate changed during approval read"
+    except (ValueError, TypeError, AttributeError):
+        return False, "approval unreadable"
+    # the head makes the reason unique per approved revision, so pr_resume can resume once per revision
+    # qa-passed changes the reason too, so a card parked in Scheduled until QA passes wakes once more for it
+    qa = " qa-passed" if any((l.get("name") or "").lower() == "qa-passed" for l in d.get("labels") or []) else ""
+    if ok is True and why == "approved in review":
+        # Old false wakes consumed a head/QA-only reason. Evidence-bearing keys
+        # let a later genuine approval wake once without rewriting saved state.
+        ids = sorted(str(r["id"]) for r in d.get("reviews") or [] if r.get("id")
+                     and r.get("state") == "APPROVED" and (r.get("commit") or {}).get("oid") == d.get("headRefOid"))
+        why += " review-event:" + (",".join(ids) or "exact-head-verified")
+    return ok, f"{why} at {d['headRefOid'][:7]}{qa}" if ok is True and d.get("headRefOid") else why
+
+
+REVIEW_EVENT = re.compile(r"review-event:(\d[\d,]*)")
+
+
+def review_keys(task_id, why):
+    """{"<card>:<review id>"} for the reviews an approval reason names (pr_approved's review-event:<ids>)."""
+    return {f"{task_id}:{i}" for m in REVIEW_EVENT.findall(why or "") for i in m.split(",") if i}
+
+
+def pr_verdict(d, since, owner, agents=(), gate_labels=("human-signoff",), qa_label_releases=False):
+    """(True, why) approved/merged; ("changes", why) a reviewer asked for changes or a person commented after the
+    card was blocked; (None, "closed unmerged") for a PR closed without merging (superseded: ignored); (False, "waiting")
+    otherwise. agents: the agents' own GitHub logins (their comments don't count). gate_labels (config
+    owner_gate_labels): labels that mean a person must approve. qa_label_releases (config qa_passed_releases, default
+    false): only an exact-head human review releases a PR; set true where QA's qa-passed label is the merge release for
+    PRs that need no person's sign-off (the label survives pushes and proves neither the tested commit nor who ran QA)."""
+    if d.get("state") == "CLOSED" and not d.get("mergedAt"):
+        return None, "closed unmerged"
+    after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
+    if d.get("state") == "MERGED":
+        # a merge from before the card waited is history the card mentions, not what it waits on
+        return (True, "merged") if (d.get("mergedAt") or "") >= after else (None, "merged before the card waited")
+    qa_passed = any((l.get("name") or "").lower() == "qa-passed" for l in d.get("labels") or [])
+    names = {(l.get("name") or "").lower() for l in d.get("labels") or []}
+    human_gate = bool(names & {g.lower() for g in gate_labels})
+    bots = {a.lower() for a in agents}
+    head = d.get("headRefOid") or ""
+    latest = {}
+    for r in sorted(d.get("reviews") or [], key=lambda r: r.get("submittedAt") or ""):
+        author = r.get("author") or {}
+        who = (author.get("login") or "").lower()
+        if not who or who in bots or who.endswith("[bot]") or author.get("__typename") != "User":
+            continue
+        if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[who] = r
+    if d.get("reviewDecision") == "APPROVED" and re.fullmatch(r"[0-9a-fA-F]{40}", head) and any(
+            r.get("state") == "APPROVED" and (r.get("commit") or {}).get("oid") == head
+            and (qa_passed or (r.get("submittedAt") or "") >= after) for r in latest.values()):
+        # A repark does not invalidate approval of the SAME head. QA and an
+        # aggregate decision can never bind an older review to a new candidate.
+        return True, "approved in review"
+    if not human_gate and names & {"approved", "owner-approved"}:
+        return True, "labelled approved"
+    if qa_label_releases and qa_passed and not human_gate:
+        # QA's pass label is the merge release for a PR that needs no person's sign-off (no review approval is given there)
+        return True, "qa passed"
+    # qa-passed is PR-wide and survives pushes; it proves neither the tested
+    # commit nor who ran QA. Journalled QA handbacks are a separate route.
+    after = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat() if since else ""
+    bots = {a.lower() for a in agents}
+    for c in (d.get("comments") or []) + ([] if human_gate else (d.get("reviews") or [])):
+        who = ((c.get("author") or {}).get("login") or "").lower()
+        when = c.get("createdAt") or c.get("submittedAt") or ""
+        # no github_owner set: any person of the repository may approve (pr_approved drops outsiders; agents never count)
+        approver = who == owner.lower() if owner else bool(who) and who not in bots
+        approver = approver and who not in bots and not who.endswith("[bot]") and (c.get("author") or {}).get("__typename") != "Bot"
+        # Labels and an unqualified 'approved' cannot attest an exact-head human
+        # gate. Keep ordinary comment feedback, but require the complete SHA
+        # for comment-based sign-off on a human-gated PR.
+        bound = not human_gate or (bool(re.fullmatch(r"[0-9a-fA-F]{40}", head)) and
+                                   re.search(r"(?<![0-9a-fA-F])" + re.escape(head) + r"(?![0-9a-fA-F])", c.get("body") or ""))
+        if approver and bound and when >= after and APPROVE_WORDS.match(c.get("body") or ""):
+            return True, f"approved in a comment by {who}"
+    for c in d.get("reviews") or []:
+        who = ((c.get("author") or {}).get("login") or "").lower()
+        if (c.get("submittedAt") or "") >= after and c.get("state") == "CHANGES_REQUESTED" and who not in bots:
+            return "changes", f"changes requested by {who}"
+    if bots:
+        for c in (d.get("comments") or []) + (d.get("reviews") or []):
+            who = ((c.get("author") or {}).get("login") or "").lower()
+            when = c.get("createdAt") or c.get("submittedAt") or ""
+            if who and who not in bots and when >= after and (c.get("body") or "").strip():
+                return "changes", f"review comment by {who}"
+    return False, "waiting"
+
+
+QA_ROUND = re.compile(r"QA round (\d+)\b", re.I)
+QA_CHANGES = re.compile(r"\bchanges? (?:requested|needed|required)\b|\b(?:update|fix|rework)s? (?:needed|required)\b"
+                        r"|\bpropose fix\b|\bneeds? (?:an? )?(?:fix|update|rework|changes?)\b", re.I)
+QA_PASS = re.compile(r"\s*[:—–-]\s*(?:pass(?:ed)?|approved)\b", re.I)
+QA_HEAD = re.compile(r"\bat\s+([0-9a-f]{7,40})\b", re.I)
+QA_PROFILE = re.compile(r"(?:^|[-_])(?:qa|review(?:er)?)$", re.I)
+
+
+def qa_headline(body):
+    return re.sub(r"[#*_`]", "", (body or "").strip().split("\n", 1)[0]).strip()
+
+
+def qa_asks_changes(body):
+    """True for a QA verdict comment ("QA round N — changes requested", "... update needed", "PROPOSE FIX") whose
+    verdict (its first sentence) asks for a change. PASS rounds and other comments are False."""
+    first = qa_headline(body)
+    return bool(QA_ROUND.match(first)) and bool(QA_CHANGES.search(re.split(r"\.(?:\s|$)", first, maxsplit=1)[0]))
+
+
+def handoff_cards(conn, slug, num, repo=""):
+    """{card: status} for open cards whose own review handoff names the PR: its implementer asked for review of it on
+    the card (review_requested), or QA sent it back there (changes_requested, a HANDBACK block). Agents write "PR #N",
+    not URLs, so these events are where the card that carries a PR records it. Cached per pr-resume run."""
+    key = f"{slug}#{num}"
+    if key not in HANDOFFS:
+        name = re.compile(rf"(?:github\.com/{re.escape(slug)}/pull/{num}|(?<![\w.-]){re.escape(slug)}#{num})(?!\d)", re.I)
+        bare = re.compile(rf"\bPR\s*#{num}(?!\d)", re.I)
+        try:
+            rows = conn.execute("select e.task_id, t.status, e.kind, e.payload, t.assignee from task_events e join tasks t on t.id = "
+                                "e.task_id where t.status not in ('done', 'archived') and e.kind in ('review_requested', "
+                                "'changes_requested', 'blocked') and e.payload like ?", (f"%{num}%",)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        found = {}
+        for tid, status, kind, payload, who in rows:
+            try:
+                p = json.loads(payload or "{}") or {}
+            except ValueError:
+                continue
+            text = " ".join(str(v) for v in p.values()) if isinstance(p, dict) else ""
+            named = name.search(text) or (repo and slug.lower() == card_repo(who, repo).lower() and bare.search(text))
+            if named and (kind != "blocked" or str(p.get("reason") or "").startswith("HANDBACK")):
+                found[tid] = status
+        HANDOFFS[key] = found
+    return HANDOFFS[key]
+
+
+HANDOFFS = {}   # "repo#N" -> handoff_cards of this pr-resume run
+APPROVAL_CARDS = {}   # "repo#N" -> approval_cards of this pr-resume run
+
+
+def owns_pr(conn, task_id, who, slug, num, repo=""):
+    """True when the card carries the PR: its assignee posted the PR's URL in a comment on it, or a review handoff on
+    the card names it (handoff_cards). Not a card that only names the PR while it waits for that PR to merge."""
+    if task_id in handoff_cards(conn, slug, num, repo):
+        return True
+    try:
+        rows = conn.execute("select body from task_comments where task_id = ? and author = ? and body like ?",
+                            (task_id, who, f"%github.com/{slug}/pull/{num}%")).fetchall()
+    except sqlite3.Error:
+        return False
+    url = re.compile(rf"github\.com/{re.escape(slug)}/pull/{num}(?!\d)", re.I)
+    if any(url.search(body or "") for body, in rows):
+        return True
+    # Its own run summaries link the PR it opened even when its comments only say "PR #N" (a QA round slept 35 min).
+    try:
+        rows = conn.execute("select payload from task_events where task_id = ? and kind = 'worker_result' and payload like ?",
+                            (task_id, f"%github.com/{slug}/pull/{num}%")).fetchall()
+    except sqlite3.Error:
+        return False
+    return any(url.search(payload or "") for payload, in rows)
+
+
+def approval_cards(conn, slug, num, cards, repo=""):
+    """Ids of the waiting cards an approval of this PR wakes: the ones that carry it (owns_pr). One approval used to
+    wake every card naming the PR (owner, a card waiting for it to merge, QA's card); most re-parked within minutes.
+    When no waiting, ready or running card carries it, the naming cards wake as before, minus those waiting for it to
+    merge (the merged wake is theirs) and, while another card is left, a card QA holds with no implementer to hand to."""
+    key = f"{slug}#{num}"
+    if key not in APPROVAL_CARDS:
+        naming = [t for t in cards if (slug, num) in t.get("prs", ())]
+        own = {t["id"] for t in naming if owns_pr(conn, t["id"], t["who"], slug, num, repo)}
+        if not own and not any(s in ("ready", "running") for s in handoff_cards(conn, slug, num, repo).values()):
+            rest = [t for t in naming if not MERGE_WAIT.search(t["reason"] or "")]
+            dev = [t for t in rest if not QA_PROFILE.search(t["who"] or "") or implementer(conn, t["id"], t["who"])]
+            own = {t["id"] for t in dev or rest}
+        APPROVAL_CARDS[key] = own
+    return APPROVAL_CARDS[key]
+
+
+def qa_change_rounds(slug, num, since):
+    """Wake on the latest QA verdict only. An edit to an older round cannot supersede a newer pass.
+
+    Read the full verdict history before applying the park timestamp: a newer pass may predate the park,
+    even though an older changes-requested comment was edited after it. Keep edit keys for the latest round.
+    """
+    after = dt.datetime.fromtimestamp(since or 0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gh = f"{H}/.local/bin/gh"
+    rc, js = run([gh, "api", "--paginate", "--slurp", f"repos/{slug}/issues/{num}/comments?per_page=100"], timeout=60)
+    try:
+        pages = json.loads(js) if rc == 0 else []
+    except ValueError:
+        return []
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return []
+    latest = None
+    for c in (c for page in pages for c in page if isinstance(c, dict) and c.get("node_id") and insider(c)):
+        body = c.get("body")
+        first = qa_headline(body)
+        round_no = QA_ROUND.match(first)
+        changes = qa_asks_changes(body)
+        if not round_no or not (changes or QA_PASS.match(first, round_no.end())):
+            continue
+        edited = c.get("updated_at") or c.get("created_at") or ""
+        rank = (int(round_no[1]), edited, c.get("created_at") or "")
+        if latest is None or rank >= latest[0]:
+            latest = (rank, c, changes, first)
+    if latest is None or not latest[2] or latest[0][1] < after:
+        return []
+    (_, edited, _), c, _, first = latest
+    bound = QA_HEAD.search(first)
+    rc, js = run([gh, "pr", "view", str(num), "-R", slug, "--json", "headRefOid,state"], timeout=60)
+    try:
+        current = json.loads(js) if rc == 0 else {}
+    except ValueError:
+        return []
+    if not isinstance(current, dict) or current.get("state") != "OPEN":
+        return []
+    if bound and not (current.get("headRefOid") or "").lower().startswith(bound[1].lower()):
+        return []
+    key = c["node_id"] if edited == c.get("created_at") else f"{c['node_id']}@{edited}"
+    return [(key, c.get("html_url") or f"{slug}#{num}")]
+
+
+UNTIL = re.compile(r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:?\d{2})?)")
+SHARED_LOCAL_CI_SLOT = re.compile(
+    r"^waiting for the shared (?:(?:heavy )?local ci slot\b|heavy[ -]test slot"
+    r"(?:, not for human approval\.| now held by the existing PR #[1-9][0-9]* run, not human approval\.))", re.I
+)
+CODING_CLI_QUOTA_WAIT = re.compile(
+    r"^waiting for (?:a coding CLI quota reset\b|the Claude Code weekly (?:quota )?reset\b|"
+    r"the Claude weekly (?:quota )?reset\b(?=[^\n]*\b(?:coding runs?|coding CLIs?|with Claude Code)\b))", re.I
+)
+
+
+def scheduled_until(reason):
+    """Parse the park's timer, preserving its literal stamp for the wake receipt."""
+    m = UNTIL.search(reason or "")
+    if not m:
+        return None
+    try:
+        when = dt.datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    when = when if when.tzinfo else when.astimezone()  # no offset: local time
+    return m.group(1), when
+
+
+def until_due(reason, now=None):
+    """The park's SCHEDULED_UNTIL stamp, if its time has passed (else None)."""
+    timer = scheduled_until(reason)
+    if timer is None:
+        return None
+    stamp, when = timer
+    now = now or dt.datetime.now(dt.timezone.utc)
+    return stamp if now >= when else None
+
+
+QUOTA_WAIT = re.compile(r"quota|usage limit|weekly limit|fable limit|limit reset|usage credits|auto-mode cap|usage reset|"
+                        r"(?:5-hour|weekly) (?:reset|window|limit|cap)|allowance", re.I)
+# rule 59's person wait ("waiting on <person> for ...") is never a quota wait, even when it mentions one;
+# "waiting on the required Mythos reviewer" is not a person (up to three words before the model/quota word)
+PERSON_WAIT = re.compile(r"\bwaiting (?:on|for) (?!(?:(?!for |on )[a-z0-9.-]+ ){0,3}(?:claude|codex|chatgpt|mythos|model|weekly|quota|"
+                         r"usage|limit|reset|fable|opus|openai))[a-z]")
+QUOTA_REWAKE = 6 * 3600   # seconds before the same card may be woken for quota again (it re-parks if still short)
+
+
+def _quota_lib():
+    for d in (f"{H}/agents/src/quota", os.path.dirname(os.path.realpath(f"{H}/.local/bin/quota-status"))):
+        if os.path.exists(f"{d}/quota_lib.py"):
+            sys.path.insert(0, d)
+            import quota_lib
+            return quota_lib
+    return None
+
+
+def quota_back(reason, usage=None, caps=None):
+    """For a card parked on a model quota: a note once that provider's usage is under the caps again (a manual limit
+    reset, or a reset passing before its SCHEDULED_UNTIL time), else None. Unknown usage never wakes a card."""
+    r = reason or ""
+    low = r.lower()
+    if not QUOTA_WAIT.search(r) or PERSON_WAIT.search(low):
+        return None
+    want = [p for p, words in (("claude", r"claude|mythos|fable|opus|sonnet|anthropic"),
+                               ("openai-codex", r"codex|chatgpt|openai|\bgpt")) if re.search(words, low)]
+    if not want:
+        return None  # "quota" alone may be GitHub minutes or a person's budget, not a model
+    if usage is None:
+        q = _quota_lib()
+        if q is None:
+            return None
+        # Wake only below the wrap-up line (cap - WRAP_MARGIN), where quota-status --gate says ok again: at the cap
+        # itself a card woke while the gate still said "wrap up" and only re-parked.
+        usage = lambda p: q.usage(p)
+        caps = (q.AUTO_CAP - q.WRAP_MARGIN, q.WEEKLY_CAP - q.WRAP_MARGIN)
+    five_cap, week_cap = caps or (70.0, 80.0)
+
+    def free(p):
+        windows = usage(p)
+        if not windows:
+            return False   # unknown usage never counts as free
+        for w in windows:
+            m = w.get("model")
+            if m and m not in low and not (m == "fable" and "mythos" in low):
+                continue  # a per-model window counts only when the reason names that model (Mythos counts as Fable)
+            if w["used"] >= (five_cap if w["label"] == "5-hour" else week_cap):
+                return False
+        return True
+    # A park naming both Claude and Codex waits for whichever comes back first (rule 53, "park on the earlier reset");
+    # requiring both kept coding cards asleep until the later reset.
+    back = [p for p in want if free(p)]
+    return f"the model quota it waited for is available again ({', '.join(back)})" if back else None
+
+
+RUN_PATH = re.compile(r"claude-runs/([\w.-]+)")
+RUN_SUFFIX = re.compile(r"\.(?:status|json|jsonl|prompt|run\.sh|log|txt|summary\.txt)$")
+PRIMARY_RUN = re.compile(r"^\s*waiting (?:for|on) `?(?:\S*/)?claude-runs/([\w.-]+)\.status(?=\s|[`,.;)]|$)", re.I)
+RUN_BUSY = {"RUNNING", "QUEUED", "PENDING", "WAITING", "STARTING"}
+
+
+def finished_runs(reason, since, folder=None, fallback_task=None):
+    """[(name, state, mtime)] for the detached coding runs a park names (a `claude-runs/<name>` path, or a bare <name>
+    that has a .status/.json file there): all of them once every one has finished, else those that finished after the
+    park (a card on three independent runs slept an hour after the first ended); [] when none did.
+    Finished: <name>.status (written by the run's .run.sh wrapper) holds anything but RUNNING/QUEUED; without a status
+    file, <name>.json was written after the park and its last line is complete JSON (claude --output-format json).
+    An explicitly stated primary status path that is still live takes precedence over unnamed failures."""
+    folder = folder or f"{H}/.local/state/claude-runs"
+    reason = reason or ""
+    names = {RUN_SUFFIX.sub("", n.rstrip(".")) for n in RUN_PATH.findall(reason)}
+    try:
+        stems = {RUN_SUFFIX.sub("", f) for f in os.listdir(folder) if f.endswith((".status", ".json"))}
+    except OSError:
+        return []
+    # bare names: run names look like "<repo>-issue-N-r1"; a short or one-word stem would match ordinary words
+    names |= {s for s in stems if len(s) >= 8 and "-" in s and s in reason
+              and re.search(rf"(?<![\w.-]){re.escape(s)}(?![\w-])", reason)}
+    primary = PRIMARY_RUN.match(reason)
+    out, busy, primary_busy = [], False, False
+    for name in sorted(names):
+        status, result = f"{folder}/{name}.status", f"{folder}/{name}.json"
+        try:
+            if os.path.exists(status):
+                with open(status) as f:
+                    word = (f.read().split() or ["RUNNING"])[0]
+                if word.upper() in RUN_BUSY:
+                    busy = True
+                    primary_busy |= bool(primary and name == primary[1])
+                else:
+                    out.append((name, word, os.path.getmtime(status)))
+            elif os.path.exists(result) and os.path.getmtime(result) > (since or 0):
+                json.loads((open(result).read().strip().splitlines() or [""])[-1])
+                out.append((name, "result written", os.path.getmtime(result)))
+            else:
+                busy = True
+        except (OSError, ValueError):
+            busy = True
+    finished = [r for r in out if r[2] > (since or 0)] if busy else out
+    return finished or (failed_runs(fallback_task, since, folder) if fallback_task and not primary_busy else [])
+
+
+def failed_runs(tid, since, folder=None):
+    """[(name, state, mtime)] for detached runs started in this card's workspace that failed after it parked, named in
+    the park or not (a card parked on one run, and its failed release check went unread for an hour). Stopped,
+    timed-out-in-queue and replaced runs (exit 75 or 126 and up) don't count."""
+    folder, out = folder or f"{H}/.local/state/claude-runs", []
+    try:
+        fresh = [f for f in os.listdir(folder) if f.endswith(".status") and os.path.getmtime(f"{folder}/{f}") > (since or 0)]
+    except OSError:
+        return []
+    for f in sorted(fresh):
+        try:
+            word = open(f"{folder}/{f}").read().split()
+            code = int(word[1]) if word[:1] == ["DONE"] else 0
+            if 0 < code < 126 and code != 75 and f"/workspaces/{tid}/" in json.load(open(f"{folder}/{f[:-7]}.spec"))["cwd"] + "/":
+                out.append((f[:-7], f"failed, exit {code}", os.path.getmtime(f"{folder}/{f}")))
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            continue
+    return out
+
+
+CARD_ID = re.compile(r"\bt_[0-9a-f]{8}\b")
+CARD_CLAUSE = re.compile(r"\b[Ww]aiting (?:on|for) (t_[0-9a-f]{8})\b(?!,? (?:and|&) t_)")
+ROLE_WAIT = re.compile(r"\bwaiting (?:on|for) (?:the )?(?:[a-z]+-)?(?:dev|devops|qa|pm|architect|architecture|design|growth|ops|"
+                       r"admin|assistant|t_[0-9a-f]{8})\b", re.I)
+
+
+def finished_cards(conn, tid, reason):
+    """[(card, status)] for the other Kanban cards a park waits on, once every one of them is done or archived; while any
+    is open, only the finished ones that have their own "Waiting for t_X" clause next to another such clause (a
+    card on two independent QA verdicts slept after the first), so "Waiting for t_X and t_Y" needs both; [] when
+    the wait is on a person (their answer, not the card, is what it needs). A card that parked
+    just after the card it waited for had finished sat idle for 3.5 days with nothing to wake it."""
+    w = wait_part(reason or "")
+    if PERSON_WAIT.search(w.lower()) and not ROLE_WAIT.search(w):
+        return []
+    ids = sorted(set(CARD_ID.findall(w)) - {tid})
+    out = []
+    for i in ids:
+        row = conn.execute("select status from tasks where id = ?", (i,)).fetchone()
+        if row and row[0] in ("done", "archived"):
+            out.append((i, row[0]))
+    if len(out) == len(ids):
+        return out
+    own = set(CARD_CLAUSE.findall(w)) - {tid}
+    return [r for r in out if r[0] in own] if len(own) > 1 else []
+
+
+def waits_back(conn, tid, reason, since, now=None):
+    """[card] for the cards this park waits for that have since parked waiting for this one: neither would ever wake.
+    Example: QA asks for a refresh in a comment only, while the implementer's card waits for QA. Only the card that parked first
+    gets a hit; 3 minutes are left for the other one's own hand-back."""
+    out = []
+    for i in sorted(set(CARD_CLAUSE.findall(wait_part(reason or ""))) - {tid}):
+        row = conn.execute("select e.created_at, e.payload from task_events e join tasks t on t.id = e.task_id where t.id = ? "
+                           "and t.status = 'scheduled' and e.kind = 'scheduled' order by e.id desc limit 1", (i,)).fetchone()
+        if not row or not since <= row[0] <= (now or NOW.timestamp()) - 180:
+            continue
+        try:
+            back = json.loads(row[1] or "{}").get("reason") or ""
+        except (ValueError, AttributeError):
+            continue
+        if tid in CARD_CLAUSE.findall(wait_part(back)):
+            out.append(i)
+    return out
+
+
+WORK_MERGED = re.compile(r"(?<!before )(?<!until )(?<!once )(?<!when )(?<!after )(?<!if )\bPRs? #?\d+(?: and #?\d+)? (?:is |are |was |were |has )?(?:now |been )?(?:squash-)?merged\b", re.I)
+
+
+def moved_on(conn, tid, reason, since, now=None):
+    """[card] for the cards this park waits for whose own change has merged and which have since parked on something else:
+    the wait may be over although the card is still open (three QA cards once waited for a fix that was live, because
+    its card had parked until the next build). 3 minutes are left for a hand-off by that card itself."""
+    w = wait_part(reason or "")
+    if PERSON_WAIT.search(w.lower()) and not ROLE_WAIT.search(w):
+        return []
+    out = []
+    for i in sorted(set(CARD_CLAUSE.findall(w)) - {tid}):
+        row = conn.execute("select e.created_at, e.payload from task_events e join tasks t on t.id = e.task_id where t.id = ? "
+                           "and t.status = 'scheduled' and e.kind = 'scheduled' order by e.id desc limit 1", (i,)).fetchone()
+        if not row or not since < row[0] <= (now or NOW.timestamp()) - 180:
+            continue
+        try:
+            text = json.loads(row[1] or "{}").get("reason") or ""
+        except (ValueError, AttributeError):
+            continue
+        if WORK_MERGED.search(text) and tid not in CARD_CLAUSE.findall(wait_part(text)):
+            out.append(i)
+    return out
+
+
+PROC_ID = re.compile(r"\bproc_[0-9a-f]{12}\b")
+
+
+def finished_procs(reason, who, root=None):
+    """[(proc, exit code)] for the Hermes background processes (proc_<12 hex>) a park waits on, once every one of them has
+    an exit file in the profile's logs/process-output; [] while any is still running or unknown. A QA card waited 20
+    minutes on a timer after its browser check had finished."""
+    root = root or f"{H}/.hermes"
+    ids = sorted(set(PROC_ID.findall(wait_part(reason or ""))))
+    dirs = [f"{root}/profiles/{who}/logs/process-output", f"{root}/logs/process-output"]
+    out = []
+    for i in ids:
+        f = next((f"{d}/{i}.exit" for d in dirs if os.path.exists(f"{d}/{i}.exit")), None)
+        if not f:
+            return []
+        try:
+            out.append((i, (open(f).read().strip() or "?")[:8]))
+        except OSError:
+            return []
+    return out
+
+
+WAKE_ASK = re.compile(r"\s*admin: ?unblock (t_[0-9a-f]{8})\b[\s:.,\u2014-]*(.*)", re.S)
+WAKE_LATER = re.compile(r"(?:when|once|after|until)\b", re.I)      # the wait is not over yet
+HELD = re.compile(r"\bAsk:|\bhold\b|\bheld\b|\bdeferred\b|\bno automatic wake\b", re.I)
+WAKE_NAMED = re.compile(r"\badmin:? unblock\b", re.I)            # the park itself names a teammate's request as its wake
+PERSON_NAMED = re.compile(r"\b[Ww]aiting (?:on|for) (?!" + PROJECT_ISSUE + r")(?!(?:Dev|Design|Engineer|Architect|Growth|Independent|Claude|Codex|Hermes|"
+                          r"Git|Actions|Supabase|Android|Google|Chrome|Cloudflare|Firebase|Blacksmith|Discord|Apple|"
+                          r"January|February|March|April|August|September|October|November|December)\w*\b)[A-Z][a-z]+\b")
+
+
+def wake_asks(path=None):
+    """{card: (profile, what cleared the wait, time)}: each card's newest `admin: unblock` report from another agent."""
+    out = {}
+    try:
+        with open(path or f"{H}/agents/issues/reported.jsonl", encoding="utf-8") as f:
+            lines = f.readlines()[-200:]
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            r = json.loads(line)
+            m = WAKE_ASK.match(r["text"])
+            at = dt.datetime.fromisoformat(r["time"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        if m and m[2].strip() and not WAKE_LATER.match(m[2]):
+            out[m[1]] = (str(r.get("profile") or ""), m[2].strip(), at)
+    return out
+
+
+def asked_wake(t, asks):
+    """The request that may wake this park without the assistant: made after it parked, by an agent of the same team, and
+    the park waits on no named person and no hold (those stay with the assistant). 89 such requests in one week each cost
+    a model run and about 5 minutes. The woken agent checks the claim itself and parks again if it is wrong."""
+    who, why, at = asks.get(t["id"], ("", "", 0))
+    reason = t["reason"] or ""
+    held = HELD.search(reason) and ("Ask:" in reason or not WAKE_NAMED.search(reason))
+    if (t["status"] != "scheduled" or at <= (t["since"] or 0) or who == "default" or not in_scope(t["who"], who)
+            or held or PERSON_NAMED.search(reason)):
+        return None
+    return who, why
+
+
+def person_asks(conn, days=7):
+    """[(asked at, card, profile, hours until it moved or None, question)] put to a named person, once per card and
+    question: the weekly review reads it for questions an agent should have settled."""
+    out, seen = [], set()
+    for tid, who, payload, at in conn.execute(
+            "select e.task_id, t.assignee, e.payload, e.created_at from task_events e join tasks t on t.id = e.task_id "
+            "where e.kind in ('scheduled', 'blocked') and e.created_at > ? order by e.id", (NOW.timestamp() - days * 86400,)):
+        try:
+            reason = re.sub(r"\s+", " ", (json.loads(payload or "{}") or {}).get("reason") or "")
+        except ValueError:
+            continue
+        m = PERSON_NAMED.search(wait_part(reason))
+        if not m or (tid, m[0].lower()) in seen:
+            continue
+        seen.add((tid, m[0].lower()))
+        moved = conn.execute("select min(created_at) from task_events where task_id = ? and created_at >= ? and kind in "
+                             "('unblocked', 'completed', 'archived')", (tid, at)).fetchone()[0]
+        out.append((at, tid, who, moved and (moved - at) / 3600, clip(reason[m.start():], 260)))
+    return out
+
+
+def asks_cmd(args):
+    db = f"{H}/.hermes/kanban.db"
+    rows = person_asks(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10), int(args[0]) if args else 7)
+    for at, tid, who, hours, text in rows:
+        print(f"{dt.datetime.fromtimestamp(at):%d %b} {tid} {who} | {'open' if hours is None else f'{hours:.1f} h'} | {text}")
+    print(f"{len(rows)} questions to people")
+
+
+def newer_focus_hold(conn, task, author):
+    """Respect the configured PM's latest explicit hold/release after this park.
+
+    Ordinary updates cannot clear a hold. Only a later explicit FOCUS HOLD
+    LIFTED:/RELEASED: control comment or a new native park supersedes it.
+    """
+    if not isinstance(author, str) or not author.strip():
+        raise ValueError('pm_author must be a nonempty profile name')
+    rows = conn.execute(
+        'select body from task_comments where task_id=? and author=? and created_at>=? '
+        'order by created_at desc, id desc', (task['id'], author, task.get('since') or 0)
+    )
+    for row in rows:
+        body = (row[0] or '').strip()
+        if re.match(r'^(?:SCHEDULED:\s*)?FOCUS HOLD (?:LIFTED|RELEASED):', body):
+            return False
+        if re.match(r'^(?:SCHEDULED:\s*)?FOCUS HOLD\b', body):
+            return True
+    return False
+
+
+NO_CHECKS = "No repository-required checks are configured"
+
+
+def fix_contracts(conn):
+    """A parked card whose merged PR can never meet its completion contract, because the repository has no required
+    checks: make the contract local-only, as Hermes' own refusal advises, and wake the card so its owner can close it."""
+    rows = conn.execute("""select t.id, t.completion_contract, (select payload from task_events e where e.task_id = t.id
+        and e.kind = 'pr_acceptance' order by e.id desc limit 1) from tasks t
+        where t.status in ('scheduled', 'blocked') and t.completion_contract like 'https://github.com/%/pull/%'""").fetchall()
+    for tid, pr, payload in rows:
+        if not str(json.loads(payload or "{}").get("detail", "")).startswith(NO_CHECKS):
+            continue
+        rc, out = run(["gh", "pr", "view", pr, "--json", "state", "--jq", ".state"])
+        if rc or out.strip() != "MERGED":
+            continue
+        with conn:
+            conn.execute("update tasks set completion_contract = 'local-only' where id = ? and completion_contract = ?", (tid, pr))
+        rc, _ = run([f"{H}/.local/bin/hermes", "kanban", "unblock", tid, "--reason",
+                     "Resumed automatically: the completion contract is now local-only (the PR is merged and the "
+                     "repository has no required checks). Complete the card."])
+        print(f"{'🔧' if rc == 0 else '⚠️'} {tid}: completion contract set to local-only{'' if rc == 0 else ', but it did not wake'}")
+
+
+def pr_resume():
+    db = f"{H}/.hermes/kanban.db"
+    if not os.path.exists(db):
+        return
+    owner = load("config.json", {}).get("github_owner", "")
+    state = load("state.json", {})
+    done = state.setdefault("pr_resumed", {})
+    # an approval is timeless: without this, every re-block of the same card resumes it again (block loop)
+    used = state.setdefault("pr_resumed_why", {})
+    qa_woken = state.get("qa_round_woken", [])   # "<card>:<comment id>": each QA verdict wakes a card once
+    # Separate from the periodic alert writer and from the most recent approval/timer reason.
+    ci_seen = load("pr-ci-resumed.json", {})
+    PR_VIEWS.clear()
+    HANDOFFS.clear()
+    APPROVAL_CARDS.clear()
+    ci_changed = False
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    try:
+        with contextlib.closing(sqlite3.connect(db, timeout=10)) as rw:
+            fix_contracts(rw)
+    except (sqlite3.Error, ValueError) as e:   # never at the cost of the wakes below
+        print(f"attention: completion contracts not checked: {e}", file=sys.stderr)
+    limits = load("config.json", {}).get("model_wake_limits", {})
+    active = model_slots(c) if limits else {}
+    repo = load("config.json", {}).get("default_repo", "")
+    waiting = kanban_waiting()
+    pm_author = load("config.json", {}).get("pm_author", "pm")
+    for t in waiting:
+        # In the PM's explicit no-go park, PR citations are evidence, not wake conditions.
+        if t["status"] == "scheduled" and t["who"] == pm_author and re.match(r"\s*PM NO-GO:", t["reason"] or ""):
+            t["prs"] = []
+            continue
+        # only the PR the wait names (reason or title): a PR merely mentioned in the body or comments woke unrelated cards
+        t["prs"] = pr_refs(" ".join([t["title"] or "", t["reason"] or ""]), t["reason"], card_repo(t["who"], repo))
+    asks = wake_asks()
+    for t in waiting:
+        if (done.get(t["id"]) == t["since"] or (t["reason"] or "").startswith("FOCUS HOLD")
+                or PM_SELECTION.match(t["reason"] or "") or newer_focus_hold(c, t, pm_author)):
+            continue
+        ask = asked_wake(t, asks)
+        if ask:
+            if not model_wake_ok(t, limits, active):
+                continue
+            rc, out = resume_card(t, f"{ask[0]} says the wait is over: {clip(ask[1], 600)} Check that, then carry on.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🤝 {t['id']} ({t['who']}) resumed: asked by {ask[0]}")
+            continue
+        due = until_due(t["reason"])
+        if due and used.get(t["id"]) != f"until {due}":
+            if not model_wake_ok(t, limits, active):
+                continue  # its model's slots are taken: a later run wakes it, highest priority first
+            rc, out = resume_card(t, f"Resumed automatically: it was parked until {due}, which has passed. Carry on.")
+            if rc == 0:
+                done[t["id"]], used[t["id"]] = t["since"], f"until {due}"
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"⏰ {t['id']} ({t['who']}) resumed: parked until {due}")
+            continue
+        last = str(used.get(t["id"], ""))
+        now_s = int(dt.datetime.now().timestamp())
+        recent = last.startswith("quota ") and now_s - int(last.split()[1]) < QUOTA_REWAKE
+        back = None if recent else quota_back(t["reason"])
+        if back:
+            if not model_wake_ok(t, limits, active):
+                continue  # its model's slots are taken: a later run wakes it, highest priority first
+            rc, out = resume_card(t, f"Resumed automatically: {back}. Check quota-status, then carry on.")
+            if rc == 0:
+                done[t["id"]], used[t["id"]] = t["since"], f"quota {now_s}"
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🔋 {t['id']} ({t['who']}) resumed: {back}")
+            continue
+        # a detached Claude Code/Codex run the park names has finished: wake once per run instead of polling on a timer
+        runs = finished_runs(t["reason"], t["since"], fallback_task=t["id"]) if t["status"] == "scheduled" else []
+        run_key = f"{t['id']}:" + ",".join(f"{n}@{int(m)}" for n, _, m in runs)
+        if runs and run_key not in state.setdefault("run_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(f"{n} ({word})" for n, word, _ in runs)
+            rc, out = resume_card(t, f"Resumed automatically: a detached run of this card has finished: {names}. "
+                                     f"Read its result and carry on. If the card still needs another run, park again "
+                                     f"naming only the runs that have not finished.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["run_woken"] = (state["run_woken"] + [run_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🏁 {t['id']} ({t['who']}) resumed: run finished: {names}")
+            continue
+        # a Hermes background process the park names has exited: wake once per process
+        procs = finished_procs(t["reason"], t["who"]) if t["status"] == "scheduled" else []
+        proc_key = f"{t['id']}:" + ",".join(i for i, _ in procs)
+        if procs and proc_key not in state.setdefault("proc_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(f"{i} (exit {c})" for i, c in procs)
+            rc, out = resume_card(t, f"Resumed automatically: the background process it waited for has finished: {names}. "
+                                     f"Read its result and carry on.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["proc_woken"] = (state["proc_woken"] + [proc_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🏁 {t['id']} ({t['who']}) resumed: process finished: {names}")
+            continue
+        # every other card the park waits on has finished: wake once per park instead of waiting for a hand-off that
+        # may never come (the finished card may have closed before this one parked)
+        cards = finished_cards(c, t["id"], t["reason"]) if t["status"] == "scheduled" else []
+        card_key = f"{t['id']}:" + ",".join(i for i, _ in cards)   # once per finished card: a re-park naming it again stays parked
+        if cards and card_key not in state.setdefault("card_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(i for i, _ in cards)
+            rc, out = resume_card(t, f"Resumed automatically: the card it waited for is finished ({names}). "
+                                     f"Read its result and carry on. If the card still needs another card, park again "
+                                     f"naming only the cards that have not finished.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["card_woken"] = (state["card_woken"] + [card_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🧩 {t['id']} ({t['who']}) resumed: card finished: {names}")
+            continue
+        # two cards parked on each other: wake the one that parked first, once per pair of parks
+        back = waits_back(c, t["id"], t["reason"], t["since"]) if t["status"] == "scheduled" else []
+        back_key = f"{t['id']}@{t['since']}:back:" + ",".join(back)
+        if back and back_key not in state.setdefault("card_woken", []):
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(back)
+            rc, out = resume_card(t, f"Resumed automatically: this card and {names} were waiting for each other. Read the latest "
+                                     f"comments and park reason there, do what it asks of you, then wake {names} with "
+                                     f"`hermes kanban unblock` (a comment alone wakes nothing).")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["card_woken"] = (state["card_woken"] + [back_key])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🧩 {t['id']} ({t['who']}) resumed: waited for each other with {names}")
+            continue
+        # the awaited card's change is merged but the card itself parked on something later: wake once per pair of cards
+        moved = moved_on(c, t["id"], t["reason"], t["since"]) if t["status"] == "scheduled" else []
+        moved = [i for i in moved if f"{t['id']}:moved:{i}" not in state.setdefault("card_woken", [])]
+        if moved:
+            if not model_wake_ok(t, limits, active):
+                continue
+            names = ", ".join(moved)
+            rc, out = resume_card(t, f"Resumed automatically: the change in {names} is merged and that card now waits for "
+                                     f"something else. Read it and do the part of this card that is possible now. If you still "
+                                     f"have to wait, park naming the card, run or date that brings what is missing, not {names}.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                state["card_woken"] = (state["card_woken"] + [f"{t['id']}:moved:{i}" for i in moved])[-500:]
+                active[t.get("model") or ""] = active.get(t.get("model") or "", 0) + 1
+                print(f"🧩 {t['id']} ({t['who']}) resumed: {names} is merged and waits for something else")
+            continue
+        # A timed shared Local CI slot wait names PRs as queue context, not wake conditions.
+        # Also keep it out of this branch when the same timer has already been consumed.
+        reason = t["reason"] or ""
+        if t["status"] == "scheduled":
+            if SHARED_LOCAL_CI_SLOT.match(reason) and scheduled_until(reason):
+                continue
+            # Approval/checks for a draft do not restore coding capacity. The explicit
+            # timer and the quota-recovery paths above remain the wake conditions.
+            if (t["who"].endswith(("-dev", "-devops")) and CODING_CLI_QUOTA_WAIT.match(reason)
+                    and scheduled_until(reason)):
+                continue
+            # This native park requests same-card implementation routing, not a PR/CI wake.
+            # PR references and hosted checks can describe separate, later requirements.
+            if reason.startswith("Implementation admission pending lifecycle repair, NOT human approval."):
+                continue
+        prs = t["prs"]
+        if not prs:
+            continue
+        if not QA_PROFILE.search(t["who"] or ""):   # QA's own card waits on the implementer, not on its own verdict
+            first_wait = re.split(r"\.(?:\s|$)", wait_part(reason), maxsplit=1)[0]
+            # a verdict wakes the card only for the PR its current wait names; later references are downstream work
+            rounds = [(cid, url) for slug, num in (pr_refs(first_wait, first_wait, card_repo(t["who"], repo)) or prs)
+                      if not any(not (nums := re.findall(r"(?:#|/pull/)(\d+)", m[0])) or num in nums
+                                 for m in MERGE_WAIT.finditer(first_wait))
+                      and (owns_pr(c, t["id"], t["who"], slug, num, repo) or waits_for_qa(reason, num))
+                      for cid, url in qa_change_rounds(slug, num, t["since"]) if f"{t['id']}:{cid}" not in qa_woken]
+            if rounds:
+                links = ", ".join(url for _, url in rounds)
+                rc, out = resume_card(t, f"QA asked for changes on the PR: {links}. Read that QA round, fix it on this "
+                                         f"card, then hand the PR back to QA.")
+                if rc == 0:
+                    done[t["id"]] = t["since"]
+                    qa_woken = state["qa_round_woken"] = (qa_woken + [f"{t['id']}:{cid}" for cid, _ in rounds])[-500:]
+                    print(f"🔁 {t['id']} ({t['who']}) resumed for QA changes: {links}")
+                continue
+        results = [(slug, num, *pr_approved(slug, num, t["since"], owner, waits_for_yes(reason, num))) for slug, num in prs]
+        results = [r for r in results if r[2] is not None]  # superseded PRs don't count
+        if not results:
+            continue
+        fb = [(slug, num, w) for slug, num, ok, w in results if ok == "changes"]
+        # one new approval wakes the card: reasons also name the PRs that come after it, and those
+        # can't be approved until the card acts (waiting for all of them left approved cards parked)
+        ok_r = [r for r in results if r[2] is True]
+        # An approval wakes only the card that can act on it (approval_cards), and not while the PR's checks still run:
+        # such wakes re-parked on "waiting for the checks" within minutes. Nothing is recorded for a held-back
+        # approval, so the first run after the checks finish sends it. A merge wakes every card that names the PR.
+        ok_r = [r for r in ok_r if r[3].startswith("merged") or (t["id"] in approval_cards(c, r[0], r[1], waiting, repo)
+                                                               and not checks_pending(r[0], r[1]))]
+        # One review wakes a card once: GitHub moves a non-dismissed review's commit to each new head, so the exact-head
+        # check passes again after every push and the head in `why` made each look new (seeded from the last approval wake)
+        reviews_woken = set(state.setdefault("review_woken", [])) | review_keys(t["id"], used.get(t["id"]))
+        ok_r = [r for r in ok_r if not review_keys(t["id"], r[3]) or not review_keys(t["id"], r[3]) <= reviews_woken]
+        approved = not fb and bool(ok_r)
+        why = "; ".join(f"{slug}#{num} {w}" for slug, num, *_, w in (fb or ok_r))
+        pending = ", ".join(f"#{num}" for slug, num, ok, _ in results if ok is not True)
+        if not (fb or approved) or (approved and used.get(t["id"]) == why):
+            # A previously consumed approval must not mask a new hosted result.
+            records = ci_finished(prs) if CI_WAIT.search(wait_part(reason)) else []
+            if holds_for_approval(reason, t.get("who")) or (records and card_first(c, t)):
+                # Green checks alone can't move a card that also waits for a person's approval: its approval wake
+                # brings it back; the same goes for a card that waits for another card. A failure still wakes it (30 wake-and-repark runs in 3 days).
+                records = [r for r in records if ": FAILED " in r[0]]
+            already = set(ci_seen.get(t["id"], []))
+            before = set(already)
+            old = used.get(t["id"], "").split("; ") if not already else []
+            park = done.get(t["id"])
+            fresh, keys = [], set()
+            for display, evidence, completed in records:
+                # Seed only matching results known complete before the park consumed by the old watcher.
+                if display in old and isinstance(park, int) and completed is not None and completed < park:
+                    already.update(evidence)
+                elif evidence - already - keys:
+                    fresh.append(display)
+                    keys.update(evidence)
+            if fresh:
+                ci = "; ".join(fresh)
+                carry = qa_carry(c, t["id"], prs, fresh)
+                # A base-only update keeps the QA pass: green checks go to the implementer to merge, not to QA for
+                # another run (QA re-ran after every unrelated base merge: 78 runs on one card)
+                who = carry and implementer(c, t["id"], t["who"])
+                if who and run([f"{H}/.local/bin/hermes", "kanban", "reassign", t["id"], who])[0] == 0:
+                    t = dict(t, who=who)
+                note = (f"{carry}. Hosted checks: {ci}. No new QA run; carry on with the merge step." if carry
+                        else f"{ci}. Carry on with the step that waited for these checks.")
+                rc, out = resume_card(t, f"Resumed automatically: {note}")
+                if rc == 0:
+                    done[t["id"]] = t["since"]
+                    already.update(keys)
+                    print(f"🔓 {t['id']} ({t['who']}) resumed: {carry or ci}")
+            if already != before:
+                ci_seen[t["id"]] = sorted(already)
+                ci_changed = True
+            # parked 10+ minutes and not waiting for someone else's merge (only then query the PR)
+            if (t["status"] == "scheduled" and not fresh and not MERGE_WAIT.search(reason)
+                    and dt.datetime.now().timestamp() - (t["since"] or 0) >= 600):
+                named = set(pr_refs(reason, reason, card_repo(t["who"], repo)))
+                agents = load("config.json", {}).get("agent_github_logins", [])
+                views = [(slug, num, *merge_ready(slug, num, agents)) for slug, num, *_ in results if (slug, num) in named]
+                opened = [v for v in views if v[2]]
+                key = len(opened) == 1 and opened[0][3] and f"{t['id']}:{opened[0][0]}#{opened[0][1]}:{opened[0][3]}"
+                # approved+green+CLEAN is an approval wake too: only for the card that can act on it
+                if (key and key not in state.setdefault("merge_ready_woken", [])
+                        and t["id"] in approval_cards(c, opened[0][0], opened[0][1], waiting, repo)):
+                    slug, num, _, head = opened[0]
+                    rc, out = resume_card(t, f"Resumed automatically: {slug}#{num} is approved, every check passed and "
+                                             f"GitHub reports it mergeable (CLEAN) at {head[:7]}. Carry on with the step "
+                                             f"this card waited for.")
+                    if rc == 0:
+                        done[t["id"]] = t["since"]
+                        state["merge_ready_woken"] = (state["merge_ready_woken"] + [key])[-500:]
+                        print(f"🔓 {t['id']} ({t['who']}) resumed: {slug}#{num} approved, green and mergeable at {head[:7]}")
+            continue
+        who = implementer(c, t["id"], t["who"])
+        if who:   # supported handoff first, so the card resumes with the role that can act on the PR
+            rc, out = run([f"{H}/.local/bin/hermes", "kanban", "reassign", t["id"], who])
+            if rc:
+                print(f"⚠️ {t['id']}: PR {why}, but handing it back to {who} failed: {clip(out, 200)}")
+                continue
+            t = dict(t, who=who)
+        if fb:
+            rc, out = resume_card(t, f"Review feedback: {why}. Read the PR review and comments, address them on this "
+                                     f"card, then block it again with the PR URL to wait for approval.")
+            if rc == 0:
+                done[t["id"]] = t["since"]
+                print(f"💬 {t['id']} ({t['who']}) resumed for review feedback: {why}")
+            continue
+        rest = f" Not approved yet: {pending}; if the work still needs it, park the card again." if pending else ""
+        rc, out = resume_card(t, f"Resumed automatically: {why}.{rest} Carry on with the approved work.")
+        if rc == 0:
+            done[t["id"]] = t["since"]
+            used[t["id"]] = why
+            state["review_woken"] = (state["review_woken"] + sorted(review_keys(t["id"], why) - reviews_woken))[-1000:]
+            print(f"🔓 {t['id']} ({t['who']}) resumed: {why}")
+    if ci_changed:
+        save("pr-ci-resumed.json", ci_seen)
+    save("state.json", state)
+
+
+# ---------- commands ----------
+def check():
+    state = load("state.json", {})
+    sent = state.setdefault("sent", {})
+    events = []
+    for fn in (renewal_events, waiting_events, followup_events):
+        try:
+            events += fn(sent)
+        except Exception as e:  # one broken source must not hide the others
+            events.append((f"error:{fn.__name__}:{TODAY}", f"⚠️ attention: {fn.__name__} failed: {type(e).__name__}: {e}"))
+    try:
+        if not load("config.json", {}).get("ci_feed"):   # `github-activity ci` posts every pipeline to its own channel
+            events += ci_events(state)
+    except Exception as e:
+        events.append((f"error:ci:{TODAY}", f"⚠️ attention: CI check failed: {type(e).__name__}: {e}"))
+    events = [(k, m) for k, m in events if k not in sent]
+    if "--dry-run" in sys.argv:  # preview: nothing is marked sent, CI baselines aren't stored
+        print("\n".join(m for _, m in events) or "(nothing new)")
+        return
+    for k, _ in events:
+        sent[k] = str(NOW)
+    cutoff = (NOW - dt.timedelta(days=120)).isoformat()
+    state["sent"] = {k: v for k, v in sent.items() if v >= cutoff}
+    save("state.json", state)
+    if events:
+        # "@nohere" opens the post so a team-notification setting adds no @here: these are notes for the admin channel
+        print("@nohere " + "\n\n".join(m for _, m in events[:5])
+              + (f"\n\n…and {len(events) - 5} more: run `waiting-on-me`." if len(events) > 5 else ""))
+
+
+def caller_profile():
+    """The Hermes profile running this command ("default" is the machine's admin), from HERMES_HOME."""
+    home = os.path.realpath(os.environ.get("HERMES_HOME") or f"{H}/.hermes")
+    return "default" if home == os.path.realpath(f"{H}/.hermes") else os.path.basename(home)
+
+
+def in_scope(owner, me):
+    """An agent sees its own items and its project team's (acme with acme-dev, acme-qa, ...); the admin sees all.
+    An item with no owner is the admin's (one agent listed another project's approvals, another an admin follow-up)."""
+    if me == "default":
+        return True
+    owner = owner or ""
+    return owner == me or (bool(owner) and owner.split("-", 1)[0] == me.split("-", 1)[0])
+
+
+def assigned_issue_lines(me, cfg):
+    owner = cfg.get("github_owner", "")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
+        return
+    repos = {repo for profile, repo in cfg.get("waiting_issue_repos", {}).items() if in_scope(profile, me)}
+    gate_labels = set(cfg.get("owner_gate_labels", ["human-signoff", "needs-owner-review"]))
+    for repo in sorted(repos):
+        rc, raw = run([f"{H}/.local/bin/gh", "api", "--paginate", "--slurp",
+                       f"repos/{repo}/issues?state=open&assignee={owner}&per_page=100"], timeout=15)
+        try:
+            pages = json.loads(raw) if not rc else None
+            if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+                raise ValueError("unexpected issue response")
+        except ValueError:
+            yield f"- Could not check assigned GitHub issues in {repo}."
+            continue
+        issues = {}
+        for page in pages:
+            for issue in page:
+                if "pull_request" not in issue:
+                    num = issue["number"]
+                    labels = sorted(gate_labels & {label["name"] for label in issue.get("labels", [])})
+                    issues[num] = (labels, clip(issue["title"], 160))
+        for num, (labels, title) in sorted(issues.items(), key=lambda item: (not item[1][0], item[0])):
+            tag = f"; {', '.join(labels)}" if labels else ""
+            yield f"- GitHub issue {repo}#{num} (assigned to @{owner}{tag}): {title}. https://github.com/{repo}/issues/{num}"
+
+
+def waiting(show_all=False):
+    me = "default" if show_all else caller_profile()
+    cfg = load("config.json", {})
+    lines = []
+    for t in kanban_waiting():
+        if not in_scope(t.get("who"), me):
+            continue
+        age = f"{int((NOW.timestamp() - t['since']) // 3600)} h" if t["since"] else "?"
+        lines.append(f"- Kanban `{t['id']}` ({t.get('who') or 'unassigned'}, {age}): {clip(t['title'], 160)}. Why: {clip(t['reason'], 700) or 'see the card'}")
+    for e in approvals_waiting():
+        if in_scope(e.get("profile"), me):
+            lines.append(f"- Approval from {e.get('profile', '?')}: {clip(e.get('prompt') or e.get('kind') or '', 400)}")
+    lines.extend(assigned_issue_lines(me, cfg))
+    for d in (open_decisions() if me == "default" else []):
+        lines.append(f"- Decision: {d[:140]}")
+    for f in load("followups.json", []):
+        if not f.get("closed") and in_scope(f.get("by"), me):
+            lines.append(f"- Follow-up {f['id']} due {f['due']}: {f['text'][:120]}")
+    for x in cfg.get("review_lists", []):
+        if not in_scope(x.get("profile"), me):
+            continue
+        p = os.path.expanduser(x["path"])
+        if os.path.exists(p):
+            n = review_items(open(p, encoding="utf-8").read().splitlines(), x.get("pattern", r"^\s*[-*\d]"))
+            if n:
+                lines.append(f"- {x['label']}: {n} item(s) in {x['path']}")
+    print("\n".join(lines) if lines else "Nothing is waiting on you.")
+
+
+def followup(args):
+    fs = load("followups.json", [])
+    if not args or args[0] == "list":
+        for f in fs:
+            print(f"{f['id']}  due {f['due']}  {'closed' if f.get('closed') else 'open'}  {f['text']}")
+        return
+    if args[0] == "add":
+        due, by, text, i = None, os.environ.get("HERMES_PROFILE", "?"), [], 1
+        while i < len(args):
+            if args[i] == "--due":
+                due, i = args[i + 1], i + 2
+            elif args[i] == "--by":
+                by, i = args[i + 1], i + 2
+            else:
+                text.append(args[i])
+                i += 1
+        assert due and parse_date(due) and text, "usage: follow-up add --due YYYY-MM-DD [--by PROFILE] TEXT"
+        fid = f"f{len(fs) + 1}"
+        fs.append({"id": fid, "due": str(parse_date(due)), "by": by, "text": " ".join(text), "created": str(NOW)})
+        save("followups.json", fs)
+        print(f"added {fid} (due {parse_date(due)})")
+    elif args[0] == "close":
+        for f in fs:
+            if f["id"] == args[1]:
+                f.update(closed=str(NOW), note=" ".join(args[2:]))
+        save("followups.json", fs)
+        print("closed", args[1])
+
+
+def renewal_cmd(args):
+    rs = load("renewals.json", [])
+    if not args or args[0] == "list":
+        for r in sorted(renewals(), key=lambda r: str(r["date"])):
+            print(f"{r['date']}  {r['name']}  {r.get('note', '')}")
+        return
+    if args[0] == "add":
+        date = args[args.index("--date") + 1]
+        note = args[args.index("--note") + 1] if "--note" in args else ""
+        name = " ".join(a for i, a in enumerate(args[1:], 1) if a not in ("--date", "--note") and args[i - 1] not in ("--date", "--note"))
+        assert parse_date(date) and name, "usage: renewals add --date YYYY-MM-DD NAME [--note TEXT]"
+        rs = [r for r in rs if r["name"] != name] + [{"name": name, "date": str(parse_date(date)), "note": note}]
+    elif args[0] == "remove":
+        rs = [r for r in rs if r["name"] != " ".join(args[1:])]
+    save("renewals.json", rs)
+    print("ok")
+
+
+def selftest_failed_runs():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, state, card in (("a-full", "DONE 1", "t_aaaa1111"), ("a-ok", "DONE 0", "t_aaaa1111"), ("a-old", "DONE 143", "t_aaaa1111"),
+                                  ("a-now", "RUNNING 2026", "t_aaaa1111"), ("b-full", "DONE 1", "t_bbbb2222")):
+            open(f"{d}/{name}.status", "w").write(state)
+            json.dump({"cwd": f"/h/workspaces/{card}"}, open(f"{d}/{name}.spec", "w"))
+        open(f"{d}/no-spec.status", "w").write("DONE 1")
+        assert [r[0] for r in failed_runs("t_aaaa1111", 1, d)] == ["a-full"]
+        assert failed_runs("t_aaaa1111", 9e10, d) == [] == failed_runs("t_aaaa1111", 1, f"{d}/none")
+
+
+def selftest():
+    selftest_failed_runs()
+    import tempfile
+    tmp = tempfile.mkdtemp(); os.makedirs(f"{tmp}/profiles/team-qa/logs/process-output")
+    open(f"{tmp}/profiles/team-qa/logs/process-output/proc_aaaaaaaaaaaa.exit", "w").write("0\n")
+    assert finished_procs("Waiting for the queued check (proc_aaaaaaaaaaaa).", "team-qa", tmp) == [("proc_aaaaaaaaaaaa", "0")]
+    assert finished_procs("Waiting for proc_aaaaaaaaaaaa and proc_bbbbbbbbbbbb", "team-qa", tmp) == []   # one still running
+    assert finished_procs("Waiting for PR #5. On wake: read proc_aaaaaaaaaaaa", "team-qa", tmp) == []     # named only after the wait
+    __import__("shutil").rmtree(tmp, True)
+    mem = sqlite3.connect(":memory:")
+    mem.execute("create table tasks (id text, status text)")
+    mem.executemany("insert into tasks values (?, ?)", [("t_aaaaaaaa", "done"), ("t_bbbbbbbb", "scheduled"), ("t_cccccccc", "archived")])
+    assert finished_cards(mem, "t_dddddddd", "Waiting for DevOps to verify; recovery card t_aaaaaaaa should wake this card") == [("t_aaaaaaaa", "done")]
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa to finish QA on PR #5.") == [("t_aaaaaaaa", "done")]   # a card id is no person
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_aaaaaaaa and t_bbbbbbbb to finish") == []          # one still open
+    two = "Waiting for t_aaaaaaaa to give QA's recheck on PR #5. Also waiting: claude-runs/x-1 and Waiting for t_bbbbbbbb to give QA's verdict on PR #6. On wake, read t_cccccccc"
+    assert finished_cards(mem, "t_dddddddd", two) == [("t_aaaaaaaa", "done")]          # separate waits: the first to finish wakes it
+    assert finished_cards(mem, "t_dddddddd", two.replace("t_aaaaaaaa", "t_bbbbbbbb")) == []   # none finished
+    assert finished_cards(mem, "t_dddddddd", "Waiting for t_bbbbbbbb to land the fix from t_aaaaaaaa") == []   # one wait, the other is context
+    assert finished_cards(mem, "t_dddddddd", "waiting on Priya for the result of t_aaaaaaaa") == []              # a person's answer
+    assert finished_cards(mem, "t_dddddddd", "Waiting for PR #5. On wake: read t_aaaaaaaa") == []                # names it only after the wait
+    assert finished_cards(mem, "t_aaaaaaaa", "Waiting for QA card t_cccccccc; this card is t_aaaaaaaa") == [("t_cccccccc", "archived")]
+    mem.execute("create table task_events (id integer primary key, task_id text, kind text, created_at integer, payload text)")
+    park = lambda i, at, why: mem.execute("insert into task_events (task_id, kind, created_at, payload) values (?, 'scheduled', ?, ?)",
+                                          (i, at, json.dumps({"reason": why})))
+    dev, qa = "Waiting for t_bbbbbbbb to finish QA round 2 for PR #5. On wake verify it", "Waiting for t_eeeeeeee to refresh PR #5 and wake this card"
+    mem.execute("insert into tasks values ('t_eeeeeeee', 'scheduled')")
+    park("t_eeeeeeee", 100, dev); park("t_bbbbbbbb", 200, qa)
+    assert waits_back(mem, "t_eeeeeeee", dev, 100, 1000) == waits_back(mem, "t_eeeeeeee", dev, 100) == ["t_bbbbbbbb"]   # parked first: it gets the wake
+    assert waits_back(mem, "t_bbbbbbbb", qa, 200, 1000) == []                      # parked second
+    assert waits_back(mem, "t_eeeeeeee", dev, 100, 300) == []                      # still inside the 3 minutes
+    park("t_bbbbbbbb", 400, "Waiting for the automatic GitHub Actions checks for PR #5. On wake tell t_eeeeeeee")
+    assert waits_back(mem, "t_eeeeeeee", dev, 100, 1000) == []                     # it waits for something else now
+    mv = sqlite3.connect(":memory:")
+    mv.execute("create table tasks (id, status)")
+    mv.execute("create table task_events (id integer primary key, task_id, kind, payload, created_at)")
+    mv.execute("insert into tasks values ('t_11111111', 'scheduled')")
+    put = lambda why, at: mv.execute("insert into task_events (task_id, kind, payload, created_at) values ('t_11111111', "
+                                     "'scheduled', ?, ?)", (json.dumps({"reason": why}), at))
+    want = "Waiting for t_11111111 to fix the login page"
+    put("Waiting for t_33333333 to finish QA before PR #5 is merged by Dev", 150)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # not merged yet
+    put("Waiting for t_33333333 to test the build. PR #5 is merged and live", 200)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == ["t_11111111"]
+    assert moved_on(mv, "t_22222222", want, 100, 300) == []                         # inside the 3 minutes
+    assert moved_on(mv, "t_22222222", want, 200, 1000) == []                        # parked after it: it knew
+    assert moved_on(mv, "t_22222222", "waiting on Priya for t_11111111", 100, 1000) == []   # a person's answer
+    put("Waiting for t_22222222 to verify. PR #5 is merged", 210)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # that one waits for this card
+    put("Waiting for the hosted checks of PR #5", 220)
+    assert moved_on(mv, "t_22222222", want, 100, 1000) == []                        # not merged yet
+    assert not person_wait("waiting for a coding CLI quota reset: required Claude Code path is at 100%")
+    assert not person_wait("Waiting for PR #15 to merge with the current function versions")
+    assert not person_wait("EXTERNAL_EVENT_WAIT: DevOps to record the new version pin on issue #18")
+    assert not person_wait("Waiting for the automatic GitHub Actions checks for PR #97")
+    assert person_wait("waiting on Priya for the hosting region")
+    assert person_wait("EXTERNAL_EVENT_WAIT: waiting on Arjun for the remaining test results")
+    assert person_wait("waiting on Priya and Arjun for the existing review")
+    assert APPROVAL_WAIT.search("Waiting on hosted checks for PR #5, then human merge approval")
+    assert APPROVAL_WAIT.search("After hosted green and the human GitHub approval, resume the lane")
+    assert APPROVAL_WAIT.search("Ready to merge once the normal GitHub approval lands")
+    assert not APPROVAL_WAIT.search("Waiting for hosted checks, then hand to QA; the existing approval carries")
+    assert not APPROVAL_WAIT.search("hosted checks then independent QA")
+    # an approval that already exists or carries over is not a wait for one
+    assert not approval_wait("Waiting on PR #41 hosted app tests (run 1000000185) to finish; independent QA "
+                             "and human approval carry from the unchanged patch. Merge once checks are green.")
+    for held in ("QA and human approvals carry", "the human approval carries", "the existing human approval stands",
+                 "already approved by a person", "approved at abc1234"):
+        assert not approval_wait(f"Waiting for hosted checks on PR #5; {held}"), held
+    assert approval_wait("Waiting for hosted checks and human merge approval on PR #5; QA carries")
+    wa = waiting_alert({"id": "t_1", "title": "CI-RUNNER: produce the web build.", "who": "team-devops",
+                        "reason": "Waiting on Sam for the settings step: create the build environment. More detail here."}, 30)
+    assert wa.startswith("⏳ **Waiting on a person for 30 h** · CI-RUNNER: produce the web build\n> Waiting on Sam for the settings step"), wa
+    assert waiting_ask("FOCUS HOLD: rollout. Separately waiting on Sam for the key. More.") == "Waiting on Sam for the key"
+    assert ".." not in wa and "hermes kanban show" not in wa and wa.endswith("unblock it on the board")
+    qa_reason = "Waiting for the automatic GitHub Actions checks for PR #88: QA passes it; human merge approval remains separate."
+    assert holds_for_approval(qa_reason, "team-dev") and not holds_for_approval(qa_reason, "team-qa")
+    assert approval_wait("Waiting for hosted checks on PR #5, then human approval")
+    assert review_keys("t", "o/r#1 approved in review review-event:5,6 at abc1234 qa-passed; o/r#2 merged") == {"t:5", "t:6"}
+    assert review_keys("t", "o/r#1 approved in review review-event:exact-head-verified at abc1234") == set()
+    # waits for someone else's merge skip the approved+green+CLEAN fallback; the merging card's own wording does not
+    for w in ("Waiting for PR #15 to merge in the existing DevOps lane", "after #9 merges, update the docs",
+              "once #12 is merged, rebase", "the PR must merge first", "after https://github.com/o/r/pull/9 merges",
+              "until o/r#4 has been merged", "PR #7 must be merged before this starts"):
+        assert MERGE_WAIT.search(w), w
+    for w in ("PR #41: merge only once required checks are green", "Ready to merge once the normal GitHub approval lands",
+              "Dev merges PR #5 after QA", "waiting on PR #5 merge approval", "then squash-merge PR #5 if green"):
+        assert not MERGE_WAIT.search(w), w
+    past = dt.datetime(2026, 11, 14, 12, tzinfo=dt.timezone.utc)
+    assert until_due("waiting; SCHEDULED_UNTIL=2026-11-13T23:11:00+02:00 then resume", past) == "2026-11-13T23:11:00+02:00"
+    assert until_due("SCHEDULED_UNTIL=2026-12-07T09:30:00+02:00", past) is None
+    assert until_due("no time here", past) is None and until_due("SCHEDULED_UNTIL=garbage", past) is None
+    global H
+    assert pr_refs("see https://github.com/o/r/pull/7", "waiting on PR #38 (issue #37)", "o/r") == [("o/r", "38"), ("o/r", "7")]
+    assert pr_refs("PR #9 in a comment", "", "o/r") == [] and pr_refs("", "PR #38", "") == []
+    assert pr_refs("", "waiting on someone/tools#12 review", "o/r") == [("someone/tools", "12")]
+    assert pr_refs("", "see https://x.io/a/b#3", "") == []
+    # CI: a slow run that fails after a newer quick run completed must still be reported
+    slow = {"databaseId": 10, "status": "in_progress", "conclusion": ""}
+    quick = {"databaseId": 11, "status": "completed", "conclusion": "success"}
+    new, failed = ci_new_failures([slow, quick], 9, {9})
+    assert new == [11] and failed == []
+    new, failed = ci_new_failures([dict(slow, status="completed", conclusion="failure"), quick], 11, {9, 11})
+    assert new == [10] and [r["databaseId"] for r in failed] == [10]
+    assert ci_new_failures([dict(slow, status="completed", conclusion="failure"), quick], 11, {9, 10, 11}) == ([], [])
+    # legacy watermark state (done=None): only IDs above the watermark count, once
+    assert ci_new_failures([dict(slow, status="completed", conclusion="failure"), quick], 11, None) == ([], [])
+    assert ci_new_failures([{"databaseId": 12, "status": "completed", "conclusion": "timed_out"}], 11, None)[0] == [12]
+    global D, TODAY
+    import tempfile
+    D = tempfile.mkdtemp()
+    __import__('atexit').register(__import__('shutil').rmtree, D, True)  # selftest leaves nothing in /tmp
+    om = "| abc123 | x | [assistant: asked] q |\n| def456 | x | 11-01: assistant (fixed): done |\n"
+    assert unanswered(["2026-11-01 - abc123: open one", "2026-11-01 — def456 — answered", "2026-10-30 — 0e5e7f / abc123 — pair"], om) == ["2026-11-01 - abc123: open one", "2026-10-30 — 0e5e7f / abc123 — pair"]
+    since = dt.datetime(2026, 11, 2, tzinfo=dt.timezone.utc).timestamp()
+    rv = lambda who, st, when="2026-11-02T10:00:00Z", body="": {"author": {"login": who}, "state": st, "submittedAt": when, "body": body}
+    assert insider({"authorAssociation": "MEMBER"}) and insider({"author_association": "OWNER"})
+    assert not any(insider(r) for r in ({}, {"authorAssociation": "NONE"}, {"author_association": "CONTRIBUTOR"}, {"authorAssociation": None}))
+    assert APPROVE_WORDS.match("Approved, but it needs main merged in first") and APPROVE_WORDS.match("LGTM\nnot yet done elsewhere")
+    assert not APPROVE_WORDS.match("Looks good, but don't merge yet") and not APPROVE_WORDS.match("Approved? not yet")
+    assert pr_verdict({"reviewDecision": "APPROVED"}, since, "") == (False, "waiting")
+    old = [{"author": {"login": "reviewer-a", "__typename": "User"}, "state": "APPROVED", "submittedAt": "2026-11-01T10:00:00Z", "commit": {"oid": "a" * 40}}]
+    assert pr_verdict({"reviewDecision": "APPROVED", "reviews": old}, since, "") == (False, "waiting")
+    assert pr_verdict({"reviewDecision": "APPROVED", "headRefOid": "a" * 40, "reviews": old, "labels": [{"name": "qa-passed"}]}, since, "")[0] is True
+    assert pr_verdict({"reviewDecision": "APPROVED", "headRefOid": "a" * 40, "reviews": [dict(old[0], submittedAt="2026-11-03T10:00:00Z")]}, since, "")[0] is True
+    assert pr_verdict({"state": "MERGED", "mergedAt": "2026-11-01T10:00:00Z"}, since, "") == (None, "merged before the card waited")
+    assert pr_verdict({"state": "CLOSED", "mergedAt": None}, since, "") == (None, "closed unmerged")
+    assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
+                       "labels": [{"name": "qa-passed"}]}, since, "") == (False, "waiting")
+    assert pr_verdict({"state": "OPEN", "headRefOid": "a" * 40, "reviewDecision": "",
+                       "labels": [{"name": "qa-passed"}]}, since, "", qa_label_releases=True) == (True, "qa passed")
+    assert waits_for_qa("Waiting for independent source QA on draft PR #12 (linked QA parent). Wake on its verdict", "12")
+    for w in ("Waiting for PR #12 to merge. QA then checks the build", "Waiting for QA on PR #123", "Blocked: QA on PR #12 failed"):
+        assert not waits_for_qa(w, "12"), w
+    for w in ("waiting on Sam for approval of PR #35. Ask: Can I merge PR #35?", "waiting on Sam for the go-ahead to merge PR #35 (QA is checking it)",
+              "Waiting for the Claude Code run: x.status. Also waiting on Sam for approval of the new page, PR #35."):
+        assert waits_for_yes(w, "35") and not waits_for_yes(w, "36"), w
+    for w in ("Waiting for QA on PR #35: merge on qa-passed (Sam's approval carries)", "Waiting for the QA verdict on PR #35",
+              "Waiting on QA round 1 verdict and then Sam's approval for PR #35", "Waiting for DevOps to review PR #35",
+              "Waiting for the automatic GitHub Actions checks for PR #35", "waiting on Sam for the exact region, then PR #35"):
+        assert not waits_for_yes(w, "35"), w
+    assert pr_verdict({"state": "OPEN", "labels": [{"name": "qa"}]}, since, "") == (False, "waiting")
+    assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "human-signoff"}]}, since, "") == (False, "waiting")
+    assert pr_verdict({"labels": [{"name": "qa-passed"}, {"name": "owner-review"}]}, since, "", (), ["human-signoff", "owner-review"]) == (False, "waiting")
+    assert pr_verdict({"state": "MERGED", "mergedAt": "2026-11-02T10:00:00Z"}, since, "")[0] is True
+    assert pr_verdict({"reviews": [rv("reviewer-a", "CHANGES_REQUESTED")]}, since, "")[0] == "changes"
+    assert pr_verdict({"reviews": [rv("reviewer-a", "CHANGES_REQUESTED", "2026-11-01T10:00:00Z")]}, since, "") == (False, "waiting")
+    assert pr_verdict({"comments": [{"author": {"login": "reviewer-a"}, "createdAt": "2026-11-02T11:00:00Z", "body": "rename this"}]}, since, "", ["example-owner"])[0] == "changes"
+    assert pr_verdict({"comments": [{"author": {"login": "example-owner"}, "createdAt": "2026-11-02T11:00:00Z", "body": "status"}]}, since, "", ["example-owner"]) == (False, "waiting")
+    assert pr_verdict({"comments": [{"author": {"login": "reviewer-a"}, "createdAt": "2026-11-02T11:00:00Z", "body": "x"}]}, since, "") == (False, "waiting")
+    assert pr_verdict({"comments": [{"author": {"login": "reviewer-a"}, "createdAt": "2026-11-02T11:00:00Z", "body": "LGTM"}]}, since, "", ["example-owner"]) == (True, "approved in a comment by reviewer-a")
+    assert pr_verdict({"comments": [{"author": {"login": "example-owner"}, "createdAt": "2026-11-02T11:00:00Z", "body": "approved"}]}, since, "", ["example-owner"]) == (False, "waiting")
+    pat = r"^\s*-\s"
+    assert unanswered(["x — abc123 — y"], "## Resolved (1)\n| abc123 | x | [assistant: asked] q |\n") == []
+    assert review_items(["# batch", "APPROVED 2026-11-01: all", "- a", "- b"], pat) == 0 and review_items(["- a", "- b"], pat) == 2
+    assert review_items(["- a", "APPROVED: all", "- b", "# batch 2", "- c"], pat) == 1
+    assert parse_date("2026-12-01 00:00:00 +0530") == dt.date(2026, 12, 1) and parse_date("2026-11-30 00:30:02.0") == dt.date(2026, 11, 30)
+    save("renewals.json", [{"name": "x", "date": str(TODAY + dt.timedelta(days=5)), "note": "n"}])
+    save("auto-cache.json", {"github": {"checked": str(TODAY), "dates": {}}, "domains": {"checked": str(TODAY), "dates": {}}, "commands": {}})
+    ev = renewal_events({})
+    assert len(ev) == 1 and "in 5 day" in ev[0][1], ev
+    assert renewal_events({ev[0][0]: "x"}) == []
+    save("config.json", {"renewal_commands": [{"name": "plan", "command": "echo 'valid until 2026-12-01'", "note": "n"}]})
+    assert any(r["name"] == "plan" and r["date"] == "2026-12-01" for r in renewals()), load("auto-cache.json", {})
+    save("config.json", {})
+    save("followups.json", [{"id": "f1", "due": str(TODAY), "text": "t"}, {"id": "f2", "due": str(TODAY + dt.timedelta(days=3)), "text": "u"}])
+    fe = followup_events({})
+    assert [k for k, _ in fe] == ["followup:f1"], fe
+    assert clip("one two three four", 12) == "one two…" and clip("short", 10) == "short" and len(clip("x" * 50, 20)) == 20
+    assert PR_URL.findall("see https://github.com/a/b/pull/3 and PR #4") == [("a/b", "3")]
+    assert APPROVE_WORDS.match("Approved, go ahead") and APPROVE_WORDS.match("LGTM") and not APPROVE_WORDS.match("not approved")
+    # QA verdict wording seen on PRs: only the verdict sentence counts, so a PASS that mentions earlier changes stays quiet
+    for body in ("### QA round 1 — changes requested\n\nx", "**QA round 1 — changes needed.** Keep it draft.",
+                 "QA round 1 — **Changes requested.** The harness", "## QA round 1 — Local checks passed; update needed before merge",
+                 "QA round 2, AC7: PROPOSE FIX for the logo"):
+        assert qa_asks_changes(body), body
+    for body in ("## QA round 2 — passed\n\nchanges requested earlier are fixed", "**QA round 3 — passed.** The changes requested are in.",
+                 "### QA round 3 follow-up — hosted checks passed", "Details — QA round 1: changes requested", "", None):
+        assert not qa_asks_changes(body), body
+    assert QA_PROFILE.search("team-qa") and QA_PROFILE.search("qa") and not QA_PROFILE.search("team-dev")
+    oc = sqlite3.connect(":memory:")
+    assert not owns_pr(oc, "t", "team-dev", "o/r", "67")   # no comments table: no wake, no crash
+    oc.executescript("create table task_comments(task_id, author, body);"
+                     "insert into task_comments values ('t', 'team-dev', 'opened https://github.com/o/r/pull/677'),"
+                     "('t', 'team-qa', 'see https://github.com/o/r/pull/5');")
+    assert owns_pr(oc, "t", "team-dev", "o/r", "677") and not owns_pr(oc, "t", "team-dev", "o/r", "67")
+    assert not owns_pr(oc, "t", "team-dev", "o/r", "5")    # posted by someone else
+    oc.executescript("create table task_events(task_id, kind, payload);"
+                     "insert into task_events values ('u', 'worker_result', '{\"last_output\": \"PR https://github.com/o/r/pull/88)\"}'),"
+                     "('u', 'scheduled', '{\"reason\": \"after https://github.com/o/r/pull/9\"}');")
+    assert owns_pr(oc, "u", "team-dev", "o/r", "88") and not owns_pr(oc, "u", "team-dev", "o/r", "9")
+    assert not owns_pr(oc, "u", "team-dev", "o/r", "8")
+    # a merged PR in a repository without required checks: contract corrected, card woken; an open PR is left alone
+    fc, woke, real_run = sqlite3.connect(":memory:"), [], globals()["run"]
+    fc.executescript("create table tasks(id, status, completion_contract); create table task_events(id integer primary key, task_id, kind, payload);")
+    for n, why in ((1, NO_CHECKS + "; x"), (2, NO_CHECKS), (3, "Required checks failed")):
+        fc.execute("insert into tasks values (?, 'scheduled', ?)", (f"t_{n}", f"https://github.com/o/r/pull/{n}"))
+        fc.execute("insert into task_events(task_id, kind, payload) values (?, 'pr_acceptance', ?)", (f"t_{n}", json.dumps({"detail": why})))
+    globals()["run"] = lambda cmd, **k: (0, "OPEN" if cmd[3].endswith("/2") else "MERGED") if cmd[0] == "gh" else (woke.append(cmd[3]) or 0, "")
+    with contextlib.redirect_stdout(None):
+        fix_contracts(fc)
+    globals()["run"] = real_run
+    assert woke == ["t_1"] and [r[0] == "local-only" for r in fc.execute("select completion_contract from tasks order by id")] == [True, False, False]
+    # pr-resume: dev asks for review, QA passes and parks the card, a person approves -> back to dev, then resumed;
+    # a FOCUS HOLD card with an approved PR stays parked
+    h0, H = H, tempfile.mkdtemp(dir=D)
+    os.makedirs(f"{H}/.hermes")
+    kc = sqlite3.connect(f"{H}/.hermes/kanban.db")
+    kc.executescript("create table task_events(id integer primary key, task_id, kind, payload, created_at);"
+                     "create table tasks(id, body); create table task_comments(id integer primary key, task_id, author, body, created_at);"
+                     "insert into tasks values ('t_1', 'Development merges after QA and human approval'), ('t_2', '');")
+    kc.execute("insert into task_events(task_id, kind, payload, created_at) values ('t_1', 'review_requested', ?, 1)",
+               (json.dumps({"implementer": "team-dev", "reviewer": "team-qa"}),))
+    kc.execute("insert into task_comments(task_id, author, body, created_at) values ('t_6', 'pm', 'SCHEDULED: FOCUS HOLD — wait for reopening', 6)")
+    kc.commit()
+    assert implementer(kc, "t_1", "team-dev") is None and implementer(kc, "t_2", "team-qa") is None
+    calls, g = [], globals()
+    old_run, body = globals()["run"], "QA round 2 \u2014 changes requested\n\nx"
+    note = {"node_id": "C1", "author_association": "MEMBER", "created_at": "2026-12-22T16:22:04Z", "updated_at": "2026-12-22T19:28:25Z", "body": body, "html_url": "u"}
+    globals()["run"] = lambda cmd, **k: (0, json.dumps([[note, {**note, "node_id": "C3", "updated_at": note["created_at"]}]])) if cmd[1] == "api" else (0, '{"state":"OPEN"}')
+    parked = dt.datetime(2026, 12, 22, 19, 20, tzinfo=dt.timezone.utc).timestamp()
+    assert qa_change_rounds("o/r", 7, parked) == [("C1@2026-12-22T19:28:25Z", "u")]   # an edited verdict wakes too
+    assert [k for k, _ in qa_change_rounds("o/r", 7, 0)] == ["C1@2026-12-22T19:28:25Z"]
+    globals()["run"] = lambda *a, **k: (1, "")
+    assert qa_change_rounds("o/r", 7, parked) == []
+    globals()["run"] = old_run
+    saved = {k: g[k] for k in ("kanban_waiting", "pr_approved", "run", "resume_card", "ci_finished", "qa_change_rounds",
+                               "merge_ready")}
+    g["qa_change_rounds"] = lambda *a: []
+    g["merge_ready"] = lambda *a: (True, None)   # test_ci_wakes.py covers the approved+green+CLEAN fallback
+    g["kanban_waiting"] = lambda: [
+        {"id": "t_1", "who": "team-qa", "title": "x", "since": 5, "reason": "waiting on https://github.com/o/r/pull/7", "status": "scheduled"},
+        {"id": "t_2", "who": "team-dev", "title": "y", "since": 5, "reason": "FOCUS HOLD (x) https://github.com/o/r/pull/8", "status": "scheduled"},
+        {"id": "t_3", "who": "team-ops", "title": "z", "since": 5, "status": "scheduled",
+         "reason": "once https://github.com/o/r/pull/9 is approved, update https://github.com/o/r/pull/10 (see https://github.com/o/r/pull/11)"},
+        {"id": "t_4", "who": "team-qa", "title": "w", "since": 5, "status": "scheduled",
+         "reason": "local QA PASS; waiting on current hosted run1000000589 for https://github.com/o/r/pull/12"},
+        {"id": "t_5", "who": "team-qa", "title": "v", "since": 5, "status": "scheduled",
+         "reason": "waiting on current hosted checks for https://github.com/o/r/pull/13"},
+        {"id": "t_6", "who": "team-dev", "title": "held after park", "since": 5, "status": "scheduled",
+         "reason": "SCHEDULED_UNTIL=2020-01-01T00:00:00Z"}]
+    g["pr_approved"] = lambda slug, num, since, owner, *_: {"9": (True, "approved in review"), "10": (False, "waiting"),
+                                                         "11": (None, "not a pull request"), "12": (False, "waiting"),
+                                                         "13": (False, "waiting")}.get(num, (True, "approved in review"))
+    g["ci_finished"] = lambda prs: [("o/r#12 hosted checks finished at abc1234: 4 passed", {"sample-run"}, 10)] if ("o/r", "12") in prs else []
+    g["run"] = lambda cmd, **k: (calls.append(cmd[1:]), (0, ""))[1]
+    g["resume_card"] = lambda t, reason: (calls.append(("resume", t["id"], t["who"], reason)), (0, ""))[1]
+    try:
+        pr_resume()
+    finally:
+        g.update(saved)
+        H = h0
+    assert calls[0] == ["kanban", "reassign", "t_1", "team-dev"] and calls[1][:3] == ("resume", "t_1", "team-dev"), calls
+    assert "Not approved yet" not in calls[1][3], calls
+    # one approved PR wakes a card that also names a later PR; an issue number doesn't count as pending
+    assert len(calls) >= 3 and calls[2][:3] == ("resume", "t_3", "team-ops"), calls
+    assert "o/r#9 approved" in calls[2][3] and "Not approved yet: #10;" in calls[2][3] and "#11" not in calls[2][3], calls
+    # a card parked on hosted checks wakes once they all finished, and not while they are still running
+    assert len(calls) == 4 and calls[3][:3] == ("resume", "t_4", "team-qa") and "4 passed" in calls[3][3], calls
+    assert CI_WAIT.search("waiting on current hosted run1000000589") and CI_WAIT.search("until CI runs complete")
+    assert not CI_WAIT.search("waiting on Alex for approval")
+    assert in_scope("acme-dev", "acme-qa") and in_scope("acme", "acme-dev") and in_scope("notes", "notes")
+    assert not in_scope("acme-dev", "notes") and not in_scope("default", "notes") and not in_scope("", "notes")
+    assert in_scope("acme-dev", "default") and in_scope("", "default")
+    assert not CI_WAIT.search(wait_part("Waiting on the Claude Code run for PR #8. On wake: check results and hosted checks"))
+    assert CI_WAIT.search(wait_part("Waiting for hosted checks on PR #8. On wake: merge"))
+    # quota parks wake once the named provider is under its caps again (a manual limit reset included)
+    lo = {"claude": [{"label": "5-hour", "used": 1.0}, {"label": "weekly", "used": 46.0},
+                     {"label": "Fable weekly", "used": 0.0, "model": "fable"}]}
+    hi = {"claude": [{"label": "weekly", "used": 46.0}, {"label": "Fable weekly", "used": 100.0, "model": "fable"}]}
+    qb = lambda reason, u: quota_back(reason, usage=lambda p: u.get(p), caps=(70.0, 95.0))
+    assert qb("site docs: waiting for the Mythos/Claude weekly quota reset (weekly 95%, at the auto-mode cap)", lo)
+    assert qb("Waiting for Claude Mythos 5.2: Claude Code replied it hit the Fable limit", lo)
+    assert not qb("Waiting for Claude Mythos 5.2: Claude Code replied it hit the Fable limit", hi)   # Fable still used up
+    assert qb("Waiting on the weekly Claude quota reset for the Opus review", hi)                 # Fable window not named
+    assert not qb("waiting on Alex for the Mythos quota decision", lo)                            # a person's answer
+    assert not qb("waiting on the GitHub Actions quota (spending limit)", lo)                       # no model named
+    assert not qb("waiting for the Claude quota reset", {})                                          # unknown usage
+    assert not qb("waiting on hosted checks for https://github.com/o/r/pull/1", lo)
+    # a coding park naming both providers wakes when either is back, not only when both are
+    mix = {"claude": [{"label": "weekly", "used": 3.0}], "openai-codex": [{"label": "weekly", "used": 100.0}]}
+    assert qb("waiting for a coding CLI quota reset: Claude Code and Codex both used up", mix)
+    assert not qb("waiting for a coding CLI quota reset: Claude Code and Codex both used up",
+                  {"claude": [{"label": "weekly", "used": 99.0}], "openai-codex": [{"label": "weekly", "used": 100.0}]})
+    # model_wake_limits: at most N cards pinned to a scarce model are ready or running at once
+    lim = {"claude-mythos-5-2": 2}
+    assert model_wake_ok({"model": "claude-mythos-5-2"}, lim, {"claude-mythos-5-2": 1})
+    assert not model_wake_ok({"model": "claude-mythos-5-2"}, lim, {"claude-mythos-5-2": 2})
+    assert model_wake_ok({"model": ""}, lim, {"claude-mythos-5-2": 9}) and model_wake_ok({"model": "x"}, {}, {})
+    mc = sqlite3.connect(":memory:")
+    assert model_slots(mc) == {}                                     # no tasks table: no counts, no crash
+    mc.executescript("create table tasks(id, status, model_override);"
+                     "insert into tasks values ('a','running','claude-mythos-5-2'),('b','ready','claude-mythos-5-2'),"
+                     "('c','scheduled','claude-mythos-5-2'),('d','running',null);")
+    assert model_slots(mc) == {"claude-mythos-5-2": 2}
+    assert qb("waiting for the Claude 5-hour reset: this card needs Mythos 5.2. SCHEDULED_UNTIL=2099-01-01T00:00:00Z", lo)
+    assert qb("Waiting for the Mythos 5.2 weekly cap to reset (Wed 18 Nov 15:30): a review that must run on Mythos", lo)
+    assert qb("Partly done: the final review is still waiting on the required Mythos reviewer; the provider refused "
+              "claude-mythos-5-2 with its Fable limit", lo)
+    assert qb("Waiting for the previously reported Mythos usage reset to finish the comparisons. SCHEDULED_UNTIL=2099-01-01T00:00:00Z", lo)
+    assert not qb("Mythos reviewed it. Still waiting on Alex for restricting the environments; weekly limit noted", lo)
+    # an agent's wake request wakes a teammate's parked card, but never past a person, a hold or a condition
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        for card, prof, why in (("t_aaaaaaaa", "team-qa", "\u2014 PR merged"), ("t_bbbbbbbb", "team-qa", "when PR #2 is green")):
+            fh.write(json.dumps({"time": "2026-12-23T10:00:00+02:00", "profile": prof, "text": f"admin: unblock {card} {why}"}) + "\n")
+        fh.write("not json\n")
+    asks = wake_asks(fh.name)
+    os.unlink(fh.name)
+    assert list(asks) == ["t_aaaaaaaa"] and asks["t_aaaaaaaa"][1] == "PR merged", asks
+    at = asks["t_aaaaaaaa"][2]
+    card = lambda reason, since=at - 60, who="team-dev", status="scheduled": {"id": "t_aaaaaaaa", "who": who, "since": since,
+                                                                             "reason": reason, "status": status}
+    dependency = "Waiting for Acme #48 to finish its coding run; #48's human approval is not required."
+    assert not person_wait(dependency) and person_wait(dependency + " Ask: Can you approve the release?")
+    mixed = dependency + " Also waiting on Sam for the release approval."
+    assert person_wait(mixed) and waiting_ask(mixed) == "waiting on Sam for the release approval"
+    for ok in (dependency, "Waiting for Engineering's baseline PR", "waiting for Android. No person is needed.", "Waiting for Google's cap to reset",
+               "Waiting for Chrome textbox rework", "Waiting for January's free minutes", "Waiting for the DevOps recovery receipt", "waiting on QA round 2",
+               "The pass stays ON HOLD. Waiting for the DevOps finding; DevOps wakes this card with an admin unblock"):
+        assert asked_wake(card(ok), asks) == ("team-qa", "PR merged"), ok
+    for no in ("waiting on Sam for approval of PR #5", "Runs done; also waiting on Sam for the key", "GO-LIVE hold: resume later",
+               "waiting on the team. Ask: which one?", "On hold, waiting on Sam; QA files an admin unblock"):
+        assert asked_wake(card(no), asks) is None, no
+    ac = sqlite3.connect(":memory:")
+    ac.executescript("create table tasks(id, assignee); create table task_events(id integer primary key, task_id, kind, payload, created_at);"
+                     "insert into tasks values ('t_1', 'team-dev'), ('t_2', 'team-qa');")
+    ago = int(NOW.timestamp()) - 7200
+    for row in (("t_1", "scheduled", '{"reason": "waiting on Sam for the scope. Ask: ok?"}', ago), ("t_1", "unblocked", "{}", ago + 3600),
+                ("t_1", "scheduled", '{"reason": "waiting on Sam for the scope again"}', ago + 3700),
+                ("t_2", "scheduled", '{"reason": "Waiting for Engineering to push"}', ago)):
+        ac.execute("insert into task_events(task_id, kind, payload, created_at) values (?, ?, ?, ?)", row)
+    assert [(a[1], a[3]) for a in person_asks(ac)] == [("t_1", 1.0)]
+    assert asked_wake(card("Waiting for QA", since=at + 1), asks) is None             # parked again after the request
+    assert asked_wake(card("Waiting for QA", who="other-dev"), asks) is None and asked_wake(card("x", status="blocked"), asks) is None
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    name, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+    if "--selftest" in args:
+        selftest()
+    elif name == "waiting-on-me" or args[:1] == ["waiting"]:
+        waiting(show_all="--all" in args)
+    elif name == "follow-up" or args[:1] == ["follow-up"]:
+        followup(args[1:] if args[:1] == ["follow-up"] else args)
+    elif name == "renewals" or args[:1] == ["renewals"]:
+        renewal_cmd(args[1:] if args[:1] == ["renewals"] else args)
+    elif args[:1] == ["asks"]:
+        asks_cmd(args[1:])
+    elif args[:1] == ["check"]:
+        check()
+    elif args[:1] == ["pr-resume"]:
+        pr_resume()
+    else:
+        print(__doc__)

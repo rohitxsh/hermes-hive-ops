@@ -1,0 +1,404 @@
+#!/usr/bin/python3
+"""discord-send: post a message, with optional file attachments, to a Discord channel or thread from a
+Kanban worker, cron script or any shell that has no Discord token. The bot token stays in the gateway service: this
+queues a one-shot no-model Hermes cron job in the current profile whose output (text plus MEDIA attachments) the
+running gateway delivers with its own bot, then waits for the delivery result. The job always lives in the main
+profile (the only one with Discord configured), and the target must be one this gateway already knows: a channel in
+its channel directory, a thread or channel any profile has talked in, or a thread a Kanban card notifies.
+
+  discord-send --to <channel-or-thread-id> [--file PATH ...] [--message TEXT]   (message from stdin if no --message)
+  discord-send --to ... --message PART1 --message PART2 ...   several messages, delivered in this order, each after
+                                      the one before it is confirmed (files go with the first); for long reviews
+  discord-send --to ... --no-wait     queue and return without waiting
+  discord-send --to ... --resend      send even if the same message went there in the last 30 minutes
+  discord-send --selftest
+
+A Markdown attachment (.md) is sent as its formatted PDF (md-pdf) instead, so people get one readable file; if
+rendering fails the .md goes out and the message says so.
+Exit 0 only when the gateway reports the delivery succeeded. Files are copied into ~/agents/delivery/<id>/ first, so a
+worker's scratch folder can disappear afterwards; spool folders older than 14 days are removed.
+The same message and files to the same target within 30 minutes are not sent again while the earlier send is queued
+or delivered (a caller whose terminal timed out before the result used to resend, posting twice): it prints the
+earlier delivery and exits 0. A failed earlier send can be repeated.
+No @here is added: the gateway's team-notification setting would put @here on every delivery, so each message
+goes out with Hermes's leading @nohere unless it starts with @here (news for the whole team) or @silent. People tagged
+with <@id> are still notified.
+A message that tags a person or @here must read at a glance (see readability()): otherwise nothing is sent
+and the reasons are printed, so the agent rewrites it."""
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+H = os.path.expanduser("~")
+HOME = f"{H}/.hermes"  # main profile: only it has Discord configured; the gateway delivers with its bot
+CALLER = os.path.basename(os.environ.get("HERMES_HOME", "").rstrip("/")) or "default"
+if CALLER == ".hermes":
+    CALLER = "default"
+HERMES = f"{H}/.local/bin/hermes"
+SPOOL = f"{H}/agents/delivery"
+MAX_FILES, MAX_MB = 10, 24
+DEDUP_SECONDS = 30 * 60
+
+
+HEAD_WORDS = 70
+# agent shorthand people stumble over; matched only above the Details line
+JARGON = re.compile(r"\b(hand-?offs?|qualif\w*|gate[sd]?|gating|acceptance criteri\w*|AC ?\d+|one-PR|fit check|"
+                    r"lanes?|custody|candidates?|intended[- ]target|provider[- ]side|readback|prerequisites?|"
+                    r"t_[0-9a-f]{8})\b", re.I)
+PERSON = re.compile(r"<@!?\d+>")
+BROADCAST = re.compile(r"@(here|everyone)\b|<@&\d+>")
+SHAPE = ("<Project> – <topic>\nAsk (@person): <one question they can answer in a sentence>  (or FYI: when they need "
+         "to do nothing)\nWhy: <one plain sentence>\nIf no answer by <date>: <what you will do>\nDetails: <links, numbers, IDs>")
+
+
+def readability(msg):
+    """Problems that make a message tagging people hard to take in at a glance; [] when fine or nobody is tagged."""
+    lines = msg.strip().splitlines()
+    # the owner's own words go out as written ("From <owner>: ..."; the name comes from HERMES_OWNER_NAME)
+    if not lines or re.match(r"\W*From (?:the owner|" + re.escape(os.environ.get("HERMES_OWNER_NAME", "the owner")) + r")\b",
+                             lines[0], re.I):
+        return []
+    head = []
+    for line in lines:
+        if re.match(r"\W*Details\b", line, re.I):
+            break
+        head.append(line)
+    tagging = [l for l in head if not re.match(r"\W*cc\b", l, re.I)]
+    people = {m for l in tagging for m in PERSON.findall(l)}
+    broadcast = any(BROADCAST.search(l) for l in tagging)
+    if not people and not broadcast:
+        return []
+    text = "\n".join(head)
+    plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)                 # [label](url) counts as its label
+    plain = re.sub(r"https?://\S+|<@[!&]?\d+>|@here|@everyone", " ", plain)
+    out, words = [], len(plain.split())
+    if words > HEAD_WORDS:
+        out.append(f"the part above the Details line is {words} words; keep it to {HEAD_WORDS} or fewer and move the "
+                   "rest (numbers, IDs, background) under a line that starts with 'Details'")
+    jargon = sorted({m.group(0).lower() for m in JARGON.finditer(plain)})
+    if jargon:
+        out.append("internal words a person may not know: " + ", ".join(jargon) + "; say it in everyday words")
+    ask = re.search(r"^\W*(Ask|FYI)\b", text, re.M | re.I)
+    if people and not ask:
+        out.append("a message that tags a person needs an 'Ask (@person): <one question>' line, or an 'FYI:' line "
+                   "when they need to do nothing")
+    if broadcast and (len(people) == 1 or (ask and ask.group(1).lower() == "ask")):
+        out.append("@here and @everyone are for news the whole team needs; for an ask, tag only the person who has to act")
+    return out
+
+
+def arg_list(name):
+    out, a = [], sys.argv[1:]
+    for i, x in enumerate(a):
+        if x == name and i + 1 < len(a):
+            out.append(a[i + 1])
+    return out
+
+
+def script_text(message_file, files):
+    """The cron script: print the message, then one MEDIA line per attachment."""
+    lines = ["#!/bin/sh", f"cat {shlex.quote(message_file)}", "echo"]
+    lines += [f"printf '%s\\n' {shlex.quote('MEDIA:' + f)}" for f in files]   # a file name must never run as a command
+    return "\n".join(lines) + "\n"
+
+
+def job_record(name):
+    try:
+        d = json.load(open(f"{HOME}/cron/jobs.json"))
+    except (OSError, ValueError):
+        return None
+    jobs = d["jobs"] if isinstance(d, dict) else d
+    return next((j for j in jobs if j.get("name") == name), None)
+
+
+def fingerprint(to, msg, files):
+    h = hashlib.sha256(f"{to}\0{msg.strip()}".encode())
+    for f in files:
+        with open(f, "rb") as fh:
+            h.update(b"\0" + hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
+def earlier_send(fp, now):
+    """Spool id of a send of the same fingerprint in the last DEDUP_SECONDS that is still queued or was delivered."""
+    try:
+        d = json.load(open(f"{HOME}/cron/jobs.json"))
+        jobs = d["jobs"] if isinstance(d, dict) else d
+    except (OSError, ValueError, KeyError, TypeError):
+        jobs = []
+    for sid in sorted(os.listdir(SPOOL), reverse=True) if os.path.isdir(SPOOL) else []:
+        p = os.path.join(SPOOL, sid)
+        try:
+            if now - os.path.getmtime(p) > DEDUP_SECONDS or open(os.path.join(p, "fingerprint")).read().strip() != fp:
+                continue
+        except OSError:
+            continue
+        j = next((j for j in jobs if str(j.get("name") or "").startswith(f"delivery {sid} ")), None)
+        if j is None:  # the waiting sender removes the job; it keeps the script only when delivery failed
+            if not os.path.exists(f"{HOME}/scripts/delivery-{sid}.sh"):
+                return sid
+            continue
+        if not j.get("last_run_at") or (j.get("last_status") in ("ok", "success") and not j.get("last_delivery_error")):
+            return sid
+    return None
+
+
+def known_targets():
+    """Channel and thread IDs this gateway already knows on Discord (directory, conversations, Kanban notifies)."""
+    import glob, sqlite3
+    ids = set()
+    try:
+        with open(f"{HOME}/channel_directory.json", encoding="utf-8") as directory_file:
+            d = json.load(directory_file)
+        ids |= {str(e.get("id")) for e in (d.get("platforms") or {}).get("discord") or []}
+    except (OSError, ValueError, AttributeError):
+        pass
+    for db in [f"{HOME}/state.db"] + glob.glob(f"{HOME}/profiles/*/state.db"):
+        try:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+            for chat, thread in c.execute("select chat_id, thread_id from sessions where source = 'discord'"):
+                ids |= {str(x) for x in (chat, thread) if x}
+        except sqlite3.Error:
+            pass
+    try:
+        c = sqlite3.connect(f"file:{HOME}/kanban.db?mode=ro", uri=True, timeout=10)
+        for chat, thread in c.execute("select chat_id, thread_id from kanban_notify_subs where platform = 'discord'"):
+            ids |= {str(x) for x in (chat, thread) if x}
+    except sqlite3.Error:
+        pass
+    # Dormant role threads may have no conversation or directory entry yet.
+    # Trust only an explicit enabled shared-bot Discord thread route whose
+    # parent channel is already known above. Never admit a guild/user ID or
+    # an arbitrary destination from config, and never read profile SOUL files.
+    try:
+        import yaml
+    except ImportError:
+        return ids
+    try:
+        with open(f"{HOME}/config.yaml", encoding="utf-8") as config_file:
+            config = yaml.safe_load(config_file)
+        gateway = config.get("gateway", {}) if isinstance(config, dict) else {}
+        routes = gateway.get("profile_routes", []) if isinstance(gateway, dict) else []
+        parents = ids.copy()
+        for route in routes if isinstance(routes, list) else []:
+            if not isinstance(route, dict) or route.get("platform") != "discord":
+                continue
+            if route.get("enabled", True) is not True or not route.get("profile"):
+                continue
+            if route.get("bot_profile") not in (None, "", "default"):
+                continue
+            parent, thread = route.get("chat_id"), route.get("thread_id")
+            if type(parent) not in (str, int) or type(thread) not in (str, int):
+                continue
+            parent, thread = str(parent), str(thread)
+            if parent in parents and thread.isascii() and thread.isdigit():
+                ids.add(thread)
+    except (OSError, ValueError, yaml.YAMLError):
+        pass  # Missing/broken configuration must not broaden target discovery.
+    return ids
+
+
+def stale_deliveries(jobs, now):
+    """Delivery one-shots that ran over a day ago: a --no-wait send (or a timed-out wait) never removes its job."""
+    out = []
+    for j in jobs:
+        if not str(j.get("name") or "").startswith("delivery ") or not j.get("last_run_at"):
+            continue
+        try:
+            ran = dt.datetime.fromisoformat(str(j["last_run_at"])).timestamp()
+        except ValueError:
+            continue
+        if now - ran > 86400:
+            out.append(j)
+    return out
+
+
+def cleanup_old():
+    cutoff = time.time() - 14 * 86400
+    for d in os.listdir(SPOOL) if os.path.isdir(SPOOL) else []:
+        p = os.path.join(SPOOL, d)
+        if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+            shutil.rmtree(p, ignore_errors=True)
+    try:
+        d = json.load(open(f"{HOME}/cron/jobs.json"))
+    except (OSError, ValueError):
+        return
+    env = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "HERMES_PROFILE")}
+    for j in stale_deliveries(d["jobs"] if isinstance(d, dict) else d, time.time()):
+        r = subprocess.run([HERMES, "cron", "remove", j["id"]], capture_output=True, timeout=60,
+                           stdin=subprocess.DEVNULL, env=env)
+        script = f"{HOME}/scripts/delivery-{str(j['name']).split()[1]}.sh"
+        if r.returncode == 0 and os.path.exists(script):
+            os.remove(script)
+
+
+def no_auto_here(msg):
+    """The text as delivered: Hermes's leading @nohere, so the team-notification setting adds no @here, unless the
+    message itself opens with @here, @silent or @nohere."""
+    return msg if re.match(r"\s*@(here|silent|nohere)\b", msg) else "@nohere\n" + msg
+
+
+def main():
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print(__doc__)
+        return
+    to = (arg_list("--to") or [""])[0].strip()
+    if not to.isdigit():
+        sys.exit("discord-send: --to must be a Discord channel or thread ID (digits)")
+    parts = arg_list("--message")
+    if not parts:
+        parts = [sys.stdin.read() if not sys.stdin.isatty() else ""]
+    files = arg_list("--file")
+    if len(parts) > 1 and "--no-wait" in sys.argv:
+        sys.exit("discord-send: several --message parts are sent in order, so --no-wait can't be used with them")
+    if not any(p.strip() for p in parts) and not files:
+        sys.exit("discord-send: nothing to send")
+    for i, part in enumerate(parts, 1):
+        problems = readability(part)
+        if problems:
+            sys.exit(f"discord-send: not sent{f' (part {i})' if len(parts) > 1 else ''}. People read this between other "
+                     "work and must get it at a glance:\n- " + "\n- ".join(problems)
+                     + "\nRewrite it in this shape and send again:\n" + SHAPE)
+    if to not in known_targets():
+        sys.exit(f"discord-send: {to} is not a channel or thread this gateway knows (directory, conversations, "
+                 "Kanban notifications); post there once from Discord or ask the admin")
+    if len(files) > MAX_FILES:
+        sys.exit(f"discord-send: at most {MAX_FILES} files")
+    for f in files:
+        if not os.path.isfile(f):
+            sys.exit(f"discord-send: not a file: {f}")
+        if os.path.getsize(f) > MAX_MB * 1024 * 1024:
+            sys.exit(f"discord-send: {f} is over {MAX_MB} MB (Discord's upload limit); send a smaller file or a link")
+    cleanup_old()
+    for i, part in enumerate(parts):
+        code = send_one(to, part, files if i == 0 else [], len(parts) > 1 and f"{i + 1}/{len(parts)}")
+        if code:
+            if len(parts) > 1:
+                print(json.dumps({"stopped": f"part {i + 1} of {len(parts)} was not confirmed; later parts not sent"}))
+            sys.exit(code)
+
+
+def send_one(to, msg, files, label=None):
+    """Queue one delivery and wait for it; 0 when the gateway confirms it (or it went out in the last 30 minutes)."""
+    fp = fingerprint(to, msg, files)
+    prev = None if "--resend" in sys.argv else earlier_send(fp, time.time())
+    if prev:
+        print(json.dumps({"delivered": "earlier", "duplicate_of": prev, "to": to, "part": label or None,
+                          "note": "the same message and files went to this target in the last 30 minutes (queued or "
+                                  "delivered); not sent again. Use --resend to send it anyway."}))
+        return 0
+    jid = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    spool = os.path.join(SPOOL, jid)
+    os.makedirs(spool, mode=0o700)
+    open(os.path.join(spool, "fingerprint"), "w").write(fp)
+    copies = []
+    for f in files:
+        dst = os.path.join(spool, os.path.basename(f))
+        shutil.copy2(f, dst)
+        copies.append(dst)
+    with_pdf, pdf_failed = [], []
+    for c in copies:
+        if c.lower().endswith((".md", ".markdown")):
+            r = subprocess.run([f"{H}/.local/bin/md-pdf", c], capture_output=True, text=True, timeout=150,
+                               stdin=subprocess.DEVNULL)
+            pdf = os.path.splitext(c)[0] + ".pdf"
+            if r.returncode == 0 and os.path.isfile(pdf):
+                with_pdf.append(pdf)  # the readable PDF replaces the Markdown source
+                continue
+            pdf_failed.append(os.path.basename(c))
+        with_pdf.append(c)
+    copies = with_pdf
+    if pdf_failed:
+        msg = msg.rstrip() + f"\n\n(PDF copy could not be made for: {', '.join(pdf_failed)})"
+    mfile = os.path.join(spool, "message.txt")
+    open(mfile, "w", encoding="utf-8").write(no_auto_here(msg.replace("MEDIA:", "MEDIA\u200b:")))   # quoted text can't attach a file; --file does
+    os.makedirs(f"{HOME}/scripts", exist_ok=True)
+    script = f"delivery-{jid}.sh"
+    open(f"{HOME}/scripts/{script}", "w").write(script_text(mfile, copies))
+    os.chmod(f"{HOME}/scripts/{script}", 0o755)
+    name = f"delivery {jid} from {CALLER}"
+    when = (dt.datetime.now().astimezone() + dt.timedelta(seconds=45)).isoformat(timespec="seconds")
+    env = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "HERMES_PROFILE")}
+    r = subprocess.run([HERMES, "cron", "create", when, "--name", name, "--script", script, "--no-agent",
+                        "--deliver", f"discord:{to}", "--failure-deliver", "local"],
+                       capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env)
+    if r.returncode:
+        sys.exit(f"discord-send: could not queue the delivery: {(r.stderr or r.stdout).strip()[-300:]}")
+    if "--no-wait" in sys.argv:
+        print(json.dumps({"queued": True, "job": name, "to": to, "files": len(copies)}))
+        return 0
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        time.sleep(10)
+        j = job_record(name)
+        if j and j.get("last_run_at"):
+            ok = j.get("last_status") in ("ok", "success") and not j.get("last_delivery_error")
+            out = {"delivered": ok, "to": to, "files": len(copies), "job": name, "part": label or None,
+                   "status": j.get("last_status"), "error": (j.get("last_delivery_error") or j.get("last_error") or "")[:300]}
+            print(json.dumps(out))
+            subprocess.run([HERMES, "cron", "remove", j["id"]], capture_output=True, timeout=60,
+                           stdin=subprocess.DEVNULL, env=env)  # one-shot: keep the job list clean
+            if ok:
+                os.remove(f"{HOME}/scripts/{script}")
+            return 0 if ok else 1
+    print(json.dumps({"delivered": None, "to": to, "job": name, "error": "no result within 4 minutes; check `hermes cron list`"}))
+    return 2
+
+
+def selftest():
+    assert no_auto_here("FYI <@1>: done") == "@nohere\nFYI <@1>: done"       # tags still notify; no @here added
+    assert no_auto_here("@here news") == "@here news" and no_auto_here(" @silent x") == " @silent x"
+    assert no_auto_here("@hereby") == "@nohere\n@hereby"
+    now = dt.datetime(2026, 11, 13, 12, tzinfo=dt.timezone.utc).timestamp()
+    jobs = [{"name": "delivery 20261111-0101-aa from x", "last_run_at": "2026-11-11T01:02:00+00:00"},
+            {"name": "delivery 20261113-1100-bb from x", "last_run_at": "2026-11-13T11:00:00+00:00"},
+            {"name": "delivery 20261113-1159-cc from x"}, {"name": "quota guard", "last_run_at": "2026-11-01T00:00:00+00:00"}]
+    assert [j["name"] for j in stale_deliveries(jobs, now)] == ["delivery 20261111-0101-aa from x"]
+    t = script_text("/x/message.txt", ["/x/a.md", "/x/b.png"])
+    assert t.splitlines() == ["#!/bin/sh", "cat /x/message.txt", "echo", "printf '%s\\n' MEDIA:/x/a.md", "printf '%s\\n' MEDIA:/x/b.png"], t
+    odd = "/x/a'; echo RAN; '$(echo RAN).pdf"
+    assert subprocess.run(["sh", "-c", script_text(os.devnull, [odd])], capture_output=True, text=True).stdout == f"\nMEDIA:{odd}\n"
+    global SPOOL, HOME
+    import tempfile
+    saved, tmp = (SPOOL, HOME), tempfile.mkdtemp()
+    try:
+        SPOOL, HOME = f"{tmp}/spool", f"{tmp}/hermes"
+        os.makedirs(f"{HOME}/cron"), os.makedirs(f"{HOME}/scripts")
+        fp = fingerprint("1", "hi\n", [])
+        assert fp == fingerprint("1", "hi", []) and fp != fingerprint("2", "hi", [])
+        jobs = []
+
+        def spool(sid, job=None, script=False):
+            os.makedirs(f"{SPOOL}/{sid}")
+            open(f"{SPOOL}/{sid}/fingerprint", "w").write(fp)
+            if job is not None:
+                jobs.append(dict(job, name=f"delivery {sid} from x"))
+            if script:
+                open(f"{HOME}/scripts/delivery-{sid}.sh", "w").write("")
+            json.dump({"jobs": jobs}, open(f"{HOME}/cron/jobs.json", "w"))
+        spool("a1", script=True)                                     # failed: job removed, script kept
+        assert earlier_send(fp, time.time()) is None
+        spool("a2", {"last_run_at": "x", "last_status": "error"}, script=True)  # failed, job kept
+        assert earlier_send(fp, time.time()) is None
+        spool("a3", {})                                              # queued, not run yet
+        assert earlier_send(fp, time.time()) == "a3"
+        assert earlier_send(fingerprint("1", "other", []), time.time()) is None
+        assert earlier_send(fp, time.time() + DEDUP_SECONDS + 60) is None   # older than the window
+        shutil.rmtree(f"{SPOOL}/a3")
+        spool("a4")                                                  # delivered: job and script removed
+        assert earlier_send(fp, time.time()) == "a4"
+    finally:
+        (SPOOL, HOME), _ = saved, shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+
+
+if __name__ == "__main__":
+    selftest() if "--selftest" in sys.argv else main()

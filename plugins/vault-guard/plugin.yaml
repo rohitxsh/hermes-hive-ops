@@ -1,0 +1,9 @@
+name: vault-guard
+version: 1.0.0
+description: "the team's Bitwarden vault for the agents via Hermes's browser_vault: unlocks from sealed credentials and asks the channel for permission before every login fill."
+author: hermes-hive-ops
+kind: standalone
+requires_hermes: ">=0.23.0"
+provides_tools:
+  - browser_vault
+provides_hooks: []

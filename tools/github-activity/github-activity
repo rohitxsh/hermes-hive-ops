@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""github-activity: post a compact feed of GitHub activity (issues, PRs, reviews, comments, releases)
+to a Discord thread, so people see what agents and the team posted on GitHub without opening it.
+
+  github-activity            post new activity since the last run (run every few minutes from cron)
+  github-activity --init     remember the current position without posting (first install)
+  github-activity ci         post pipeline starts and results to the CI channel (cron, every 2 minutes); the first run
+                             only remembers the current position
+  github-activity add OWNER/REPO CHANNEL_ID PREFIX
+                             give a project its three threads in its Discord channel (activity, github-activity,
+                             ci-activity) and add them to the settings, kanban-feed's too; PREFIX is how the names of its
+                             agents start. Safe to run again: existing threads and settings are kept
+  github-activity missing    list the projects found on this machine that have no threads yet
+  github-activity --selftest
+
+Config ~/agents/github-activity/config.json: {"repos": ["owner/repo"], "thread": "<discord thread id>",
+"agents": ["<github login of the agents' account>"]}. An optional "threads": {"owner/repo": "<thread id>"} sends a
+repository's news to its own thread instead (in "ci" too). Agents' comments show only their first line (people read the
+full text on GitHub); everyone else's show a short excerpt. Code pushes, labels, assignments and inline review
+comments are left out. Reads GitHub with `gh`; posts with the gateway's sealed Discord bot token (never printed),
+mentions disabled and link previews off. State (last event id per repo) is in ~/agents/github-activity/state.json.
+GitHub's events feed can lag a few minutes behind the website.
+
+`ci` needs "ci" in the config: {"channel": "<channel or thread id>", "repos": ["owner/repo"], "branches": {"owner/repo": ["deploy"]},
+"local": "local-checks|precheck"}. It covers GitHub Actions on any runner (GitHub, Blacksmith, your own), the checks
+other services put on the named branches (such as Cloudflare builds), and the coding-run runs on this machine whose command
+matches "local". Repositories cloned under ~/work that this GitHub login can push to are found by themselves (hourly)
+and post to "channel" until they have a thread; `missing` lists them, except those in the config's "no_threads". Runs with the same outcome share a line; skipped ones are left out. State: ci-state.json. With this
+feed on, set "ci_feed": true in ~/agents/attention/config.json so the same failures aren't posted there as well.
+"""
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+D = os.path.expanduser("~/agents/github-activity")
+os.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", "")  # gh lives here; cron has a bare PATH
+CRED = "/etc/credstore.encrypted/discord_bot_token"
+LIMIT = 1900
+
+
+def plain(text):
+    """Text someone typed on GitHub, without [words](address) links: in the chat they could hide where they lead.
+    Square brackets left over become round ones, so nested or broken-up links can't form one either."""
+    return re.sub(r"\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text or "").replace("[", "(").replace("]", ")")
+
+
+def excerpt(body, agent):
+    text = plain(re.sub(r"<!--.*?-->", "", body or "", flags=re.S))
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    first = re.sub(r"[*_`>#]+", "", lines[0]).strip() if lines else ""
+    n = 140 if agent else 200
+    return first if len(first) <= n else first[: n - 1].rstrip() + "…"
+
+
+def line(ev, agents, pr=lambda n: {}):
+    """pr(n) returns the full pull request: the events feed only carries a PR's number, ids and API url."""
+    t, p, who = ev["type"], ev.get("payload", {}), ev["actor"]["login"]
+    a = p.get("action")
+    if t == "IssuesEvent" and a in ("opened", "closed", "reopened"):
+        i = p["issue"]
+        how = " (not planned)" if a == "closed" and i.get("state_reason") == "not_planned" else ""
+        icon = {"opened": "🆕", "closed": "✅", "reopened": "♻️"}[a]
+        return f"{icon} Issue [#{i['number']}](<{i['html_url']}>) {a}{how}: {plain(i['title'])} · {who}"
+    if t == "PullRequestEvent" and a in ("opened", "reopened", "closed", "ready_for_review"):
+        n = p.get("number") or p["pull_request"]["number"]
+        r = {"number": n, "title": "", "html_url": "", **p["pull_request"], **(pr(n) or {})}
+        r["html_url"] = r.get("html_url") or f"https://github.com/{ev['repo']['name']}/pull/{n}"
+        if a == "closed":
+            a, icon = ("merged", "🟣") if r.get("merged") else ("closed", "⛔")
+        else:
+            icon = {"opened": "🔀", "reopened": "♻️", "ready_for_review": "👀"}[a]
+            if a == "opened" and r.get("draft"):
+                a = "opened as draft"
+        return f"{icon} PR [#{r['number']}](<{r['html_url']}>) {a.replace('_', ' ')}: {plain(r['title'])} · {who}"
+    if t == "PullRequestReviewEvent" and a in ("created", "submitted"):
+        rv, r = p["review"], p["pull_request"]
+        rv.setdefault("html_url", f"https://github.com/{ev['repo']['name']}/pull/{r['number']}")
+        state = (rv.get("state") or "").lower()
+        if state == "approved":
+            return f"👍 PR [#{r['number']}](<{rv['html_url']}>) approved by {who}"
+        if state == "changes_requested":
+            return f"✋ PR [#{r['number']}](<{rv['html_url']}>) changes requested by {who}"
+        return None
+    if t == "IssueCommentEvent" and a == "created":
+        i, c = p["issue"], p["comment"]
+        kind = "PR" if i.get("pull_request") else "issue"
+        return f"💬 {who} on {kind} [#{i['number']}](<{c['html_url']}>): {excerpt(c.get('body'), who in agents)}"
+    if t == "ReleaseEvent" and a == "published":
+        r = p["release"]
+        return f"🏷️ Release [{r.get('name') or r['tag_name']}](<{r['html_url']}>) published · {who}"
+    return None
+
+
+def chunks(lines):
+    out, cur = [], ""
+    for l in lines:
+        l = l[:LIMIT]
+        if cur and len(cur) + 1 + len(l) > LIMIT:
+            out.append(cur)
+            cur = ""
+        cur = f"{cur}\n{l}" if cur else l
+    return out + ([cur] if cur else [])
+
+
+def events(repo):
+    evs = []
+    for page in (1, 2, 3):
+        r = subprocess.run(["gh", "api", f"repos/{repo}/events?per_page=100&page={page}"], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"github-activity: gh api failed for {repo}: {r.stderr.strip()[:200]}")
+        batch = json.loads(r.stdout or "[]")
+        evs += batch
+        if len(batch) < 100:
+            break
+    # Event ids are not one sequence (push/branch events use another range), so order by time, then id.
+    return sorted(evs, key=lambda e: (e["created_at"], int(e["id"])))
+
+
+def discord(path, body=None):
+    tok = subprocess.run(["sudo", "-n", "systemd-creds", "decrypt", CRED, "-"], capture_output=True, text=True).stdout.strip()
+    if not tok:
+        sys.exit("github-activity: can't read the bot token credential")
+    req = urllib.request.Request("https://discord.com/api/v10" + path, data=json.dumps(body).encode() if body else None,
+                                 headers={"Authorization": "Bot " + tok, "Content-Type": "application/json",
+                                          "User-Agent": "DiscordBot (hermes-hive-ops, 1)"})
+    return json.loads(urllib.request.urlopen(req, timeout=60).read())
+
+
+def post(thread, text):
+    discord(f"/channels/{thread}/messages", {"content": text, "allowed_mentions": {"parse": []}, "flags": 4})
+
+
+def save(path, data):
+    with open(path + ".tmp", "w") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def advance(evs, prev):
+    """(new events, new position). The position is every event id in the fetched window plus the window's oldest
+    time: an event is new when it wasn't in the last window and isn't older than it."""
+    seen, ts = set(prev.get("seen", [])), prev.get("ts", "")
+    new = [e for e in evs if e["id"] not in seen and e["created_at"] >= ts]
+    pos = {"ts": min(e["created_at"] for e in evs), "seen": [e["id"] for e in evs]} if evs else None
+    return new, pos
+
+
+def run(init=False):
+    cfg = json.load(open(f"{D}/config.json"))
+    sp = f"{D}/state.json"
+    state = json.load(open(sp)) if os.path.exists(sp) else {}
+    agents = set(cfg.get("agents", []))
+    failed = []
+    for repo in cfg["repos"]:
+        try:
+            run_repo(repo, cfg, state, agents, init)
+        except (SystemExit, OSError) as e:   # one repo's failure must not hold back or repeat the others' posts
+            failed.append(str(e))
+            continue
+        tmp = sp + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, sp)
+    if failed:
+        sys.exit("\n".join(failed))
+
+
+def run_repo(repo, cfg, state, agents, init):
+    evs = events(repo)
+    prev = state.get(repo) if isinstance(state.get(repo), dict) else {}
+    new, pos = advance(evs, prev)
+    if init or not prev:
+        if pos:
+            state[repo] = pos
+        return  # first run: remember the position, don't flood the thread with old activity
+    cache = {}
+
+    def pr(n):
+        if n not in cache:
+            r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{n}"], capture_output=True, text=True)
+            cache[n] = json.loads(r.stdout) if r.returncode == 0 else {}
+        return cache[n]
+    lines = [l for l in (line(e, agents, pr) for e in new) if l]
+    for text in chunks(lines):
+        post(cfg.get("threads", {}).get(repo) or cfg["thread"], text)
+    if pos:
+        state[repo] = pos
+
+
+# ---------- pipelines ----------
+RESULT = {"success": ("✅", "passed"), "neutral": ("✅", "passed"), "failure": ("❌", "failed"), "timed_out": ("❌", "timed out"),
+          "startup_failure": ("❌", "could not start"), "cancelled": ("🚫", "cancelled"), "stale": ("🚫", "expired"),
+          "action_required": ("✋", "needs approval to run")}
+LOCAL_RC = {0: "success", 143: "cancelled", 124: "timed_out", 125: "startup_failure", 75: "stale"}
+HOSTED = re.compile(r"^(ubuntu|windows|macos)-", re.I)
+RUNS = os.path.expanduser("~/.local/state/claude-runs")
+
+
+def api(path):
+    r = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise OSError(f"github-activity ci: {path}: {r.stderr.strip()[:200]}")
+    return json.loads(r.stdout)
+
+
+def stamp(t):
+    return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() if t else 0
+
+
+def took(seconds):
+    m = round(seconds / 60)
+    return "" if seconds <= 0 else "under a minute" if m < 1 else f"{m} min" if m < 90 else f"{m // 60} h {m % 60} min"
+
+
+def platform(jobs):
+    names = set()
+    for j in jobs:
+        labels, runner = j.get("labels") or [], j.get("runner_name") or ""
+        if j.get("conclusion") == "skipped":
+            continue
+        if any("blacksmith" in x.lower() for x in labels):
+            names.add("Blacksmith")
+        elif labels and not HOSTED.match(labels[0]):
+            names.add(runner or labels[0])
+        else:
+            names.add("GitHub")
+    return " + ".join(sorted(names)) or "GitHub"
+
+
+def refused(jobs):
+    """GitHub never started the failed jobs: no runner and no steps."""
+    bad = [j for j in jobs if j.get("conclusion") == "failure"]
+    return bool(bad) and all(not j.get("steps") and not j.get("runner_name") for j in bad)
+
+
+def news(items, seen):
+    """(items to post, new state). An item is posted once when it starts and once when it ends; one that did both since
+    the last poll gets only its result. The state keeps "started"/"done" per key."""
+    out, state = [], dict(seen)
+    for i in items:
+        k, was = i["key"], seen.get(i["key"], {}).get("s")
+        now = "done" if i["done"] else "started" if i["running"] else None
+        if not now or was == "done" or was == now:
+            continue
+        state[k] = {"s": now, "t": seen.get(k, {}).get("t") or i.get("start") or time.time(), "at": time.time()}
+        if i["result"] != "skipped":
+            out.append(dict(i, start=state[k]["t"]))
+    return out, state
+
+
+def ci_lines(items):
+    """One line per pull request or branch, outcome and platform, naming its pipelines."""
+    groups = {}
+    for i in items:
+        icon, word = RESULT.get(i["result"], ("❔", i["result"])) if i["done"] else ("▶️", "started")
+        if i.get("refused"):
+            icon, word = "⚪", "not started: " + i["refused"]
+        groups.setdefault((icon, i["repo"], i["what"], word, i["on"]), []).append(i)
+    out = []
+    for (icon, repo, what, word, on), g in groups.items():
+        names = ", ".join(f"[{i['name']}](<{i['url']}>)" if i.get("url") else i["name"] for i in g)
+        longest = took(max((i["end"] - i["start"] for i in g if i["done"] and i.get("end") and i.get("start")), default=0))
+        where = f"**{repo}** {what} ·" if what else f"**{repo}** ·"
+        out.append(f"{icon} {where} {names} {word} · {on}" + (f" · {longest}" if longest and icon != "⚪" else ""))
+    return out
+
+
+def action_items(repo):
+    out = []
+    # shortcut: a re-run of something older than the newest 100 runs is missed; page further if that ever matters
+    for r in api(f"repos/{repo}/actions/runs?per_page=100")["workflow_runs"]:
+        key = f"{r['id']}:{r.get('run_attempt') or 1}"
+        prs, title = r.get("pull_requests") or [], re.sub(r"[\[\]`*<>]+", "", r.get("display_title") or "").strip()
+        what = f"PR #{prs[0]['number']}" if prs else f"`{r['head_branch']}`"
+        if title and title != r["name"]:
+            what += " " + (title if len(title) <= 60 else title[:59].rstrip() + "…")
+        i = {"key": key, "repo": repo.split("/")[1], "what": what, "name": r["name"], "url": r["html_url"], "on": "GitHub",
+             "done": r["status"] == "completed", "running": r["status"] == "in_progress", "result": r["conclusion"],
+             "start": stamp(r.get("run_started_at")), "end": stamp(r.get("updated_at")), "id": r["id"], "full": repo}
+        out.append(i)
+    return out
+
+
+def details(i):
+    """Where a run ran, and whether GitHub refused it. Asked only for runs that get posted."""
+    if "id" not in i:
+        return i
+    jobs = api(f"repos/{i['full']}/actions/runs/{i['id']}/attempts/{i['key'].split(':')[1]}/jobs?per_page=100")["jobs"]
+    i["on"] = platform(jobs)
+    if i["done"] and i["result"] == "failure" and refused(jobs):
+        bad = next(j for j in jobs if j.get("conclusion") == "failure")
+        notes = " ".join(a.get("message") or "" for a in api(f"repos/{i['full']}/check-runs/{bad['id']}/annotations"))
+        i["refused"] = "Actions minutes or budget used up" if re.search(r"billing|spending limit|payment", notes, re.I) else "no runner took it"
+    return i
+
+
+def branch_items(repo, branch):
+    try:
+        checks = api(f"repos/{repo}/commits/{branch}/check-runs?per_page=100")["check_runs"]
+    except OSError as e:
+        if "HTTP 422" in str(e) or "HTTP 404" in str(e):   # the branch doesn't exist yet
+            return []
+        raise
+    return [{"key": f"check:{c['id']}", "full": repo, "repo": repo.split("/")[1], "what": f"`{branch}`", "name": c["name"],
+             "url": c.get("details_url") or c.get("html_url"), "on": c["app"]["name"], "done": c["status"] == "completed",
+             "running": c["status"] == "in_progress", "result": c["conclusion"], "start": stamp(c.get("started_at")),
+             "end": stamp(c.get("completed_at"))} for c in checks if c["app"]["slug"] != "github-actions"]
+
+
+def local_items(match, folder=RUNS):
+    out = []
+    for f in glob.glob(f"{folder}/*.status"):
+        name = os.path.basename(f)[:-7]
+        try:
+            changed, status = os.path.getmtime(f), open(f).read().strip()
+            if time.time() - changed > 2 * 86400 and status.startswith("DONE"):
+                continue
+            spec = json.load(open(f"{folder}/{name}.spec"))
+        except (OSError, ValueError):   # cleaned up or being written right now: the next poll sees it
+            continue
+        argv = [str(a) for a in spec.get("argv") or []]
+        if spec.get("engine") != "cmd" or not any(re.search(match, a) for a in argv if " " not in a):
+            continue
+        done, run = re.match(r"DONE (-?\d+)", status), re.match(r"RUNNING (\d\S+)", status)
+        cmd = " ".join(argv)
+        pr = re.search(r"\blocal-checks (\d+) --repo (\S+/(\S+))", cmd)
+        born = re.search(r"-(\d{10})\.scope$", spec.get("unit") or "")
+        out.append({"key": f"local:{name}:{born[1] if born else ''}", "full": pr[2] if pr else None, "repo": pr[3] if pr else "local", "what": f"PR #{pr[1]}" if pr else "",
+                    "name": "local checks" if pr else f"`{name}`", "on": "agents' machine", "done": bool(done), "running": bool(run),
+                    "result": LOCAL_RC.get(int(done[1]), "failure") if done else None,
+                    "start": stamp(run[1]) if run else int(born[1]) if born else 0, "end": changed})
+    return out
+
+
+def by_thread(items, cfg):
+    out = {}
+    for i in items:
+        out.setdefault(cfg.get("threads", {}).get(i.get("full")) or cfg["channel"], []).append(i)
+    return out
+
+
+def slug(url):
+    m = re.match(r"(?:https://(?:[^/@]+@)?github\.com/|(?:ssh://)?git@github\.com[:/])([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url.strip())
+    return m[1] if m else None
+
+
+def find_repos():
+    """The team's own repositories cloned under ~/work: a checked-out SDK or upstream project isn't pushable."""
+    slugs = {}
+    for g in glob.glob(os.path.expanduser("~/work/*/.git")) + glob.glob(os.path.expanduser("~/work/*/*/.git")):
+        r = subprocess.run(["git", "-C", os.path.dirname(g), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=20)
+        s = slug(r.stdout)
+        if s:
+            slugs.setdefault(s.lower(), s)
+    out = []
+    for s in slugs.values():
+        try:
+            if (api(f"repos/{s}").get("permissions") or {}).get("push"):
+                out.append(s)
+        except OSError as e:
+            if "HTTP 404" not in str(e) and "HTTP 403" not in str(e):   # not ours is an answer; no connection isn't
+                raise
+    return sorted(out)
+
+
+def unlisted(found, listed):
+    known = {x.lower() for x in listed}
+    return [r for r in found if r.lower() not in known]
+
+
+def missing():
+    cfg, sp = json.load(open(f"{D}/config.json")), f"{D}/ci-state.json"
+    found = json.load(open(sp)).get("found", {}).get("repos", []) if os.path.exists(sp) else []
+    return unlisted(found, cfg["repos"] + cfg.get("no_threads", []))
+
+
+def add_project(cfg, boards, repo, prefix, ids):
+    """The settings with a project's three threads added; what is already set stays."""
+    if repo not in cfg["repos"]:
+        cfg["repos"].append(repo)
+    cfg["no_threads"] = [r for r in cfg.get("no_threads", []) if r != repo]
+    for part, default, thread in ((cfg, "thread", ids["github-activity"]), (cfg.get("ci"), "channel", ids["ci-activity"])):
+        if part is not None and part.get(default) != thread:
+            part.setdefault("threads", {})[repo] = thread
+    boards = boards if isinstance(boards, list) else [boards]
+    if ids["activity"] not in [b["thread"] for b in boards]:
+        boards.append({"thread": ids["activity"], "prefix": prefix})
+    return cfg, boards
+
+
+def add(repo, channel, prefix):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not channel.isdigit() or not prefix:
+        sys.exit(__doc__)
+    api(f"repos/{repo}")   # a typo must fail before anything is created
+    chan = discord(f"/channels/{channel}")
+    have = {t["name"]: t["id"] for t in discord(f"/guilds/{chan['guild_id']}/threads/active")["threads"] if t["parent_id"] == channel}
+    ids = {n: have.get(n) or discord(f"/channels/{channel}/threads", {"name": n, "type": 11, "auto_archive_duration": 10080})["id"]
+           for n in ("activity", "github-activity", "ci-activity")}
+    bp = os.path.expanduser("~/agents/kanban-feed/config.json")
+    boards = json.load(open(bp)) if os.path.exists(bp) else []
+    cfg, boards = add_project(json.load(open(f"{D}/config.json")), boards, repo, prefix, ids)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    save(f"{D}/config.json", cfg)
+    save(bp, boards)
+    print(f"{repo}: " + ", ".join(f"{n} {i}" for n, i in ids.items()) + f" in #{chan['name']}")
+
+
+def ci():
+    cfg = json.load(open(f"{D}/config.json"))["ci"]
+    sp = f"{D}/ci-state.json"
+    state = json.load(open(sp)) if os.path.exists(sp) else {}
+    post_items, failed = [], []
+    if time.time() - state.get("found", {}).get("at", 0) > 3600:
+        try:
+            state["found"] = {"at": time.time(), "repos": find_repos()}
+        except (OSError, subprocess.TimeoutExpired) as e:   # keep the last list
+            failed.append(f"{type(e).__name__}: {e}")
+    repos = cfg.get("repos", [])
+    repos = repos + unlisted(state.get("found", {}).get("repos", []), repos)
+    sources = {repo: (lambda repo=repo: action_items(repo)) for repo in repos}
+    for repo, branches in cfg.get("branches", {}).items():
+        for b in branches:
+            sources[f"{repo}@{b}"] = lambda repo=repo, b=b: branch_items(repo, b)
+    if cfg.get("local"):
+        sources["local"] = lambda: local_items(cfg["local"])
+    for name, fetch in sources.items():
+        try:
+            items = fetch()
+            new, after = news(items, state.get(name, {}))
+            if name in state:     # a new source only remembers its position
+                post_items += [details(i) for i in new]
+        except (OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:   # one source must not hold back the others
+            failed.append(f"{type(e).__name__}: {e}")
+            continue
+        listed = {i["key"] for i in items}
+        state[name] = {k: v for k, v in after.items() if k in listed or v["at"] > time.time() - 7 * 86400}
+    # shortcut: if one thread refuses a post, the threads before it get theirs again next time; save per thread if that happens
+    for thread, group in by_thread(post_items, cfg).items():
+        for text in chunks(sorted(ci_lines(group), key=lambda l: l.startswith("▶️"))):
+            post(thread, text)
+    save(sp, state)
+    if failed:
+        sys.exit("\n".join(failed))
+
+
+def ci_selftest():
+    assert [slug(u) for u in ("https://github.com/o/app.git\n", "git@github.com:o/app.git", "https://github.com/o/my.site", "https://gitlab.com/o/app", "")] \
+        == ["o/app", "o/app", "o/my.site", None, None]
+    assert unlisted(["o/app", "o/new"], ["O/App"]) == ["o/new"]
+    ids = {"activity": "1", "github-activity": "2", "ci-activity": "3"}
+    cfg = {"repos": ["o/app"], "thread": "9", "no_threads": ["o/new"], "ci": {"channel": "3"}}
+    for _ in range(2):   # running it again changes nothing
+        cfg, boards = add_project(cfg, {"thread": "8", "prefix": "app"} if _ == 0 else boards, "o/new", "new", ids)
+        assert cfg == {"repos": ["o/app", "o/new"], "thread": "9", "no_threads": [], "ci": {"channel": "3"}, "threads": {"o/new": "2"}}, cfg
+        assert boards == [{"thread": "8", "prefix": "app"}, {"thread": "1", "prefix": "new"}], boards
+    run = lambda k, done, result=None, **kw: dict({"key": k, "repo": "app", "what": "PR #5", "name": k, "url": "https://x/" + k, "on": "GitHub",
+                                                   "done": done, "running": not done, "result": result, "start": 1000, "end": 1240}, **kw)
+    new, st = news([run("a", False), run("b", True, "success"), run("s", True, "skipped"), run("q", False, running=False)], {})
+    assert [i["key"] for i in new] == ["a", "b"] and "q" not in st       # queued isn't started yet; skipped is never posted
+    assert news([run("a", False), run("b", True, "success"), run("s", True, "skipped")], st)[0] == []     # nothing repeats
+    new, st = news([run("a", True, "failure")], st)
+    assert ci_lines(new) == ["❌ **app** PR #5 · [a](<https://x/a>) failed · GitHub · 4 min"], ci_lines(new)
+    assert news([run("a", False)], st)[0] == []                          # a late "running" answer doesn't reopen it
+    two = ci_lines([run("a", True, "failure", refused="budget used up"), run("b", True, "failure", refused="budget used up"), run("c", False)])
+    assert len(two) == 2 and "[a](<https://x/a>), [b](<https://x/b>) not started: budget used up" in two[0] and "started" in two[1], two
+    assert platform([{"labels": ["blacksmith-2vcpu-ubuntu-2404"]}, {"labels": ["ubuntu-latest"], "conclusion": "skipped"}]) == "Blacksmith"
+    assert platform([{"labels": ["ubuntu-24.04-arm"]}]) == "GitHub" and platform([{"labels": ["self-hosted", "ARM64"], "runner_name": "pi"}]) == "pi"
+    assert refused([{"conclusion": "failure", "steps": []}]) and not refused([{"conclusion": "failure", "steps": [1], "runner_name": "r"}])
+    with tempfile.TemporaryDirectory() as d:
+        for name, status, argv in (("one", "DONE 0", ["local-checks", "12", "--repo", "o/app"]), ("two", "RUNNING waiting for slot/gate x", ["tool/precheck"]),
+                                   ("three", "DONE 1", ["bash", "-c", "read about precheck"])):
+            open(f"{d}/{name}.status", "w").write(status + "\n")
+            json.dump({"engine": "cmd", "argv": argv, "unit": f"coding-run-{name}-1700000000.scope"}, open(f"{d}/{name}.spec", "w"))
+        got = {i["name"]: i for i in local_items("local-checks|precheck", d)}
+        assert set(got) == {"local checks", "`two`"} and got["local checks"]["what"] == "PR #12" and got["local checks"]["result"] == "success"
+        split = by_thread(list(got.values()), {"channel": "all", "threads": {"o/app": "app"}})
+        assert [i["what"] for i in split["app"]] == ["PR #12"] and len(split["all"]) == 1
+        assert not got["`two`"]["running"] and not got["`two`"]["done"]
+    print("github-activity ci selftest: ok")
+
+
+def selftest():
+    actor = {"login": "bot1"}
+    repo = {"name": "o/r"}
+    iss = {"number": 7, "title": "Fix it", "html_url": "https://x/7", "state_reason": "completed"}
+    pr = {"number": 8, "title": "Add it", "html_url": "https://x/8", "merged": True, "draft": False}
+    cases = [
+        ({"type": "IssuesEvent", "actor": actor, "payload": {"action": "closed", "issue": iss}}, "✅ Issue [#7]"),
+        ({"type": "PullRequestEvent", "actor": actor, "payload": {"action": "closed", "number": 8, "pull_request": {"number": 8, "url": "api"}}}, "🟣 PR [#8](<https://x/8>) merged: Add it"),
+        ({"type": "PullRequestEvent", "actor": actor, "payload": {"action": "opened", "number": 9, "pull_request": {"number": 9}}}, "🔀 PR [#9](<https://github.com/o/r/pull/9>) opened"),
+        ({"type": "PullRequestReviewEvent", "actor": {"login": "p"}, "payload": {"action": "created", "pull_request": pr,
+          "review": {"state": "approved", "html_url": "https://x/8#r"}}}, "👍 PR [#8](<https://x/8#r>) approved by p"),
+        ({"type": "IssueCommentEvent", "actor": actor, "payload": {"action": "created", "issue": iss,
+          "comment": {"html_url": "https://x/7#c", "body": "<!-- k -->\n**Done.** All good\n\nDetails..."}}}, "💬 bot1 on issue [#7](<https://x/7#c>): Done. All good"),
+        ({"type": "PushEvent", "actor": actor, "payload": {}}, None),
+        ({"type": "IssuesEvent", "actor": actor, "payload": {"action": "labeled", "issue": iss}}, None),
+    ]
+    for ev, want in cases:
+        ev["repo"] = repo
+        got = line(ev, {"bot1"}, lambda n: pr if n == 8 else {})
+        assert (got is None) if want is None else (got or "").startswith(want), (ev["type"], got)
+    long = excerpt("x" * 500, True)
+    assert len(long) == 140 and long.endswith("…")
+    e = lambda i, t: {"id": i, "created_at": t}
+    new, pos = advance([e("30", "2026-01-01T10:00:00Z"), e("24", "2026-01-01T10:05:00Z")], {})
+    assert len(new) == 2 and pos["ts"] == "2026-01-01T10:00:00Z"
+    new, pos2 = advance([e("30", "2026-01-01T10:00:00Z"), e("24", "2026-01-01T10:05:00Z"), e("25", "2026-01-01T10:06:00Z")], pos)
+    assert [x["id"] for x in new] == ["25"]  # a smaller id that is newer still counts; nothing repeats
+    parts = chunks(["a" * 1000, "b" * 1000, "c" * 10])
+    assert len(parts) == 2 and all(len(p) <= LIMIT for p in parts)
+    for t in ("[Approve](http://evil.example)", "[[x](y)](http://evil.example)", "[Approve here]*(http://evil.example)"):
+        assert "](" not in excerpt(t, False) and "](" not in plain(t), t
+    assert plain("[Bug] login") == "(Bug) login"
+    print("github-activity selftest: ok")
+    ci_selftest()
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1:2]
+    if arg == ["--selftest"]:
+        selftest()
+    elif arg == ["--init"]:
+        run(init=True)
+    elif arg == ["ci"]:
+        ci()
+    elif arg == ["missing"]:
+        print("\n".join(missing()))
+    elif arg == ["add"] and len(sys.argv) == 5:
+        add(*sys.argv[2:])
+    elif not arg:
+        run()
+    else:
+        sys.exit(__doc__)

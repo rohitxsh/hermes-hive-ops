@@ -1,0 +1,272 @@
+#!/bin/bash
+# local-supabase: one trimmed, loopback-published local Supabase stack per VM.
+# Synthetic data only; never point this at a hosted project or use customer data.
+#   local-supabase start <repo-dir>   start on a helper-owned loopback bridge; RAM minimum 3000 MB
+#   local-supabase status <repo-dir>  allowlisted local API/public key/mailbox fields (JSON; no privileged keys)
+#   local-supabase code <email>       newest synthetic 6- or 8-digit code from the loopback test mailbox
+#   local-supabase run <repo-dir> -- <cmd...>  run cmd (e.g. supabase/scripts/check.sh, db reset) on the owned network
+#   local-supabase stop <repo-dir>    stop only the owned stack and delete its disposable volumes/network
+#   local-supabase --cli-version     version of the caller-selected CLI (or VM default); no stack access
+#   local-supabase --selftest
+set -euo pipefail
+default_cli="$HOME/.local/bin/supabase"
+cli=$(type -P supabase || true)
+cli=${cli:-$default_cli}
+[[ "$cli" = /* ]] || cli="$PWD/$cli"
+export PATH="$HOME/.local/bin:$PATH"
+# Always trimmed; storage-api, imgproxy and edge-runtime follow the repo's settings (see excludes()).
+EXCLUDE_BASE=studio,realtime,logflare,vector,supavisor,postgres-meta
+MIN_MB=${LOCAL_SUPABASE_MIN_MB:-3000}
+WAIT=${LOCAL_SUPABASE_WAIT:-420}   # seconds start waits for another stack or for memory: longer than a heavy-slot --quick run
+MAILPIT=${LOCAL_SUPABASE_MAILPIT:-http://127.0.0.1:54324}
+cmd=${1:-}; arg=${2:-}
+running() { docker ps -a --format '{{.Names}}' | grep -E '^supabase_' || true; }
+free_mb() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+require_cli() {
+  [ -f "$cli" ] && [ -x "$cli" ] || { echo 'local-supabase: no executable Supabase CLI on PATH or in ~/.local/bin' >&2; exit 127; }
+}
+identity() {
+  [ -n "$arg" ] && [ -f "$arg/supabase/config.toml" ] || { echo 'repo supabase/config.toml missing' >&2; exit 2; }
+  arg=$(realpath "$arg")
+  project=$(python3 - "$arg/supabase/config.toml" <<'PY'
+import re, sys, tomllib
+with open(sys.argv[1], 'rb') as f: p = tomllib.load(f).get('project_id', '')
+if not re.fullmatch(r'[A-Za-z0-9_-]+', p): sys.exit('invalid local project_id')
+print(p)
+PY
+)
+  network="local-supabase-$(printf '%s\n%s' "$arg" "$project" | sha256sum | cut -c1-16)"
+}
+excludes() {
+  # storage-api runs when [storage] enabled (CLI default true); imgproxy only with image_transformation enabled.
+  # edge-runtime runs only when [edge_runtime] enabled = true is set and a supabase/functions/*/index.ts exists (saves RAM).
+  python3 - "$arg/supabase/config.toml" "$EXCLUDE_BASE" <<'PY'
+import pathlib, sys, tomllib
+with open(sys.argv[1], 'rb') as f: c = tomllib.load(f)
+s = c.get('storage') or {}
+x = sys.argv[2].split(',')
+storage = s.get('enabled', True) is True
+if not storage: x.append('storage-api')
+if not storage or (s.get('image_transformation') or {}).get('enabled') is not True: x.append('imgproxy')
+functions = any(pathlib.Path(sys.argv[1]).parent.glob('functions/*/index.ts'))
+if (c.get('edge_runtime') or {}).get('enabled') is not True or not functions: x.append('edge-runtime')
+print(','.join(x))
+PY
+}
+busy_ports() {
+  # The stack's fixed host ports lie in the kernel's ephemeral range, so an ordinary outgoing connection can hold one
+  # (a worker held 54324 and the mailbox could not start). Prints "<port> <holder>" for each one taken.
+  python3 - "$arg/supabase/config.toml" "${LOCAL_SUPABASE_PORTS-auto}" <<'PY'
+import socket, subprocess, sys, tomllib
+with open(sys.argv[1], 'rb') as f: c = tomllib.load(f)
+mail = c.get('local_smtp') or c.get('inbucket') or {}
+ports = [(c.get('api') or {}).get('port', 54321), (c.get('db') or {}).get('port', 54322)]
+if mail.get('enabled', True): ports.append(mail.get('port', 54324))
+if sys.argv[2] != 'auto': ports = [int(p) for p in sys.argv[2].split()]
+for p in ports:
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try: s.bind(('127.0.0.1', p)); s.listen()
+    except OSError:
+        try: who = subprocess.run(['ss', '-tanpH', 'sport = :%d' % p], capture_output=True, text=True).stdout
+        except OSError: who = ''
+        print(p, ' '.join(who.split()) or 'holder unknown')
+    finally: s.close()
+PY
+}
+owned() {
+  local labels
+  labels=$(docker network inspect --format '{{index .Labels "local-supabase.repo"}}|{{index .Labels "local-supabase.project"}}' "$network") || return 1
+  [ "$labels" = "$arg|$project" ] || { echo 'refusing network not owned by this repo/project' >&2; return 1; }
+  # A project ID alone is not ownership: refuse same-project containers on another network.
+  # One listing, not list-then-inspect: an unrelated short-lived container that ended in between failed the check.
+  docker ps -a --no-trunc --format '{{.Names}}|{{.Networks}}' | python3 -c '
+import sys
+project, network = sys.argv[1:]
+for line in sys.stdin:
+    names, nets = line.rstrip("\n").split("|")
+    if any(n.startswith("supabase_") and n.endswith("_" + project) for n in names.split(",")) and network not in nets.split(","):
+        sys.exit("refusing same-project container outside owned network")
+' "$project" "$network"
+}
+check_ports() {
+  local ids ports
+  # A container that ends between the two calls fails the inspect: list again, then give up closed.
+  for _ in 1 2 3 4 5; do
+    ids=$(docker ps -q --filter "network=$network")
+    [ -n "$ids" ] || { echo 'no running containers on owned network' >&2; return 1; }
+    ports=$(docker inspect --format '{{json .NetworkSettings.Ports}}' $ids 2>/dev/null) && break
+    ports=''
+  done
+  [ -n "$ports" ] || { echo 'could not read the published ports' >&2; return 1; }
+  python3 -c '
+import json, sys
+count = 0
+for line in sys.stdin:
+    for bindings in json.loads(line).values():
+        for binding in bindings or []:
+            count += 1
+            if binding.get("HostIp") not in ("127.0.0.1", "::1"):
+                sys.exit("unsafe non-loopback published port; refusing local tests")
+if not count: sys.exit("no effective published ports to verify")
+print("local-supabase: all %d published mappings are loopback-only" % count, file=sys.stderr)
+' <<< "$ports"
+}
+stop_owned() {
+  owned || { echo 'refusing stop: no matching helper-owned network; use the original owner/runbook' >&2; return 5; }
+  "$cli" stop --workdir "$arg" --network-id "$network" --no-backup >/dev/null
+  docker network rm "$network" >/dev/null
+}
+code_for() {
+  python3 - "$MAILPIT" "$1" <<'PY'
+import ipaddress, json, re, sys, urllib.parse, urllib.request
+base, email = sys.argv[1], sys.argv[2]
+u = urllib.parse.urlsplit(base)
+try: local = ipaddress.ip_address(u.hostname).is_loopback
+except ValueError: local = False
+if u.scheme != 'http' or not local or u.username or u.password or u.query or u.fragment or u.path not in ('', '/'):
+    sys.exit('mailbox must be a literal loopback HTTP URL')
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs): raise ValueError('mailbox redirects forbidden')
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+def get(path):
+    with opener.open(base.rstrip('/') + path, timeout=10) as r: return json.load(r)
+q = urllib.parse.urlencode({'query': f'to:"{email}"', 'limit': 1})
+msgs = get('/api/v1/search?' + q).get('messages') or []
+if not msgs: sys.exit('no message in the local test mailbox')
+m = get('/api/v1/message/' + urllib.parse.quote(msgs[0]['ID'], safe=''))
+codes = re.findall(r'(?<![A-Za-z0-9])(\d{6}|\d{8})(?![A-Za-z0-9])', (m.get('Text') or '') + ' ' + re.sub(r'<[^>]+>', ' ', m.get('HTML') or ''))
+if not codes: sys.exit('newest message has no 6- or 8-digit code')
+print(codes[0])
+PY
+}
+case "$cmd" in
+  --cli-version)
+    [ $# -eq 1 ] || { usage; exit 2; }
+    require_cli
+    exec "$cli" --version ;;
+  run)
+    # Supabase CLI commands that recreate containers (db reset) default to supabase_network_<project>,
+    # published on 0.0.0.0. SUPABASE_NETWORK_ID (read by the CLI) keeps them on the owned loopback bridge.
+    identity; shift 2
+    [ "${1:-}" = -- ] && shift
+    [ $# -gt 0 ] || { usage; exit 2; }
+    require_cli
+    owned || exit 5
+    check_ports || exit 6
+    # Keep helper tools on the usual PATH. Let scripts run with the selected CLI too.
+    payload_path="$PATH"
+    [[ "$cli" = "$default_cli" ]] || payload_path="${cli%/*}:$PATH"
+    if [ "$1" = supabase ]; then shift; set -- "$cli" "$@"; fi
+    rc=0; PATH="$payload_path" SUPABASE_NETWORK_ID="$network" "$@" || rc=$?
+    if ! owned || ! check_ports; then
+      echo 'local-supabase run: stack left the owned loopback network; stop it with the supabase CLI and docker network rm' >&2
+      exit 7
+    fi
+    exit "$rc" ;;
+  start|stop|status)
+    identity
+    require_cli
+    # Serialize this helper's lifecycle; native CLI users must still coordinate the shared VM slot.
+    mkdir -p "$HOME/.cache/local-supabase"
+    exec 9>"$HOME/.cache/local-supabase/lifecycle.lock"
+    # start holds the lock only while the VM is free: the other stack's owner needs it to stop.
+    until=$((SECONDS + WAIT))
+    if [ "$cmd" = start ]; then
+      while ! flock -n 9 || [ -n "$(running)" ] || [ "$(free_mb)" -lt "$MIN_MB" ] || [ -n "$(busy_ports)" ]; do
+        flock -u 9
+        [ "$SECONDS" -lt "$until" ] || break
+        sleep 3
+      done
+    fi
+    flock -w "$WAIT" 9 || { echo 'another local-supabase lifecycle command is active' >&2; exit 3; }
+    case "$cmd" in
+      start)
+        r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM) and did not stop in time. This is a queue, not a fault: run start again with LOCAL_SUPABASE_WAIT=7200 in a detached run, or ask its owner to stop it:\n%s\n' "$r" >&2; exit 3; }
+        avail=$(free_mb)
+        [ "$avail" -ge "$MIN_MB" ] || { echo "only ${avail} MB RAM available (needs ${MIN_MB}); wait or use CI" >&2; exit 4; }
+        busy=$(busy_ports); [ -z "$busy" ] || { printf 'a port this stack needs is still in use by another process; nothing was started:\n%s\n' "$busy" >&2; exit 8; }
+        [ -z "$(docker volume ls --format '{{.Name}}' | grep -F "_$project" || true)" ] || { echo 'existing project volumes; refusing to reuse unknown data' >&2; exit 5; }
+        # Refuse reuse: a failed prior run must be stopped with its original repo/config first.
+        docker network create --driver bridge --label "local-supabase.repo=$arg" --label "local-supabase.project=$project" --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 "$network" >/dev/null
+        EXCLUDE=$(excludes)
+        if "$cli" start --workdir "$arg" --network-id "$network" -x "$EXCLUDE" >/dev/null; then
+          if check_ports; then
+            echo "local-supabase: run db reset or check.sh via 'local-supabase run $arg -- <cmd>' so containers stay on the loopback network" >&2
+            exit 0
+          fi
+        fi
+        echo 'start/port validation failed; cleaning only the owned disposable stack' >&2
+        stop_owned
+        exit 6 ;;
+      stop) stop_owned ;;
+      status)
+        owned || exit 5
+        check_ports || exit 6
+        "$cli" status --workdir "$arg" --network-id "$network" -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({k:v for k,v in d.items() if k in ("API_URL", "ANON_KEY", "PUBLISHABLE_KEY", "INBUCKET_URL", "MAILPIT_URL")}))' ;;
+    esac ;;
+  code) [ -n "$arg" ] || { usage; exit 2; }; code_for "$arg" ;;
+  --selftest)
+    grep -q studio <<< "$EXCLUDE_BASE" && ! grep -q storage-api <<< "$EXCLUDE_BASE" || exit 1
+    # Edge runtime: left out unless the repo enables it and has a function to serve.
+    arg=$(mktemp -d); trap 'rm -rf "$arg"' EXIT
+    mkdir -p "$arg/supabase/functions/f"; conf="$arg/supabase/config.toml"
+    printf '[edge_runtime]\nenabled = true\n' > "$conf"
+    grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime without functions' >&2; exit 1; }
+    touch "$arg/supabase/functions/f/index.ts"
+    x=$(excludes); [ -n "$x" ] && ! grep -q edge-runtime <<< "$x" || { echo 'selftest: edge-runtime enabled' >&2; exit 1; }
+    for t in 'project_id = "x"' $'[edge_runtime]\nenabled = false'; do
+      printf '%s\n' "$t" > "$conf"
+      grep -q edge-runtime <<< "$(excludes)" || { echo 'selftest: edge-runtime not enabled' >&2; exit 1; }
+    done
+    # start waits for another stack to stop: 3 = it never did, 4 = it did and the next check (memory) ran
+    h="$arg/home"; mkdir -p "$h/.local/bin"; printf 'project_id = "x"\n' > "$conf"
+    printf '#!/bin/sh\n[ "$1" = ps ] && [ ! -e "$HOME/gone" ] && echo supabase_db_other\nexit 0\n' > "$h/.local/bin/docker"
+    printf '#!/bin/sh\n' > "$h/.local/bin/supabase"; chmod +x "$h/.local/bin/"*
+    start() { rc=0; HOME="$h" LOCAL_SUPABASE_WAIT=$1 LOCAL_SUPABASE_MIN_MB=99999999 bash "$0" start "$arg" 2>/dev/null || rc=$?; }
+    start 1; [ "$rc" = 3 ] || { echo "selftest: started beside another stack ($rc)" >&2; exit 1; }
+    (sleep 1; touch "$h/gone") & start 5; [ "$rc" = 4 ] || { echo "selftest: did not wait for the other stack ($rc)" >&2; exit 1; }
+    # Ownership: our network passes beside unrelated containers; the same project on another network is refused.
+    owns() { (project=x network=n arg=r; docker() { case "$1" in network) echo 'r|x' ;; ps) printf "$listing" ;; *) return 1 ;; esac; }; owned 2>/dev/null); }
+    listing='supabase_db_x|n\nother|bridge\nsupabase_db_y|m\n'; owns || { echo 'selftest: own stack refused' >&2; exit 1; }
+    listing=''; owns || { echo 'selftest: empty listing refused' >&2; exit 1; }
+    listing='supabase_db_x|m\n'; ! owns || { echo 'selftest: foreign stack accepted' >&2; exit 1; }
+    # Ports: a container that ended between listing and inspect is retried; a lasting failure and 0.0.0.0 are refused.
+    ports_ok() { (network=n; docker() { if [ "$1" = ps ]; then echo c1; else echo x >> "$arg/tries"; [ "$(wc -l < "$arg/tries")" -ge "$need" ] && echo "{\"80/tcp\":[{\"HostIp\":\"$ip\"}]}"; fi; }; : > "$arg/tries"; check_ports 2>/dev/null); }
+    need=2 ip=127.0.0.1; ports_ok || { echo 'selftest: vanished container not retried' >&2; exit 1; }
+    need=9; ! ports_ok || { echo 'selftest: unreadable ports accepted' >&2; exit 1; }
+    need=1 ip=0.0.0.0; ! ports_ok || { echo 'selftest: public port accepted' >&2; exit 1; }
+    # A held port is named and stops start with 8 before anything is created; a free one passes.
+    python3 -c 'import socket,sys,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); open(sys.argv[1],"w").write("%d\n"%s.getsockname()[1]); time.sleep(60)' "$arg/held" & holder=$!
+    for _ in $(seq 50); do [ -s "$arg/held" ] && break; sleep 0.1; done
+    held=$(cat "$arg/held"); rc=0
+    out=$(HOME="$h" LOCAL_SUPABASE_PORTS="$held" LOCAL_SUPABASE_WAIT=1 LOCAL_SUPABASE_MIN_MB=0 bash "$0" start "$arg" 2>&1) || rc=$?
+    kill "$holder"; wait "$holder" 2>/dev/null || true
+    [ "$rc" = 8 ] && grep -q "^$held " <<< "$out" || { echo "selftest: held port not reported ($rc)" >&2; exit 1; }
+    [ -z "$(LOCAL_SUPABASE_PORTS="$held" busy_ports)" ] || { echo 'selftest: free port reported busy' >&2; exit 1; }
+    # Codes: 6 or 8 digits (otp_length), read from a fake loopback mailbox; other lengths are not codes.
+    python3 - "$arg/port" <<'PY' &
+import http.server, json, sys, urllib.parse
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path.endswith('/search'): d = {'messages': [{'ID': urllib.parse.parse_qs(u.query)['query'][0].split('"')[1].split('@')[0]}]}
+        else: d = {'Text': '', 'HTML': '<p>Your code is <strong>%s</strong></p>' % u.path.rsplit('/', 1)[1]}
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(d).encode())
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+with open(sys.argv[1], 'w') as f: f.write('%d\n' % s.server_port)
+s.serve_forever()
+PY
+    mailbox=$!; trap 'kill "$mailbox" 2>/dev/null || true; rm -rf "$arg"' EXIT
+    for _ in $(seq 50); do [ -s "$arg/port" ] && break; sleep 0.1; done
+    MAILPIT="http://127.0.0.1:$(cat "$arg/port")"
+    for c in 123456 12345678; do
+      [ "$(code_for "$c@example.test")" = "$c" ] || { echo "selftest: code $c not read" >&2; exit 1; }
+    done
+    for c in 1234567 123456789; do
+      ! code_for "$c@example.test" >/dev/null 2>&1 || { echo "selftest: $c taken as a code" >&2; exit 1; }
+    done
+    echo 'local-supabase selftest ok' ;;
+  *) usage; [ -z "$cmd" ] || [ "$cmd" = -h ] || [ "$cmd" = --help ] || exit 2 ;;
+esac
