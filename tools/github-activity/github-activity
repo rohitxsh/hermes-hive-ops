@@ -6,6 +6,11 @@ to a Discord thread, so people see what agents and the team posted on GitHub wit
   github-activity --init     remember the current position without posting (first install)
   github-activity ci         post pipeline starts and results to the CI channel (cron, every 2 minutes); the first run
                              only remembers the current position
+  github-activity add OWNER/REPO CHANNEL_ID PREFIX
+                             give a project its three threads in its Discord channel (activity, github-activity,
+                             ci-activity) and add them to the settings, kanban-feed's too; PREFIX is how the names of its
+                             agents start. Safe to run again: existing threads and settings are kept
+  github-activity missing    list the projects found on this machine that have no threads yet
   github-activity --selftest
 
 Config ~/agents/github-activity/config.json: {"repos": ["owner/repo"], "thread": "<discord thread id>",
@@ -19,7 +24,8 @@ GitHub's events feed can lag a few minutes behind the website.
 `ci` needs "ci" in the config: {"channel": "<channel or thread id>", "repos": ["owner/repo"], "branches": {"owner/repo": ["deploy"]},
 "local": "local-checks|precheck"}. It covers GitHub Actions on any runner (GitHub, Blacksmith, your own), the checks
 other services put on the named branches (such as Cloudflare builds), and the coding-run runs on this machine whose command
-matches "local". Runs with the same outcome share a line; skipped ones are left out. State: ci-state.json. With this
+matches "local". Repositories cloned under ~/work that this GitHub login can push to are found by themselves (hourly)
+and post to "channel" until they have a thread; `missing` lists them, except those in the config's "no_threads". Runs with the same outcome share a line; skipped ones are left out. State: ci-state.json. With this
 feed on, set "ci_feed": true in ~/agents/attention/config.json so the same failures aren't posted there as well.
 """
 import datetime as dt
@@ -111,15 +117,24 @@ def events(repo):
     return sorted(evs, key=lambda e: (e["created_at"], int(e["id"])))
 
 
-def post(thread, text):
+def discord(path, body=None):
     tok = subprocess.run(["sudo", "-n", "systemd-creds", "decrypt", CRED, "-"], capture_output=True, text=True).stdout.strip()
     if not tok:
         sys.exit("github-activity: can't read the bot token credential")
-    body = json.dumps({"content": text, "allowed_mentions": {"parse": []}, "flags": 4}).encode()
-    req = urllib.request.Request(f"https://discord.com/api/v10/channels/{thread}/messages", data=body, method="POST",
+    req = urllib.request.Request("https://discord.com/api/v10" + path, data=json.dumps(body).encode() if body else None,
                                  headers={"Authorization": "Bot " + tok, "Content-Type": "application/json",
                                           "User-Agent": "DiscordBot (hermes-hive-ops, 1)"})
-    urllib.request.urlopen(req, timeout=60).read()
+    return json.loads(urllib.request.urlopen(req, timeout=60).read())
+
+
+def post(thread, text):
+    discord(f"/channels/{thread}/messages", {"content": text, "allowed_mentions": {"parse": []}, "flags": 4})
+
+
+def save(path, data):
+    with open(path + ".tmp", "w") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(path + ".tmp", path)
 
 
 def advance(evs, prev):
@@ -325,17 +340,90 @@ def by_thread(items, cfg):
     return out
 
 
+def slug(url):
+    m = re.match(r"(?:https://(?:[^/@]+@)?github\.com/|(?:ssh://)?git@github\.com[:/])([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url.strip())
+    return m[1] if m else None
+
+
+def find_repos():
+    """The team's own repositories cloned under ~/work: a checked-out SDK or upstream project isn't pushable."""
+    slugs = {}
+    for g in glob.glob(os.path.expanduser("~/work/*/.git")) + glob.glob(os.path.expanduser("~/work/*/*/.git")):
+        r = subprocess.run(["git", "-C", os.path.dirname(g), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=20)
+        s = slug(r.stdout)
+        if s:
+            slugs.setdefault(s.lower(), s)
+    out = []
+    for s in slugs.values():
+        try:
+            if (api(f"repos/{s}").get("permissions") or {}).get("push"):
+                out.append(s)
+        except OSError as e:
+            if "HTTP 404" not in str(e) and "HTTP 403" not in str(e):   # not ours is an answer; no connection isn't
+                raise
+    return sorted(out)
+
+
+def unlisted(found, listed):
+    known = {x.lower() for x in listed}
+    return [r for r in found if r.lower() not in known]
+
+
+def missing():
+    cfg, sp = json.load(open(f"{D}/config.json")), f"{D}/ci-state.json"
+    found = json.load(open(sp)).get("found", {}).get("repos", []) if os.path.exists(sp) else []
+    return unlisted(found, cfg["repos"] + cfg.get("no_threads", []))
+
+
+def add_project(cfg, boards, repo, prefix, ids):
+    """The settings with a project's three threads added; what is already set stays."""
+    if repo not in cfg["repos"]:
+        cfg["repos"].append(repo)
+    cfg["no_threads"] = [r for r in cfg.get("no_threads", []) if r != repo]
+    for part, default, thread in ((cfg, "thread", ids["github-activity"]), (cfg.get("ci"), "channel", ids["ci-activity"])):
+        if part is not None and part.get(default) != thread:
+            part.setdefault("threads", {})[repo] = thread
+    boards = boards if isinstance(boards, list) else [boards]
+    if ids["activity"] not in [b["thread"] for b in boards]:
+        boards.append({"thread": ids["activity"], "prefix": prefix})
+    return cfg, boards
+
+
+def add(repo, channel, prefix):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not channel.isdigit() or not prefix:
+        sys.exit(__doc__)
+    api(f"repos/{repo}")   # a typo must fail before anything is created
+    chan = discord(f"/channels/{channel}")
+    have = {t["name"]: t["id"] for t in discord(f"/guilds/{chan['guild_id']}/threads/active")["threads"] if t["parent_id"] == channel}
+    ids = {n: have.get(n) or discord(f"/channels/{channel}/threads", {"name": n, "type": 11, "auto_archive_duration": 10080})["id"]
+           for n in ("activity", "github-activity", "ci-activity")}
+    bp = os.path.expanduser("~/agents/kanban-feed/config.json")
+    boards = json.load(open(bp)) if os.path.exists(bp) else []
+    cfg, boards = add_project(json.load(open(f"{D}/config.json")), boards, repo, prefix, ids)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    save(f"{D}/config.json", cfg)
+    save(bp, boards)
+    print(f"{repo}: " + ", ".join(f"{n} {i}" for n, i in ids.items()) + f" in #{chan['name']}")
+
+
 def ci():
     cfg = json.load(open(f"{D}/config.json"))["ci"]
     sp = f"{D}/ci-state.json"
     state = json.load(open(sp)) if os.path.exists(sp) else {}
-    sources = {repo: (lambda repo=repo: action_items(repo)) for repo in cfg.get("repos", [])}
+    post_items, failed = [], []
+    if time.time() - state.get("found", {}).get("at", 0) > 3600:
+        try:
+            state["found"] = {"at": time.time(), "repos": find_repos()}
+        except (OSError, subprocess.TimeoutExpired) as e:   # keep the last list
+            failed.append(f"{type(e).__name__}: {e}")
+    repos = cfg.get("repos", [])
+    repos = repos + unlisted(state.get("found", {}).get("repos", []), repos)
+    sources = {repo: (lambda repo=repo: action_items(repo)) for repo in repos}
     for repo, branches in cfg.get("branches", {}).items():
         for b in branches:
             sources[f"{repo}@{b}"] = lambda repo=repo, b=b: branch_items(repo, b)
     if cfg.get("local"):
         sources["local"] = lambda: local_items(cfg["local"])
-    post_items, failed = [], []
     for name, fetch in sources.items():
         try:
             items = fetch()
@@ -351,14 +439,21 @@ def ci():
     for thread, group in by_thread(post_items, cfg).items():
         for text in chunks(sorted(ci_lines(group), key=lambda l: l.startswith("▶️"))):
             post(thread, text)
-    with open(sp + ".tmp", "w") as fh:
-        json.dump(state, fh)
-    os.replace(sp + ".tmp", sp)
+    save(sp, state)
     if failed:
         sys.exit("\n".join(failed))
 
 
 def ci_selftest():
+    assert [slug(u) for u in ("https://github.com/o/app.git\n", "git@github.com:o/app.git", "https://github.com/o/my.site", "https://gitlab.com/o/app", "")] \
+        == ["o/app", "o/app", "o/my.site", None, None]
+    assert unlisted(["o/app", "o/new"], ["O/App"]) == ["o/new"]
+    ids = {"activity": "1", "github-activity": "2", "ci-activity": "3"}
+    cfg = {"repos": ["o/app"], "thread": "9", "no_threads": ["o/new"], "ci": {"channel": "3"}}
+    for _ in range(2):   # running it again changes nothing
+        cfg, boards = add_project(cfg, {"thread": "8", "prefix": "app"} if _ == 0 else boards, "o/new", "new", ids)
+        assert cfg == {"repos": ["o/app", "o/new"], "thread": "9", "no_threads": [], "ci": {"channel": "3"}, "threads": {"o/new": "2"}}, cfg
+        assert boards == [{"thread": "8", "prefix": "app"}, {"thread": "1", "prefix": "new"}], boards
     run = lambda k, done, result=None, **kw: dict({"key": k, "repo": "app", "what": "PR #5", "name": k, "url": "https://x/" + k, "on": "GitHub",
                                                    "done": done, "running": not done, "result": result, "start": 1000, "end": 1240}, **kw)
     new, st = news([run("a", False), run("b", True, "success"), run("s", True, "skipped"), run("q", False, running=False)], {})
@@ -426,6 +521,10 @@ if __name__ == "__main__":
         run(init=True)
     elif arg == ["ci"]:
         ci()
+    elif arg == ["missing"]:
+        print("\n".join(missing()))
+    elif arg == ["add"] and len(sys.argv) == 5:
+        add(*sys.argv[2:])
     elif not arg:
         run()
     else:

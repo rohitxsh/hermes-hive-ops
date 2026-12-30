@@ -10,6 +10,7 @@ How profiles are set up here, from what the setups on 2026-10-26 actually needed
   - tools for general working profiles;
   - a project-* profile for a new Project team role;
   - never default (the admin, with sudo) or a locked profile (locked down, no tools).
+- **First profile of a new development project:** once its channel exists, run `github-activity add <org/repo> <channel id> <prefix>`. It creates the project's three activity threads ([discord.md](discord.md#a-new-projects-threads)).
 
 ## 2. Create it
 ```bash

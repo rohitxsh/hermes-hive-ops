@@ -135,6 +135,17 @@ cd <kit> && setup/install.sh --steps jobs     # creates the job now that the con
 With several projects, make the config a list with one `{"thread": …, "prefix": …}` per project.
 On a busy team this is a lot of lines. Skip it if people already use the GitHub board.
 
+### A new project's threads
+
+Every development project gets the same three threads under its main channel. One command creates them and adds the settings;
+the last word is how the names of the project's agents start:
+```bash
+github-activity add <org/repo> <channel id> <prefix>
+```
+Until then a repository cloned under `~/work` that your GitHub login can push to still has its pipelines posted, to the
+default `ci-activity` thread. The daily self-check names projects without threads; list the ones agents don't develop under
+`"no_threads"` in `~/agents/github-activity/config.json`.
+
 ### Personal inbox
 
 Questions to people get lost in threads. The inbox gives each person one post that lists only what waits on them, oldest first,

@@ -6,6 +6,7 @@ patch version only fixes them.
 
 ## Unreleased
 
+- `github-activity add OWNER/REPO CHANNEL_ID PREFIX` gives a project its three activity threads. The CI feed finds new repositories under `~/work` by itself, and the self-check names projects without threads.
 - `github-activity`, `github-activity ci` and `kanban-feed` can send each project's news to its own thread.
 - `github-activity ci`: posts every pipeline's start and result to a Discord thread or channel: GitHub Actions on any runner, other services' checks on named branches, and checks run on the machine. With `"ci_feed": true`, `attention` no longer posts CI failures to `#assistant`. Setup in `docs/discord.md`.
 - `local-supabase start`: when another stack holds the machine's only slot, the message says it is a queue and how to wait longer, so agents wait instead of reporting a fault.

@@ -508,6 +508,8 @@ gl="$HOME/.local/state/github-activity.log"; gs="$HOME/agents/github-activity/st
 gl="$HOME/.local/state/ci-activity.log"; gs="$HOME/agents/github-activity/ci-state.json"
 [ -s "$gl" ] && [ -n "$(find "$gl" -mmin -1440)" ] && ! { [ -s "$gs" ] && [ "$gs" -nt "$gl" ]; } \
   && p+=("CI activity feed failing: see ~/.local/state/ci-activity.log")
+nt=$([ -s "$gs" ] && "$HOME/.local/bin/github-activity" missing 2>/dev/null | paste -sd' ')
+[ -n "$nt" ] && p+=("project without activity threads: $nt. If agents develop it, run: github-activity add OWNER/REPO CHANNEL_ID PREFIX (its main channel, and how its agents' names start). If not, add it to no_threads in ~/agents/github-activity/config.json")
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi
