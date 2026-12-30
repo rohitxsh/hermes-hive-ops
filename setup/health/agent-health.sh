@@ -225,6 +225,13 @@ while IFS='|' read -r c w; do
 done < <(docker ps --filter name=supabase_db_ --format '{{.CreatedAt}}|{{.Label "com.supabase.cli.workdir"}}' 2>/dev/null)
 # A plugin copy with a LOCAL-EDITS note keeps its own version; "keeps: <text>" lines are checked (a deploy overwrote one).
 for f in "$HOME"/.hermes/profiles/*/plugins/*/LOCAL-EDITS; do [ -f "$f" ] || continue; while IFS= read -r t; do grep -qF -- "$t" "${f%/*}/__init__.py" || p+=("local edit lost in ${f%/*}/__init__.py ('$t'): restore it from the nightly backup"); done < <(sed -n 's/^keeps: //p' "$f"); done
+# Every profile runs its own copy of a kit plugin: an update of the default's copy alone leaves the others on the old code.
+stale=$(for r in "$HOME"/.hermes/plugins/*/; do n=$(basename "$r"); [ -d "$HOME/hermes-hive-ops/plugins/$n" ] || continue
+  for d in "$HOME"/.hermes/profiles/*/plugins/"$n"; do
+    [ -d "$d" ] && [ ! -f "$d/LOCAL-EDITS" ] || continue
+    for f in "$r"*.py; do [ ! -f "$d/${f##*/}" ] || cmp -s "$f" "$d/${f##*/}" || { a=${d%/plugins/*}; echo "$n in ${a##*/}"; break; }; done
+  done; done | paste -sd ',' | sed 's/,/, /g')
+[ -n "$stale" ] && p+=("plugin copies older or different than the default profile's: $stale. Copy the .py files from ~/.hermes/plugins/<name>/ (a deliberate difference gets a LOCAL-EDITS note in that folder), then restart when idle")
 # "kit-sha256: <hash>" in that note is the kit version last merged by hand: installs skip these copies, so a kit fix can miss one
 for f in "$HOME"/.hermes/profiles/*/plugins/*/LOCAL-EDITS; do
   [ -f "$f" ] || continue; d=$(basename "${f%/*}"); k="$HOME/hermes-hive-ops/plugins/$d/__init__.py"; [ -f "$k" ] || continue
