@@ -4,6 +4,12 @@ Notable changes. Versions follow [semantic versioning](https://semver.org/): a m
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
 The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
+## 3.2.3 — 2026-12-31
+
+- The self-check reports a profile whose copy of a kit plugin differs from the default profile's copy. Updating by hand and
+  forgetting the other profiles left them without the 3.2.0 and 3.2.1 fixes in `outbound-guard` and `local-extract`. If you
+  copied only the default profile's plugins, copy them to every profile now.
+
 ## 3.2.2 — 2026-12-31
 
 Fixes found in daily use.
