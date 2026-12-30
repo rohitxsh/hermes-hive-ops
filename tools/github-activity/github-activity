@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """github-activity (2026-12-19): post a compact feed of GitHub activity (issues, PRs, reviews, comments, releases)
-to one Discord thread, so people see what agents and the team posted on GitHub without opening it.
+to a Discord thread, so people see what agents and the team posted on GitHub without opening it.
 
   github-activity            post new activity since the last run (run every few minutes from cron)
   github-activity --init     remember the current position without posting (first install)
@@ -9,13 +9,14 @@ to one Discord thread, so people see what agents and the team posted on GitHub w
   github-activity --selftest
 
 Config ~/agents/github-activity/config.json: {"repos": ["owner/repo"], "thread": "<discord thread id>",
-"agents": ["<github login of the agents' account>"]}. Agents' comments show only their first line (people read the
+"agents": ["<github login of the agents' account>"]}. An optional "threads": {"owner/repo": "<thread id>"} sends a
+repository's news to its own thread instead (in "ci" too). Agents' comments show only their first line (people read the
 full text on GitHub); everyone else's show a short excerpt. Code pushes, labels, assignments and inline review
 comments are left out. Reads GitHub with `gh`; posts with the gateway's sealed Discord bot token (never printed),
 mentions disabled and link previews off. State (last event id per repo) is in ~/agents/github-activity/state.json.
 GitHub's events feed can lag a few minutes behind the website.
 
-`ci` needs "ci" in the config: {"channel": "<id>", "repos": ["owner/repo"], "branches": {"owner/repo": ["deploy"]},
+`ci` needs "ci" in the config: {"channel": "<channel or thread id>", "repos": ["owner/repo"], "branches": {"owner/repo": ["deploy"]},
 "local": "local-checks|precheck"}. It covers GitHub Actions on any runner (GitHub, Blacksmith, your own), the checks
 other services put on the named branches (such as Cloudflare builds), and the coding-run runs on this machine whose command
 matches "local". Runs with the same outcome share a line; skipped ones are left out. State: ci-state.json. With this
@@ -167,7 +168,7 @@ def run_repo(repo, cfg, state, agents, init):
         return cache[n]
     lines = [l for l in (line(e, agents, pr) for e in new) if l]
     for text in chunks(lines):
-        post(cfg["thread"], text)
+        post(cfg.get("threads", {}).get(repo) or cfg["thread"], text)
     if pos:
         state[repo] = pos
 
@@ -286,7 +287,7 @@ def branch_items(repo, branch):
         if "HTTP 422" in str(e) or "HTTP 404" in str(e):   # the branch doesn't exist yet
             return []
         raise
-    return [{"key": f"check:{c['id']}", "repo": repo.split("/")[1], "what": f"`{branch}`", "name": c["name"],
+    return [{"key": f"check:{c['id']}", "full": repo, "repo": repo.split("/")[1], "what": f"`{branch}`", "name": c["name"],
              "url": c.get("details_url") or c.get("html_url"), "on": c["app"]["name"], "done": c["status"] == "completed",
              "running": c["status"] == "in_progress", "result": c["conclusion"], "start": stamp(c.get("started_at")),
              "end": stamp(c.get("completed_at"))} for c in checks if c["app"]["slug"] != "github-actions"]
@@ -308,12 +309,19 @@ def local_items(match, folder=RUNS):
             continue
         done, run = re.match(r"DONE (-?\d+)", status), re.match(r"RUNNING (\d\S+)", status)
         cmd = " ".join(argv)
-        pr = re.search(r"\blocal-checks (\d+) --repo \S+/(\S+)", cmd)
+        pr = re.search(r"\blocal-checks (\d+) --repo (\S+/(\S+))", cmd)
         born = re.search(r"-(\d{10})\.scope$", spec.get("unit") or "")
-        out.append({"key": f"local:{name}:{born[1] if born else ''}", "repo": pr[2] if pr else "local", "what": f"PR #{pr[1]}" if pr else "",
+        out.append({"key": f"local:{name}:{born[1] if born else ''}", "full": pr[2] if pr else None, "repo": pr[3] if pr else "local", "what": f"PR #{pr[1]}" if pr else "",
                     "name": "local checks" if pr else f"`{name}`", "on": "agents' machine", "done": bool(done), "running": bool(run),
                     "result": LOCAL_RC.get(int(done[1]), "failure") if done else None,
                     "start": stamp(run[1]) if run else int(born[1]) if born else 0, "end": changed})
+    return out
+
+
+def by_thread(items, cfg):
+    out = {}
+    for i in items:
+        out.setdefault(cfg.get("threads", {}).get(i.get("full")) or cfg["channel"], []).append(i)
     return out
 
 
@@ -339,8 +347,10 @@ def ci():
             continue
         listed = {i["key"] for i in items}
         state[name] = {k: v for k, v in after.items() if k in listed or v["at"] > time.time() - 7 * 86400}
-    for text in chunks(sorted(ci_lines(post_items), key=lambda l: l.startswith("▶️"))):
-        post(cfg["channel"], text)
+    # shortcut: if one thread refuses a post, the threads before it get theirs again next time; save per thread if that happens
+    for thread, group in by_thread(post_items, cfg).items():
+        for text in chunks(sorted(ci_lines(group), key=lambda l: l.startswith("▶️"))):
+            post(thread, text)
     with open(sp + ".tmp", "w") as fh:
         json.dump(state, fh)
     os.replace(sp + ".tmp", sp)
@@ -369,6 +379,8 @@ def ci_selftest():
             json.dump({"engine": "cmd", "argv": argv, "unit": f"coding-run-{name}-1700000000.scope"}, open(f"{d}/{name}.spec", "w"))
         got = {i["name"]: i for i in local_items("local-checks|precheck", d)}
         assert set(got) == {"local checks", "`two`"} and got["local checks"]["what"] == "PR #12" and got["local checks"]["result"] == "success"
+        split = by_thread(list(got.values()), {"channel": "all", "threads": {"o/app": "app"}})
+        assert [i["what"] for i in split["app"]] == ["PR #12"] and len(split["all"]) == 1
         assert not got["`two`"]["running"] and not got["`two`"]["done"]
     print("github-activity ci selftest: ok")
 

@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """kanban-feed (the owner, 2026-10-31): one line per Kanban task change in an "activity" Discord thread, no LLM.
 Started, review requested, done, blocked, gave up, reassigned, unblocked and new tasks. Config ~/agents/kanban-feed/config.json:
-{"thread": "<discord thread id>", "prefix": "<assignee/creator prefix or empty for all>"}. State (event cursor) in the
-same folder; the first run starts at the newest event so history isn't replayed. Posts with the bot token from the sealed
+{"thread": "<discord thread id>", "prefix": "<assignee/creator prefix or empty for all>"}, or a list of those, one per
+project. State (event cursor per thread) in the same folder; the first run starts at the newest event so history isn't replayed. Posts with the bot token from the sealed
 credential (never printed), mentions disabled. Silent on success; prints the problem and exits 1 otherwise.
 Usage: kanban-feed [--dry-run]"""
 import json
@@ -89,8 +89,21 @@ def post(thread, lines):
 
 def main():
     cfg = json.load(open(f"{DIR}/config.json"))
+    feeds = cfg if isinstance(cfg, list) else [cfg]
     state_path = f"{DIR}/state.json"
     state = json.load(open(state_path)) if os.path.exists(state_path) else {}
+    if "cursor" in state:   # one-thread state from before 30 Dec
+        state = {feeds[0]["thread"]: state}
+    for f in feeds:
+        feed(f, state.setdefault(f["thread"], {}))
+        if "--dry-run" not in sys.argv:   # saved per thread, so a later thread's failure doesn't repeat this one's posts
+            tmp = state_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(state, fh)
+            os.replace(tmp, state_path)
+
+
+def feed(cfg, state):
     found, top = events(state.get("cursor"), cfg.get("prefix") or "")
     # one "started"/"unblocked" line per card per day (21 Dec: the same card's line was posted up to 33 times a week)
     import datetime
@@ -112,9 +125,6 @@ def main():
     if lines:
         post(cfg["thread"], lines)
     state["cursor"] = top  # advanced only after a successful post
-    tmp = state_path + ".tmp"
-    json.dump(state, open(tmp, "w"))
-    os.replace(tmp, state_path)
 
 
 if __name__ == "__main__":
