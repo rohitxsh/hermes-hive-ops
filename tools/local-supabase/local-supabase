@@ -182,7 +182,7 @@ case "$cmd" in
     flock -w "$WAIT" 9 || { echo 'another local-supabase lifecycle command is active' >&2; exit 3; }
     case "$cmd" in
       start)
-        r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM) and did not stop in time; contact its owner:\n%s\n' "$r" >&2; exit 3; }
+        r=$(running); [ -z "$r" ] || { printf 'a local Supabase stack already exists (one per VM) and did not stop in time. This is a queue, not a fault: run start again with LOCAL_SUPABASE_WAIT=7200 in a detached run, or ask its owner to stop it:\n%s\n' "$r" >&2; exit 3; }
         avail=$(free_mb)
         [ "$avail" -ge "$MIN_MB" ] || { echo "only ${avail} MB RAM available (needs ${MIN_MB}); wait or use CI" >&2; exit 4; }
         busy=$(busy_ports); [ -z "$busy" ] || { printf 'a port this stack needs is still in use by another process; nothing was started:\n%s\n' "$busy" >&2; exit 8; }

@@ -22,6 +22,8 @@ This removes:
     Hermes folders;
   - in ~/work/<project>/ and ~/work/<project>/*-worktrees/: dated git worktrees (a `.git` file, a date in the name)
     untouched for WORK_DAYS (default 7).
+It also stops orphaned bundled headless Chromium trees with a Flutter-generated profile after 24 hours, only while
+no test owns them. `--flutter-browsers-only` runs just that pass; add `--dry-run` to preview it without signals.
 A running card is never touched, and nothing a live process has as its working directory is removed. Evidence lives
 on the card and in GitHub, and Hermes recreates a worktree when a card reopens. Each run also records disk use in
 ~/.local/state/disk-samples; `--growth` prints one warning line when / grew by more than GROWTH_GB (default 10) in
@@ -41,11 +43,17 @@ Prints one summary line when it freed space; `--dry-run` lists what it
 would remove; `--selftest`.
 Runs every 6 hours from crontab (`15 */6 * * * python3 ~/agents/src/workspace-clean/workspace-clean.py`).
 """
+from contextlib import ExitStack, closing
+from pathlib import Path
+from typing import NamedTuple
+import fcntl
 import glob
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -148,6 +156,206 @@ def live_cwds(proc="/proc"):
         except OSError:
             pass
     return out
+
+
+class BrowserProc(NamedTuple):
+    ppid: int
+    sid: int
+    start: int
+    args: tuple
+    exe: str
+    cwd: str
+
+
+def browser_process(proc, pid):
+    p = Path(proc) / str(pid)
+    if p.stat().st_uid != os.getuid():
+        return None
+    fields = (p / "stat").read_text(errors="replace").rpartition(")")[2].split()
+    if fields[0] in ("Z", "X"):
+        return None
+    args = tuple(map(os.fsdecode, (p / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")))
+
+    def link(name):
+        try:
+            return os.readlink(p / name).removesuffix(" (deleted)")
+        except (FileNotFoundError, PermissionError):
+            return ""
+
+    exe = link("exe")
+    # Bundled Chromium may replace argv with one space-separated process title.
+    # Never interpret shell commands or other processes' arbitrary titles as flags.
+    if (len(args) == 1 and exe and args[0].startswith(exe + " ")
+            and re.search(r"/chromium-[^/]+/chrome-linux64/(chrome|chrome_crashpad_handler)$", exe)):
+        args = tuple(args[0].split())
+    return BrowserProc(int(fields[1]), int(fields[3]), int(fields[19]), args, exe, link("cwd"))
+
+
+def flutter_profile(args):
+    dirs = [a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir=")]
+    if len(dirs) != 1 or not os.path.isabs(dirs[0]) or os.path.normpath(dirs[0]) != dirs[0]:
+        return None
+    path = Path(dirs[0])
+    folder = path.parent if re.fullmatch(r"flutter_tools_chrome_device\.[A-Za-z0-9]{6}", path.name) else path
+    return path if re.fullmatch(r"flutter_tools\.[A-Za-z0-9]{6}", folder.name) else None
+
+
+def running_browser_cards(db, home):
+    boards = [Path(db)]
+    folder = Path(home) / ".hermes/kanban/boards"
+    if folder.is_dir():
+        boards.extend(d / "kanban.db" for d in folder.iterdir() if d.name != "default" and d.is_dir()
+                      and ((d / "board.json").exists() or (d / "kanban.db").exists()))
+    running = set()
+    for board in boards:
+        with closing(sqlite3.connect(board.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            running.update(conn.execute("SELECT id, assignee FROM tasks WHERE status='running'"))
+    return running
+
+
+def flutter_test_process(proc):
+    # A Flutter tool, direct Dart test, or detached/queued test wrapper anywhere on this user is a veto.
+    markers = {"flutter", "flutter_tools.snapshot", "flutter_tools.dart", "flutter_tools_aot.dart.snapshot",
+               "frontend_server.dart.snapshot", "frontend_server_aot.dart.snapshot", "test.dart", "heavy-slot", "coding-run"}
+    args = {os.path.basename(a) for a in proc.args[:5]}
+    return bool(args & markers or ("test" in args and os.path.basename(proc.exe) in {"dart", "dartvm", "dartaotruntime"}))
+
+
+def debugger_attached(proc, args):
+    ports = {int(m[1]) for arg in args if (m := re.fullmatch(r"--remote-debugging-port=([0-9]{1,5})", arg))}
+    if len(ports) != 1 or not 0 < next(iter(ports)) <= 65535:
+        return True  # cannot establish that its debugger is idle
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(f"{proc}/net/{name}") as f:
+                next(f, None)  # header
+                for row in f:
+                    _, local, remote, state, *_ = row.split()
+                    if state in {"01", "02", "03"} and any(int(addr.rsplit(":", 1)[1], 16) in ports for addr in (local, remote)):
+                        return True
+        except FileNotFoundError:
+            if name == "tcp":
+                raise
+    return False
+
+
+def browser_tree(processes, root, ticks):
+    """Use the parent chain, not process names; include an unshared, verified detached Crashpad handler."""
+    children = {root}
+    while new := {pid for pid, p in processes.items() if p.ppid in children} - children:
+        children.update(new)
+    handlers = {}
+    for pid, p in processes.items():
+        for arg in p.args:
+            if m := re.fullmatch(r"--crashpad-handler-pid=([0-9]+)", arg):
+                handlers.setdefault(int(m[1]), set()).add(pid)
+    browser = processes[root]
+    for pid, refs in handlers.items():
+        p = processes.get(pid)
+        if (p and refs <= children and p.ppid == 1 and "--monitor-self" in p.args
+                and p.exe == str(Path(browser.exe).with_name("chrome_crashpad_handler"))
+                and 0 <= p.start - browser.start <= 5 * ticks):
+            children.add(pid)
+    return children
+
+
+def stop_browser_tree(proc, processes, root, tree):
+    """Pin process identities with pidfds; never signal a reused PID or a process group."""
+    with ExitStack() as stack:
+        fds = {}
+        for pid in sorted(tree):
+            try:
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                if browser_process(proc, pid) != processes[pid]:
+                    return [], []  # snapshot changed: leave the tree until the next pass
+                fds[pid] = fd
+            except (FileNotFoundError, ProcessLookupError):
+                if pid == root:
+                    return [], []
+        poll = select.poll()
+        pending = {}
+        for pid in [root, *sorted(tree - {root})]:
+            if pid not in fds:
+                continue
+            fd = fds[pid]
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            pending[fd] = pid
+            poll.register(fd, select.POLLIN)
+        stopped = []
+        deadline = time.monotonic() + 3
+        while pending and (left := deadline - time.monotonic()) > 0:
+            for fd, _ in poll.poll(max(1, int(left * 1000))):
+                stopped.append(pending.pop(fd))
+                poll.unregister(fd)
+        return sorted(stopped), sorted(pending.values())
+
+
+def reap_flutter_browsers(db, dry=False, home=H, proc="/proc", only=()):
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+        uptime = float((Path(proc) / "uptime").read_text().split()[0])
+        processes = {}
+        for directory in Path(proc).iterdir():
+            if directory.name.isdecimal():
+                try:
+                    pid = int(directory.name)
+                    if p := browser_process(proc, pid):
+                        processes[pid] = p
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        binaries = {str(p.resolve()) for p in Path(home).glob(".hermes/tools/chromium-*/chrome-linux64/chrome")}
+        roots = {pid for pid, p in processes.items() if (not only or pid in only) and p.ppid == 1 and p.exe in binaries
+                 and uptime - p.start / ticks > 86400 and flutter_profile(p.args)
+                 and {"--headless", "--headless=new", "--headless=old"}.intersection(p.args)
+                 and not any(a == "--type" or a.startswith("--type=") for a in p.args)
+                 and any(a.startswith("--remote-debugging-port=") for a in p.args)}
+        if not roots or any(flutter_test_process(p) for p in processes.values()):
+            return
+        with ExitStack() as stack:
+            # Hold shared locks through signaling to prevent heavy-slot starting in the check/stop gap.
+            for suffix in ("", ".quick", ".supabase"):
+                try:
+                    lock = stack.enter_context(open(f"{home}/.local/state/heavy-tests.lock{suffix}", "rb"))
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except FileNotFoundError:
+                    continue
+                except BlockingIOError:
+                    return
+            coding = Path(home) / ".local/bin/coding-run"
+            if coding.exists():
+                check = subprocess.run([str(coding), "list"], capture_output=True, text=True, timeout=5)
+                if check.returncode or check.stdout.strip() != "no coding runs are running":
+                    return
+            for pid in sorted(roots):
+                p = processes[pid]
+                profile = flutter_profile(p.args)
+                if not profile.is_relative_to(home) and not profile.is_relative_to("/tmp"):
+                    continue
+                owner = re.search(r"/\.hermes/profiles/([^/]+)/", str(profile))
+                card_ids = {part for path in (profile, Path(p.cwd)) for part in path.parts
+                            if re.fullmatch(r"t_[a-f0-9]{8}", part)}
+                running = running_browser_cards(db, home)
+                if any(card in card_ids or (owner and assignee == owner[1]) for card, assignee in running):
+                    continue
+                tree = browser_tree(processes, pid, ticks)
+                if (any(other.sid == p.sid for key, other in processes.items() if key not in tree)
+                        or debugger_attached(proc, p.args)):
+                    continue
+                if dry:
+                    print(f"workspace-clean would stop orphan Flutter Chromium {pid}: PIDs {','.join(map(str, sorted(tree)))}")
+                    continue
+                stopped, pending = stop_browser_tree(proc, processes, pid, tree)
+                stamp = time.strftime("%F %T")
+                if stopped:
+                    print(f"{stamp} workspace-clean stopped orphan Flutter Chromium {pid}: PIDs {','.join(map(str, stopped))}", flush=True)
+                if pending:
+                    print(f"{stamp} workspace-clean Flutter Chromium {pid} did not exit after TERM: PIDs {','.join(map(str, pending))}", flush=True)
+    except (AttributeError, OSError, ValueError, IndexError, sqlite3.Error, subprocess.SubprocessError) as e:
+        print(f"workspace-clean Flutter browser cleanup skipped: {type(e).__name__}", file=sys.stderr)
 
 
 def browser_temp(q):
@@ -596,6 +804,85 @@ def selftest_branches():
         assert [os.path.isdir(t) for t in trees] == [False, True, True]
 
 
+def selftest_flutter_browsers():
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as home:
+        proc = f"{home}/proc"
+        os.mkdir(proc)
+        os.mkdir(f"{proc}/net")
+        tcp = Path(proc) / "net/tcp"
+        tcp.write_text("header\n")
+        with open(f"{proc}/uptime", "w") as f:
+            f.write("200000.00 0.00\n")
+        chrome = f"{home}/.hermes/tools/chromium-1234/chrome-linux64/chrome"
+        os.makedirs(os.path.dirname(chrome))
+        open(chrome, "w").close()
+        db = f"{home}/.hermes/kanban.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE tasks(id TEXT, status TEXT, assignee TEXT)")
+        cwd = f"{home}/.hermes/kanban/workspaces/t_12345678/app (deleted)"
+        data = f"{home}/.hermes/profiles/app-dev/cache/scratch/flutter_tools.ABCDEF/flutter_tools_chrome_device.UVWXYZ"
+        ticks = os.sysconf("SC_CLK_TCK")
+
+        def process(pid, *args, ppid=1, age=86401, exe=chrome, workdir=cwd, sid=42, flat=False):
+            p = f"{proc}/{pid}"
+            os.mkdir(p)
+            with open(f"{p}/stat", "w") as f:
+                f.write(f"{pid} (a name with ) spaces) S {ppid} 42 {sid}" + " 0" * 15 + f" {(200000-age)*ticks}\n")
+            with open(f"{p}/cmdline", "wb") as f:
+                f.write((b" " if flat else b"\0").join(os.fsencode(arg) for arg in (exe, *args)) + b"\0")
+            os.symlink(exe, f"{p}/exe")
+            os.symlink(workdir, f"{p}/cwd")
+
+        def preview():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                reap_flutter_browsers(db, dry=True, home=home, proc=proc)
+            return out.getvalue()
+
+        # Eligible root and its child; other browsers share the same executable.
+        launch = (f"--user-data-dir={data}", "--headless=new", "--remote-debugging-port=12345")
+        process(101, *launch, flat=True)
+        process(102, *launch, "--type=renderer", "--crashpad-handler-pid=109", ppid=101, age=3, flat=True)
+        process(109, "--monitor-self", exe=str(Path(chrome).with_name("chrome_crashpad_handler")), sid=49, flat=True)
+        process(103, *launch, age=86400, sid=43)
+        process(104, *launch, ppid=7, sid=44)
+        process(105, f"--user-data-dir={data}", "--remote-debugging-port=12345", sid=45)
+        process(106, "--headless", "--remote-debugging-port=12345", f"--user-data-dir={home}/.hermes/browser-profile", sid=46)
+        process(107, *launch, exe="/bin/false", sid=47)
+        process(108, *launch, "--type=renderer", sid=48)
+        assert "PIDs 101,102,109" in preview(), "workspace-clean did not select the stale orphan tree and its handler"
+        assert preview().count("would stop") == 1, "another browser was selected"
+        tcp.write_text("header\n 0: 0100007F:3039 0100007F:AAAB 01\n")
+        assert "would stop" not in preview(), "a browser with an attached debugger was selected"
+        tcp.write_text("header\n")
+        # A board claim, a managed slot, or an independent Flutter test all veto cleanup.
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO tasks VALUES ('t_12345678', 'running', 'app-dev')")
+        assert "would stop" not in preview()
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM tasks")
+        state = f"{home}/.local/state"
+        os.makedirs(state)
+        for suffix in ("", ".quick", ".supabase"):
+            with open(f"{state}/heavy-tests.lock{suffix}", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                assert "would stop" not in preview()
+        coding = Path(home) / ".local/bin/coding-run"
+        coding.parent.mkdir()
+        coding.write_text("#!/bin/sh\nprintf '%s\\n' 'fixture RUNNING'\n")
+        coding.chmod(0o700)
+        assert "would stop" not in preview(), "a live coding run did not veto cleanup"
+        coding.unlink()
+        process(201, "/opt/flutter/flutter_tools.snapshot", "test", exe="/opt/flutter/dart", sid=99)
+        assert "would stop" not in preview()
+        shutil.rmtree(f"{proc}/201")
+        process(202, "worker", exe="/usr/bin/python3", sid=42)
+        assert "would stop" not in preview()
+
+
 def free_bytes():
     st = os.statvfs(WS)
     return st.f_bavail * st.f_frsize
@@ -607,6 +894,12 @@ def main():
         if msg:
             print(msg)
         return
+    if "--flutter-browsers-only" in sys.argv:
+        targets = tuple(int(arg) for arg in sys.argv[1:] if arg.isdecimal())
+        if any(arg not in ("--dry-run", "--flutter-browsers-only") and not arg.isdecimal() for arg in sys.argv[1:]):
+            raise SystemExit("usage: workspace-clean.py --flutter-browsers-only [--dry-run] [PID ...]")
+        reap_flutter_browsers(DB, "--dry-run" in sys.argv, only=targets)
+        return
     if not os.path.isdir(WS) or not os.path.exists(DB):
         return
     # Deleting tens of GB at full speed stalled the gateway's event loop for >10 s and it lost its running workers
@@ -616,6 +909,7 @@ def main():
         subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], capture_output=True)
     except OSError:
         pass
+    reap_flutter_browsers(DB, "--dry-run" in sys.argv)
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     now, cwds = time.time(), live_cwds()
     work_tmp = plan_tmp(f"{H}/work/tmp", now, os.getuid(), cwds, WORK_TMP_DAYS) if os.path.isdir(f"{H}/work/tmp") else []
@@ -688,4 +982,11 @@ def main():
 
 
 if __name__ == "__main__":
-    (selftest(), selftest_files(), selftest_branches(), print("files selftest ok")) if "--selftest" in sys.argv else main()
+    if "--selftest" in sys.argv:
+        selftest()
+        selftest_files()
+        selftest_branches()
+        selftest_flutter_browsers()
+        print("files and Flutter browser selftests ok")
+    else:
+        main()

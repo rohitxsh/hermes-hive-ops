@@ -6,6 +6,8 @@ patch version only fixes them.
 
 ## Unreleased
 
+- `local-supabase start`: when another stack holds the machine's only slot, the message says it is a queue and how to wait longer, so agents wait instead of reporting a fault.
+- `workspace-clean`: also stops forgotten headless test browsers that Flutter started, once they are over 24 hours old and no card, test, coding run or debugger uses them. Preview with `python3 workspace-clean.py --flutter-browsers-only --dry-run`.
 - `kanban-reschedule-apply.py`: re-parking a scheduled card with a new reason also updates its wake-up time. Before, a card moved from a date to an event still woke on the old date. Run the patch again; it upgrades an installed copy.
 - `kanban-doctor`: a card that first waits for a named pull request to merge, with the review already requested, is no longer reported as waiting for a go-ahead nobody asked for.
 - `inbox` shows the whole question, its reason and the issue link. It kept only the first sentence of a wait reason, so people saw the topic without the question.
