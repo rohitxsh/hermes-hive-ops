@@ -69,6 +69,44 @@ A security release. Update if a repository your agents watch or mirror is public
   for a single project.
 - The workflow's actions are pinned to exact commits.
 
+## 3.1.0 — 2026-12-30
+
+Every development project can now have the same three activity threads in Discord: the board, GitHub, and pipelines.
+
+**Coming from 3.0.0**
+
+1. Run `setup/install.sh --steps tools,plugins,patches,health`, then `hermes ops-rules apply`.
+2. Restart the gateway when no agent is working, so the updated Kanban patch loads.
+3. Optional: set up the pipeline thread, see [CI activity](docs/discord.md#ci-activity). Nothing changes until you do.
+
+**Pipelines in their own thread**
+
+- New `github-activity ci`: one line when a pipeline starts and one when it ends, with where it ran, how long it took and a
+  link. It covers GitHub Actions on any runner (GitHub's, Blacksmith, your own), checks other services put on a branch you
+  name, such as Cloudflare builds, and checks agents run on the machine itself.
+- Runs GitHub refuses because the Actions minutes or budget are used up say so, instead of looking like failures.
+- With `"ci_feed": true`, CI failures no longer fill `#assistant`.
+
+**Several projects on one machine**
+
+- `github-activity add OWNER/REPO CHANNEL_ID PREFIX` creates a project's three threads and adds the settings.
+- New repositories under `~/work` get their pipelines posted without any setup, and the self-check names projects that have no
+  threads yet.
+
+**Waiting and asking**
+
+- Re-parking a scheduled card also updates its wake-up time. Before, it could still wake on the old date.
+- `inbox` shows the whole question with its reason and link, not only the topic.
+- `kanban-doctor` no longer reports a missing go-ahead when the card waits for a pull request whose review is already
+  requested.
+- A fault seen again on an open issue gets a fix card when nobody is working on it.
+
+**Upkeep**
+
+- `workspace-clean` stops forgotten headless test browsers started by Flutter once they are over 24 hours old and nothing
+  uses them.
+- `local-supabase start` says when it is only waiting its turn.
+
 ## 3.0.0 — 2026-12-29
 
 The kit now covers the whole agent team, not only the machine: how to set up the assistant that administers it, which other
