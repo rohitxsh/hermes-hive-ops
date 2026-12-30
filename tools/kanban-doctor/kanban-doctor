@@ -642,6 +642,10 @@ GO_AHEAD_SETTLED = re.compile(r"\bAsk:|\b(?:no|not|without)\b[^.;]{0,40}\b(?:app
                               r"\balready[- ](?:approved|authori[sz]ed)\b", re.I)
 SHELVED = re.compile(r"\s*(?:[A-Z][A-Z-]+ (?:HOLD|FOCUS|LAUNCH)\b|GO-LIVE|POST-LAUNCH|OUTSIDE|BACKLOG|EXTERNAL_EVENT_WAIT|PM NO-GO|"
                      r"(?:Engineering )?backlog\b|deferred\b|waiting (?:on|for) [A-Z][a-z]+(?: and [A-Z][a-z]+)* for\b)", re.I)
+# first waits for a named PR to merge (the attention job wakes it then) and the person already has the GitHub review request:
+# "Waiting for PR #5 to merge so PR #6 can be refreshed, then for Alex's approval of PR #6. ... the GitHub review is requested" (30 Dec)
+PR_MERGE_WAIT = re.compile(r"\s*waiting (?:for|on) PR #\d+ to merge\b", re.I)
+REVIEW_REQUESTED = re.compile(r"\bGitHub review (?:is |was |has been )?(?:already )?requested\b", re.I)
 
 
 def unasked(db, now, min_age=30 * 60):
@@ -659,6 +663,8 @@ def unasked(db, now, min_age=30 * 60):
             continue
         wait = re.split(r"(?<=[.;])\s+(?=[A-Z])", reason, maxsplit=1)[0]
         if (now - (at or 0) < min_age or "SCHEDULED_UNTIL" in reason or SHELVED.match(reason) or not GO_AHEAD.search(wait) or GO_AHEAD_SETTLED.search(reason)):
+            continue
+        if PR_MERGE_WAIT.match(wait) and REVIEW_REQUESTED.search(reason):
             continue
         out.append(f"{tid} ({who or 'unassigned'}) waits for a go-ahead nobody was asked for: if the rules or a recorded decision "
                    f"already allow it, say where on the card and unblock it; otherwise have it park as "
@@ -1032,12 +1038,16 @@ def selftest():
                                      "Waiting for t_aaaaaaaa to finish QA. No approval pending.",
                                      "GO-LIVE: resume when the owner has authorized the rotation",
                                      "Waiting for t_aaaaaaaa to land. Rollout was approved on #5.",
-                                     "Waiting for t_aaaaaaaa or another approved route to publish the build.")):
+                                     "Waiting for t_aaaaaaaa or another approved route to publish the build.",
+                                     "Waiting for PR #5 to merge so PR #6 can be refreshed, then for Alex's approval of PR #6. "
+                                     "PR #6 passed QA and the GitHub review is requested.",
+                                     "Waiting for PR #5 to merge, then for Alex's approval of PR #6. The GitHub review is not requested yet.",
+                                     "Waiting for approval of PR #6. The GitHub review is requested.")):
                 c.execute("insert into tasks values (?, 'scheduled', 'team-qa')", (f"t_0000000{n}",))
                 c.execute("insert into task_events (task_id, kind, payload, created_at) values (?, 'scheduled', ?, 100)",
                           (f"t_0000000{n}", json.dumps({"reason": why})))
             c.commit()
-        assert [x.split()[0] for x in unasked(ask, 10000)] == ["t_00000000"], unasked(ask, 10000)
+        assert [x.split()[0] for x in unasked(ask, 10000)] == ["t_00000000", "t_00000007", "t_00000008"], unasked(ask, 10000)
         assert unasked(ask, 200) == []
     print("selftest ok")
 
