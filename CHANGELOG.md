@@ -6,6 +6,7 @@ patch version only fixes them.
 
 ## Unreleased
 
+- Rule 60: a fault seen again on an open issue gets a fix card when nobody is working on it; a comment alone starts nobody.
 - Rule 59: the one retry within 12 hours also applies after a monthly quota reset, not only after a raised limit.
 
 ## 3.0.0 — 2026-12-30
