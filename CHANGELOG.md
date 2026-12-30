@@ -4,6 +4,18 @@ Notable changes. Versions follow [semantic versioning](https://semver.org/): a m
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
 The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
+## 3.2.2 — 2026-12-31
+
+Fixes found in daily use.
+
+- `outbound-guard` no longer takes the middle of a session ID (a UUID) for an Aadhaar number.
+- `coding-run exec … -- codex review` waits for a free coding slot and the ChatGPT subscription like any other coding run.
+- `coding-run --resume` refuses a session started under another Claude login at once, and the summary shows Claude's own error.
+- `local-checks` decides between a quick and a long run from the pull request's files, and a stop lets the running step
+  remove its local database first.
+- `inbox` shows the question of a recorded admin decision, not the first sentence of its background.
+- The example admin assistant keeps its backups in `~/agents/backups/<date>/` instead of beside each file.
+
 ## 3.2.1 — 2026-12-30
 
 More hardening from a second security review.

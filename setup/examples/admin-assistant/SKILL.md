@@ -18,7 +18,7 @@ Read ~/agents/HANDOFF.md first, and check the live system before acting: this ma
 - Other services: <name, port, what for>.
 
 ## Any change
-1. Back up: `cp -a <file> <file>.bak-$(date +%F)`. Not the issue tracker's own files; use the `issues` commands.
+1. Back up: `mkdir -p ~/agents/backups/$(date +%F) && cp -a --parents --backup=numbered <absolute path> ~/agents/backups/$(date +%F)/`. Never a `.bak` copy beside the file. Not the issue tracker's own files; use the `issues` commands.
 2. Change it. Prefer `hermes [-p <name>] config set …` to editing by hand.
 3. Apply. Most settings are read each turn; plugins, secrets and services need a restart when idle:
    `sudo systemd-run --unit hermes-restart-idle --collect ~/.local/bin/hermes-restart-idle` (`hermes-restart-idle --dry-run` shows whether it is idle).

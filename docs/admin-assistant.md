@@ -132,7 +132,7 @@ The full list is in [`jobs.yaml`](../setup/jobs/jobs.yaml).
 | `~/agents/ADMIN-CHANGES.md` | Dated log: what changed, why, how to undo it |
 | `~/agents/issues/` | Open problems, questions for you, known harmless messages |
 | `~/agents/rules/` | Your own shared rules, written into every agent they apply to |
-| `<file>.bak-<date>` | A copy from before each change |
+| `~/agents/backups/<date>/` | Copies from before each change, under their full path |
 
 ## Risks
 
@@ -143,7 +143,7 @@ The full list is in [`jobs.yaml`](../setup/jobs/jobs.yaml).
   to ignore them, but that lowers the risk rather than removing it. Let another profile do the web reading.
 - **Keep a way in that doesn't need it.** When the gateway is down, so is the assistant. Keep SSH for yourself; a coding CLI
   on your own computer that can connect over SSH makes a good second administrator. `systemctl status agent-worker@hermes`
-  and the newest `.bak` file fix most failed changes.
+  and the newest copy in `~/agents/backups/` fix most failed changes.
 - **It never needs your passwords.** Seal secrets yourself, as the README describes, and don't paste them in chat.
 
 ## What we learned running it

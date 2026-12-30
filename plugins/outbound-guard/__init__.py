@@ -112,6 +112,16 @@ def _test_phone(text, m):
     return text[:m.start()].endswith("+") and bool(re.fullmatch(r"9199999\d{5}", m.group()))
 
 
+_UUID = re.compile(r"(?<![\w-])([0-9a-f]{8})-([0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3})-([0-9a-f]{12})(?![\w-])")
+
+
+def _uuid_middle(text, m):
+    """True when the match is exactly the three middle groups of a complete lower-case UUID (such as a coding session ID)
+    whose outer groups contain a hex letter. The same digits anywhere else, or in an all-digit look-alike, are still checked."""
+    return any(u.span(2) == m.span() and re.search("[a-f]", u.group(1)) and re.search("[a-f]", u.group(3))
+               for u in _UUID.finditer(text))
+
+
 def _issue_loop(text, m):
     """True for the number list of a read-only loop over exactly five 3-digit GitHub issues or PRs, e.g.
     'for n in 371 372 373 374 382; do gh issue view $n; done' (15 digits, can pass as a card number). The command may
@@ -141,7 +151,7 @@ def find(text, public_patterns=None):
             continue
         d = re.sub(r"\D", "", m.group())
         if len(d) == 12 and len(set(d)) > 1 and _verhoeff(d) and not _date_stamp(m.group()) \
-                and not _stamp_tail(text, m) and not _test_phone(text, m):
+                and not _stamp_tail(text, m) and not _test_phone(text, m) and not _uuid_middle(text, m):
             out.append(("Aadhaar number", f"********{d[-4:]}"))
     for m in PAN.finditer(text):
         out.append(("PAN", f"{m.group()[:2]}*******{m.group()[-1]}"))
@@ -338,4 +348,10 @@ if __name__ == "__main__":
     assert find(f"aadhaar {_p}") and find(f"+{_p[:4]} {_p[4:8]} {_p[8:]}")            # no '+', or spaced 4 4 4: checked
     _q = next(p for p in (f"9198765{i:05d}" for i in range(100)) if _verhoeff(p))
     assert find(f"+{_q}") and find(f"+{_p} aadhaar 2341 2341 2346")                  # other numbers: checked
+    _m = next(p for p in (f"2341-4{i:03d}-8123" for i in range(100)) if _verhoeff(p.replace("-", "")))   # passes Verhoeff
+    _u = f"9f2ab234-{_m}-cd41f0a1b2c3"
+    assert find(_u) == [] and pre_tool_call("terminal", {"command": f"git push; coding-run start x --resume {_u} --effort high"}) is None
+    assert find(f"id {_m}") and find(f"{_u} {_m}") and find(f"{_u} aadhaar 2341 2341 2346")      # outside the UUID: checked
+    assert find(f"12345678-{_m}-123456789012") and find(f"9f2ab234-{_m}-cd41") and find(f"9f2ab234-{_m}")   # not a full UUID
+    assert find(_u.replace(_m, _m.replace("-", " "))) and find(f"x-{_u}")                         # other shapes: checked
     print("selftest ok")

@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -177,8 +178,21 @@ def hosted_jobs(repo, sha):
             for j in api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"]]
 
 
-def is_quick(cfg, jobs):
-    return "long" in cfg and not {j["workflow"] for j in jobs if j["conclusion"] != "skipped"} & set(cfg["long"])
+def started_names(repo, number, sha, base):
+    """Names of the workflows this PR starts, from its files. Not from GitHub's run list, which lacks a run for some
+    seconds after the PR is marked ready, so a long check could be taken for a quick one."""
+    changed = out("gh", "api", f"repos/{repo}/pulls/{number}/files?per_page=100", "--paginate", "--jq", ".[].filename").splitlines()
+    names = set()
+    for f in api(f"repos/{repo}/contents/.github/workflows?ref={sha}"):
+        if re.search(r"\.ya?ml$", f["name"]):
+            wf = yaml.safe_load(base64.b64decode(api(f"repos/{repo}/git/blobs/{f['sha']}")["content"]))
+            if started_by_pr(wf, changed, base):
+                names.add(wf.get("name") or f["name"])
+    return names
+
+
+def is_quick(cfg, names):
+    return "long" in cfg and not names & set(cfg["long"])
 
 
 def why_not_local(repo, sha):
@@ -207,6 +221,21 @@ def why_not_local(repo, sha):
             "running": "GitHub's checks are queued or running: wait for them",
             "failed": "a GitHub check ran and failed: fix it, a local run doesn't replace it",
             "ran": "GitHub's checks passed on this head: nothing to replace"}[state]
+
+
+def stop_step(p, ask):
+    """Stop a step and what it started. It has its own process group, so a stop sent to this tool doesn't reach it.
+    SIGINT first, for `ask` seconds: scripts remove their local database then. A second signal can't interrupt this."""
+    old = [(s, signal.signal(s, signal.SIG_IGN)) for s in (signal.SIGINT, signal.SIGTERM)]
+    for sig, secs in ((signal.SIGINT, ask), (signal.SIGTERM, 8), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(secs)
+        except ProcessLookupError:
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    return old
 
 
 # --- run -----------------------------------------------------------------------------------------------------------
@@ -259,12 +288,12 @@ def run_job(name, wf, job, root, ctx, extra, skip, log):
             try:
                 code, note = p.wait(max(1, end - t0)), ""
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, 15)
-                try:
-                    p.wait(60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, 9)
+                for sig, handler in stop_step(p, 60):
+                    signal.signal(sig, handler)
                 code, note = 124, "stopped: over the time limit"
+            except BaseException as err:      # heavy-slot stops this tool: SIGINT leaves 90 s, SIGTERM alone 30 s
+                stop_step(p, 15 if isinstance(err, SystemExit) else 60)
+                raise
             rows.append((title, "fail" if code else "pass", time.monotonic() - t0, note or (f"exit {code}" if code else "")))
             failed = failed or bool(code) and not s.get("continue-on-error")
     finally:
@@ -355,7 +384,7 @@ def main(a):
             print(f"local-checks: refused: {reason}", file=sys.stderr)
             return 3
         if not a.dry_run:      # "supabase" in the command makes heavy-slot keep it apart from other database runs
-            how = ["--quick"] if is_quick(cfg, hosted_jobs(a.repo, sha)) else ["--max-run", "7200"]
+            how = ["--quick"] if is_quick(cfg, started_names(a.repo, a.pr, sha, pr["baseRefName"])) else ["--max-run", "7200"]
             os.execvp("heavy-slot", ["heavy-slot", *how, "--", sys.executable, os.path.realpath(__file__),
                                      str(a.pr), "--repo", a.repo, "--in-slot", *([] if how == ["--quick"] else ["--note", "supabase"])])
     os.makedirs(WORK, exist_ok=True)
@@ -428,8 +457,7 @@ def selftest():
     assert hosted_state([job("failure", ()), job("skipped", ())]) == "refused"
     assert hosted_state([job("failure", ()), job("failure")]) == "failed" and hosted_state([job("success")]) == "ran"
     assert hosted_state([job(None, (), "queued"), job("failure", ())]) == "running" and hosted_state([job("skipped", ())]) == "none"
-    some = [{"workflow": "docs", "conclusion": "failure"}, {"workflow": "db", "conclusion": "skipped"}]
-    assert is_quick({"long": ["db"]}, some) and not is_quick({"long": ["docs"]}, some) and not is_quick({}, some)
+    assert is_quick({"long": ["db"]}, {"docs"}) and not is_quick({"long": ["db"]}, {"docs", "db"}) and not is_quick({}, {"docs"})
     assert "[hidden]" in clean("key eyJhbGciOiJI.eyJpc3Mi.abc") and "ghp_" not in clean("ghp_abcdefghijkl")
     assert NO_CONNECTION.search("fatal: Failed to connect to github.com port 443 after 4 ms: Could not connect to server")
     assert NO_CONNECTION.search('Get "https://api.github.com/x": dial tcp 1.2.3.4:443: i/o timeout') and not NO_CONNECTION.search("HTTP 422")
@@ -459,10 +487,38 @@ steps:
         steps = run_job("t", {"env": {"X": "1"}}, spec, root, ctx, {"env": {"E": "1"}}, {"left out": "why"}, open(os.path.join(root, "log"), "w"))
         assert [s[1] for s in steps] == ["pass", "skip", "skip", "fail", "skip", "pass"], steps
         assert "All checks" in page("<h1>All checks</h1>", [("t", steps)], "<x>") and "&lt;x&gt;" in page("", [], "<x>")
+    for sig in (signal.SIGINT, signal.SIGTERM):      # stopping this tool stops the step, which cleans up first
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "t.sh"), "w") as fh:
+                fh.write("trap 'sleep 0.5; touch cleaned' EXIT\ntrap 'exit 1' INT TERM\necho $$ > pid.tmp\nmv pid.tmp pid\nsleep 60\ntouch next\n")
+            spec = {"steps": [{"name": "s", "run": "bash t.sh\ntouch next"}]}
+            child = os.fork()
+            if not child:
+                try:
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, on_term)
+                    run_job("t", {}, spec, root, ctx, {}, {}, open(os.path.join(root, "log"), "w"))
+                finally:
+                    os._exit(7)
+            for _ in range(200):
+                if os.path.exists(os.path.join(root, "pid")):
+                    break
+                time.sleep(0.05)
+            with open(os.path.join(root, "pid")) as fh:
+                step = int(fh.read())
+            os.kill(child, sig)
+            os.waitpid(child, 0)
+            assert os.path.exists(os.path.join(root, "cleaned")) and not os.path.exists(os.path.join(root, "next")), sig
+            assert not os.path.exists(f"/proc/{step}"), sig
     print("local-checks selftest ok")
 
 
+def on_term(*_):
+    sys.exit(143)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, on_term)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("pr", type=int, nargs="?")
     p.add_argument("--repo")

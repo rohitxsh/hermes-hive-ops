@@ -543,7 +543,8 @@ def route_requests(reqs, people, default):
               or re.search(r"\bno\b[^.;]*\bhuman (?:decision|action|input)(?: is)?(?: now| needed)?\s*(?:[.;]|$)", note, re.I)):
             continue   # the note says nobody is needed and names no one it waits on
         else:
-            out.append((default, dict(it, summary="Needs you: " + first_sentence(note)) if note else it))
+            ask = re.search(r"\bAsk:\s*\S.*", note, re.S)   # the question itself, not the first sentence of the background
+            out.append((default, dict(it, summary=ask.group(0) if ask else "Needs you: " + first_sentence(note)) if note else it))
     return out
 
 
@@ -559,6 +560,14 @@ def admin_requests(path=f"{H}/agents/issues/open.md", now=None, min_hours=0.5,
             if isinstance(r, dict):
                 notes[k] = (r.get("note") or "").strip()
     except (OSError, ValueError, AttributeError):
+        pass
+    try:   # decisions.md, beside the issue list, holds the full question of an issue marked "asked"
+        for part in re.split(r"(?m)^(?=## )", open(os.path.join(os.path.dirname(path), "decisions.md"), encoding="utf-8").read()):
+            ask = re.search(r"\bAsk:\s*\S.*", part)
+            for k in re.findall(r"\b[0-9a-f]{6}\b", part.split("\n", 1)[0]):
+                if ask and k in notes and "Ask:" not in notes[k]:
+                    notes[k] = f"{notes[k]} {ask.group(0)}".strip()
+    except OSError:
         pass
     now = now or time.time()
     out, section = [], ""
@@ -733,6 +742,12 @@ def selftest():
         assert route_requests([dict(base, note="The team owns it. No redeploy, settings change, or human decision.")], ppl, "r") == []
         assert route_requests([dict(base, note="No human decision was recorded; choose A or B.")], ppl, "r")[0][0] == "r"
         assert route_requests([dict(base, note="")], ppl, "r")[0] == ("r", dict(base))
+        # a decision recorded in decisions.md reaches the person as its question
+        json.dump({"abc123": {"outcome": "asked", "note": "Decision recorded: two options, nothing applied."}}, open(f"{d}/h.json", "w"))
+        open(f"{d}/decisions.md", "w").write("# Open\n\n## 2026-12-04 · abc123 · Guard\n\n1. Yes.\n\nNext owner: R. Ask: Approve option 1, or keep the rule?\n\n"
+                                             "## 2026-12-03 · def456 · Other\n\nAsk: Something else?\n")
+        asked = route_requests(admin_requests(md, now, state=f"{d}/h.json"), ppl, "r")
+        assert [(k, i["summary"]) for k, i in asked] == [("r", "Ask: Approve option 1, or keep the rule?")], asked
     later = items_from([{"id": "c1", "title": "LATER-1 backlog", "status": "scheduled",
                          "reason": "waiting on Bee for separate post-launch backlog prioritization."}],
                        [], [{"key": "b", "name": "Bee", "discord": "9", "aliases": ["Bee"]}], "b", r"(?i)LATER")

@@ -74,7 +74,7 @@ def max_coding_runs():
 
 
 def live_coding_cli_runs():
-    """Number of live non-interactive coding CLI processes (claude -p, codex exec), or None if /proc is unreadable."""
+    """Number of live non-interactive coding CLI runs, including Codex reviews, or None if /proc is unreadable."""
     try:
         pids = [p for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
@@ -99,7 +99,13 @@ def is_coding_cli(argv):
         return False
     if "claude" in names and "-p" in names[names.index("claude"):]:
         return True
-    return any(x.startswith("codex") for x in names) and "exec" in names
+    # Match a Codex executable or its Node entry point, not a parent command
+    # that merely mentions Codex (such as `coding-run exec ... -- codex review`).
+    args = names[1:] if names and names[0] in ("node", "nodejs") else names
+    if args and args[0].startswith("codex"):
+        return "exec" in args[1:] or args[1:2] == ["review"]
+    # Keep counting legacy wrapped coding commands, but not launcher parents for reviews.
+    return any(x.startswith("codex") and "exec" in names[i + 1:] for i, x in enumerate(names))
 
 
 def count_coding_runs(procs):

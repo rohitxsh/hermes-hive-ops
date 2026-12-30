@@ -8,6 +8,7 @@ runs died with `claude: command not found` because PATH was missing).
   coding-run exec NAME --cwd DIR [--heavy] -- COMMAND [ARG ...]
                              any other long command (local precheck, build, test suite) the same way: detached, NAME.log,
                              RUNNING then DONE <exit code>, last log lines as the summary, same wake and status
+                             Direct `codex review` uses the subscription quota gate and coding-run queue.
   coding-run status NAME     state line, then the run's summary; exit 0 done ok, 1 done failed, 2 running, 3 unknown
   coding-run wait NAME [--timeout SECONDS]   block until the run is DONE (default 6 h), then the same as status; for an
                              interactive chat run it as one background terminal job with notify_on_complete
@@ -27,7 +28,8 @@ QUEUED instead (a card was woken 5 times and lost the slot each time): it starts
 served, and its status says "RUNNING waiting for slot/gate" until then, so park on it as usual. If quota runs out or
 24 h pass while it waits, it ends as DONE 75 without starting. When the gate answers "ok api-key" (both subscriptions out
 and the owner allowed it), a --codex run uses the OpenAI API key for that run only; its summary says so. Mythos coding runs take ~/.local/state/mythos.lock
-themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4). --heavy
+themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4), and so is a
+--resume of a session from another Claude login (exit 5: start a new run with the full context instead). --heavy
 runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
 """
 import argparse
@@ -43,6 +45,7 @@ import sys
 import tempfile
 
 H = os.path.expanduser("~")
+CLAUDE_HOME = H   # where Claude Code keeps its sign-in and sessions
 RUNS = os.environ.get("CODING_RUN_DIR", f"{H}/.local/state/claude-runs")
 PATH = f"{H}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
 NAME = re.compile(r"^[\w.-]{1,120}$")
@@ -97,6 +100,21 @@ def pinned_model(engine, model):
     return model if model in allowed else default
 
 
+def other_login(session):
+    """True when a Claude Code session belongs to another account than the one signed in now: Claude Code refuses to
+    resume it. False when it is the same account or can't be told."""
+    try:
+        now = json.load(open(f"{CLAUDE_HOME}/.claude.json"))["oauthAccount"]["accountUuid"]
+        owner = ""
+        for path in glob.glob(f"{CLAUDE_HOME}/.claude/projects/*/{glob.escape(session)}.jsonl"):
+            for line in open(path):
+                if line.startswith('{"type":"session-owner"'):
+                    owner = json.loads(line).get("accountUuid") or owner
+        return bool(now and owner and owner != now)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def command(spec, p):
     """The engine command line for a spec (the prompt text is passed as an argument, never through a shell)."""
     if spec["engine"] == "cmd":
@@ -135,7 +153,7 @@ def summarize(spec, p, rc):
     if spec["engine"] == "claude":
         try:
             r = json.loads(open(p["json"]).read().strip().splitlines()[-1])
-            sid, text = r.get("session_id", ""), str(r.get("result", ""))
+            sid, text = r.get("session_id", ""), str(r.get("result") or "\n".join(map(str, r.get("errors") or [])))
             if r.get("is_error"):
                 text = "ERROR: " + text
         except (OSError, ValueError, IndexError):
@@ -237,6 +255,9 @@ def execute(name):
         cmd = ["heavy-slot", "--"] + cmd
     out = {"codex": p["jsonl"], "cmd": p["log"]}.get(spec["engine"], p["json"])
     env = child_env()
+    if spec.get("codex_review"):
+        for key in API_KEYS:
+            env.pop(key, None)
     try:
         if spec.get("api_key"):
             env["CODEX_API_KEY"] = openai_key()
@@ -255,16 +276,27 @@ def execute(name):
 
 def ask_gate(spec):
     """(exit code, answer) of the quota gate for this run."""
-    flag = "--codex-cli" if spec["engine"] == "codex" else "--claude-code"
+    review = spec.get("codex_review")
+    flag = "--codex-cli" if spec["engine"] == "codex" or review else "--claude-code"
     cmd = ["quota-status", "--gate", flag] + (["--model", spec["model"]] if spec.get("model") and flag == "--claude-code" else [])
-    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=PATH))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=PATH))
+    except OSError:
+        if review:
+            return 1, "paused: Codex review quota gate unavailable"
+        raise
+    if review:
+        if r.returncode == 0 and r.stdout.startswith("ok api-key"):
+            return 1, "paused: Codex review requires subscription quota (API credits not used)"
+        if r.returncode not in (0, 1) or not r.stdout.strip():
+            return 1, "paused: Codex review quota gate unavailable"
     spec["api_key"] = spec["engine"] == "codex" and r.returncode == 0 and r.stdout.startswith("ok api-key")
     return r.returncode, r.stdout.strip()
 
 
 def gate(spec):
     """Refuse (exit 3) on a pause; True when the run must queue because only the slots are full."""
-    if spec["no_gate"] or not shutil.which("quota-status", path=PATH):
+    if spec["no_gate"] or (not spec.get("codex_review") and not shutil.which("quota-status", path=PATH)):
         return False
     rc, why = ask_gate(spec)
     if rc == 1 and slots_full(why):
@@ -297,9 +329,16 @@ def start(a):
         if pid_alive(old):
             sys.exit(print(f"coding-run: {a.name} is still running (pid {old.get('pid')})", file=sys.stderr) or 4)
     if getattr(a, "argv", None) is not None:
-        spec = {"engine": "cmd", "argv": a.argv, "cwd": os.path.abspath(a.cwd), "heavy": a.heavy, "no_gate": True}
+        review = os.path.basename(a.argv[0]) == "codex" and a.argv[1:2] == ["review"]
+        spec = {"engine": "cmd", "argv": a.argv, "cwd": os.path.abspath(a.cwd), "heavy": a.heavy,
+                "no_gate": not review, "codex_review": review}
+        spec["queued"] = gate(spec)
     else:
         engine = "codex" if a.codex else "claude"
+        if engine == "claude" and a.resume and other_login(a.resume):
+            sys.exit(print(f"coding-run: not started: session {a.resume} was started under another Claude login than the one "
+                           "signed in now, so Claude Code won't resume it. Start a new run without --resume and put the full "
+                           "context in the prompt (what is done, what is left, branch and PR).", file=sys.stderr) or 5)
         spec = {"engine": engine, "cwd": os.path.abspath(a.cwd), "model": pinned_model(engine, a.model), "effort": a.effort,
                 "resume": a.resume, "max_turns": a.max_turns, "heavy": a.heavy, "no_gate": a.no_gate}
         spec["queued"] = gate(spec)
@@ -533,7 +572,7 @@ def selftest_mythos(d, spec):
 
 
 def selftest():
-    global RUNS, PATH
+    global RUNS, PATH, CLAUDE_HOME
     d = tempfile.mkdtemp()
     RUNS, bin_ = f"{d}/runs", f"{d}/bin"
     os.makedirs(bin_)
@@ -563,6 +602,22 @@ def selftest():
     assert state("t1") == "DONE 0", state("t1")
     assert "session_id: s-123" in open(p["summary"]).read() and status("t1") == 0
     assert wait("t1", 1) == 0
+    # a resume that Claude Code refuses: the reason reaches the summary; a session of another login is refused up front
+    open(p["json"], "w").write('{"is_error": true, "session_id": "s-1", "errors": ["Failed to resume session: x"]}\n')
+    summarize(spec, p, 1)
+    assert "ERROR: Failed to resume session: x" in open(p["summary"]).read()
+    CLAUDE_HOME = f"{d}/home"
+    os.makedirs(f"{CLAUDE_HOME}/.claude/projects/p")
+    json.dump({"oauthAccount": {"accountUuid": "A"}}, open(f"{CLAUDE_HOME}/.claude.json", "w"))
+    for s_id, who in (("s-a", "A"), ("s-b", "B")):
+        with open(f"{CLAUDE_HOME}/.claude/projects/p/{s_id}.jsonl", "w") as fh:
+            fh.write(f'{{"type":"session-owner","accountUuid":"{who}"}}\n{{"type":"user"}}\n')
+    assert [other_login(x) for x in ("s-a", "s-b", "s-none")] == [False, True, False]
+    try:
+        start(argparse.Namespace(**dict(vars(a), name="t1b", resume="s-b")))
+        raise AssertionError("a session of another login was resumed")
+    except SystemExit as e:
+        assert e.code == 5 and not state("t1b"), e.code
     json.dump({"engine": "cmd", "argv": ["sh", "-c", "echo line1; echo line2; exit 3"], "cwd": d, "heavy": False}, open(paths("t2")["spec"], "w"))
     open(paths("t2")["status"], "w").write("RUNNING x\n")
     execute("t2")
