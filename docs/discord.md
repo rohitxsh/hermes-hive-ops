@@ -78,6 +78,7 @@ None of these use a model except the evening update. Tools without a command in 
 |---|---|---|
 | Alerts, failed jobs, self-check | `#assistant` | when something is wrong (set by `ADMIN_DELIVER`) |
 | [GitHub activity](#github-activity) | a thread in the team channel | every 5 minutes, only news |
+| [CI activity](#ci-activity) | `#ci-activity` | every 2 minutes, only news |
 | [Board activity](#board-activity) | a thread in the team channel | every 2 minutes, only news |
 | [Personal inbox](#personal-inbox) | `#inbox`, one post per person | 09:30, and when something new waits on them |
 | Evening update | the team channel | daily, see [team-jobs.md](../setup/examples/roles/team-jobs.md) |
@@ -105,6 +106,22 @@ Pushes, labels and inline review comments are left out, and it mentions nobody. 
 4. Open an issue and comment on it. Both show up within about 10 minutes; GitHub's event feed runs a little behind its website.
 
 One thread can follow several repositories. The daily self-check reports the feed when it keeps failing.
+
+### CI activity
+
+Shows every pipeline when it starts and when it ends: GitHub Actions on any runner (GitHub's, Blacksmith, your own),
+checks other services put on a branch (such as Cloudflare builds), and the checks agents run on the machine itself.
+Pipelines of one pull request with the same result share a line. It keeps CI failures out of `#assistant`.
+
+1. Create a channel `ci-activity` with the same access as the agents' channels, and copy its ID.
+2. Add a `ci` block to `~/agents/github-activity/config.json`; `branches` and `local` are optional:
+   ```json
+   "ci": {"channel": "<channel id>", "repos": ["<org/repo>"], "branches": {"<org/repo>": ["<deploy branch>"]},
+          "local": "local-checks|precheck"}
+   ```
+3. Run `github-activity ci` once (it only remembers the current position), then add to `crontab -e`:
+   `*/2 * * * * $HOME/.local/bin/github-activity ci >> $HOME/.local/state/ci-activity.log 2>&1`
+4. Set `"ci_feed": true` in `~/agents/attention/config.json`, so `attention` stops posting CI failures to `#assistant`.
 
 ### Board activity
 

@@ -4,6 +4,8 @@ to one Discord thread, so people see what agents and the team posted on GitHub w
 
   github-activity            post new activity since the last run (run every few minutes from cron)
   github-activity --init     remember the current position without posting (first install)
+  github-activity ci         post pipeline starts and results to the CI channel (cron, every 2 minutes); the first run
+                             only remembers the current position
   github-activity --selftest
 
 Config ~/agents/github-activity/config.json: {"repos": ["owner/repo"], "thread": "<discord thread id>",
@@ -12,12 +14,22 @@ full text on GitHub); everyone else's show a short excerpt. Code pushes, labels,
 comments are left out. Reads GitHub with `gh`; posts with the gateway's sealed Discord bot token (never printed),
 mentions disabled and link previews off. State (last event id per repo) is in ~/agents/github-activity/state.json.
 GitHub's events feed can lag a few minutes behind the website.
+
+`ci` needs "ci" in the config: {"channel": "<id>", "repos": ["owner/repo"], "branches": {"owner/repo": ["deploy"]},
+"local": "local-checks|precheck"}. It covers GitHub Actions on any runner (GitHub, Blacksmith, your own), the checks
+other services put on the named branches (such as Cloudflare builds), and the coding-run runs on this machine whose command
+matches "local". Runs with the same outcome share a line; skipped ones are left out. State: ci-state.json. With this
+feed on, set "ci_feed": true in ~/agents/attention/config.json so the same failures aren't posted there as well.
 """
+import datetime as dt
+import glob
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 
 D = os.path.expanduser("~/agents/github-activity")
@@ -160,6 +172,207 @@ def run_repo(repo, cfg, state, agents, init):
         state[repo] = pos
 
 
+# ---------- pipelines ----------
+RESULT = {"success": ("✅", "passed"), "neutral": ("✅", "passed"), "failure": ("❌", "failed"), "timed_out": ("❌", "timed out"),
+          "startup_failure": ("❌", "could not start"), "cancelled": ("🚫", "cancelled"), "stale": ("🚫", "expired"),
+          "action_required": ("✋", "needs approval to run")}
+LOCAL_RC = {0: "success", 143: "cancelled", 124: "timed_out", 125: "startup_failure", 75: "stale"}
+HOSTED = re.compile(r"^(ubuntu|windows|macos)-", re.I)
+RUNS = os.path.expanduser("~/.local/state/claude-runs")
+
+
+def api(path):
+    r = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise OSError(f"github-activity ci: {path}: {r.stderr.strip()[:200]}")
+    return json.loads(r.stdout)
+
+
+def stamp(t):
+    return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp() if t else 0
+
+
+def took(seconds):
+    m = round(seconds / 60)
+    return "" if seconds <= 0 else "under a minute" if m < 1 else f"{m} min" if m < 90 else f"{m // 60} h {m % 60} min"
+
+
+def platform(jobs):
+    names = set()
+    for j in jobs:
+        labels, runner = j.get("labels") or [], j.get("runner_name") or ""
+        if j.get("conclusion") == "skipped":
+            continue
+        if any("blacksmith" in x.lower() for x in labels):
+            names.add("Blacksmith")
+        elif labels and not HOSTED.match(labels[0]):
+            names.add(runner or labels[0])
+        else:
+            names.add("GitHub")
+    return " + ".join(sorted(names)) or "GitHub"
+
+
+def refused(jobs):
+    """GitHub never started the failed jobs: no runner and no steps."""
+    bad = [j for j in jobs if j.get("conclusion") == "failure"]
+    return bool(bad) and all(not j.get("steps") and not j.get("runner_name") for j in bad)
+
+
+def news(items, seen):
+    """(items to post, new state). An item is posted once when it starts and once when it ends; one that did both since
+    the last poll gets only its result. The state keeps "started"/"done" per key."""
+    out, state = [], dict(seen)
+    for i in items:
+        k, was = i["key"], seen.get(i["key"], {}).get("s")
+        now = "done" if i["done"] else "started" if i["running"] else None
+        if not now or was == "done" or was == now:
+            continue
+        state[k] = {"s": now, "t": seen.get(k, {}).get("t") or i.get("start") or time.time(), "at": time.time()}
+        if i["result"] != "skipped":
+            out.append(dict(i, start=state[k]["t"]))
+    return out, state
+
+
+def ci_lines(items):
+    """One line per pull request or branch, outcome and platform, naming its pipelines."""
+    groups = {}
+    for i in items:
+        icon, word = RESULT.get(i["result"], ("❔", i["result"])) if i["done"] else ("▶️", "started")
+        if i.get("refused"):
+            icon, word = "⚪", "not started: " + i["refused"]
+        groups.setdefault((icon, i["repo"], i["what"], word, i["on"]), []).append(i)
+    out = []
+    for (icon, repo, what, word, on), g in groups.items():
+        names = ", ".join(f"[{i['name']}](<{i['url']}>)" if i.get("url") else i["name"] for i in g)
+        longest = took(max((i["end"] - i["start"] for i in g if i["done"] and i.get("end") and i.get("start")), default=0))
+        where = f"**{repo}** {what} ·" if what else f"**{repo}** ·"
+        out.append(f"{icon} {where} {names} {word} · {on}" + (f" · {longest}" if longest and icon != "⚪" else ""))
+    return out
+
+
+def action_items(repo):
+    out = []
+    # shortcut: a re-run of something older than the newest 100 runs is missed; page further if that ever matters
+    for r in api(f"repos/{repo}/actions/runs?per_page=100")["workflow_runs"]:
+        key = f"{r['id']}:{r.get('run_attempt') or 1}"
+        prs, title = r.get("pull_requests") or [], re.sub(r"[\[\]`*<>]+", "", r.get("display_title") or "").strip()
+        what = f"PR #{prs[0]['number']}" if prs else f"`{r['head_branch']}`"
+        if title and title != r["name"]:
+            what += " " + (title if len(title) <= 60 else title[:59].rstrip() + "…")
+        i = {"key": key, "repo": repo.split("/")[1], "what": what, "name": r["name"], "url": r["html_url"], "on": "GitHub",
+             "done": r["status"] == "completed", "running": r["status"] == "in_progress", "result": r["conclusion"],
+             "start": stamp(r.get("run_started_at")), "end": stamp(r.get("updated_at")), "id": r["id"], "full": repo}
+        out.append(i)
+    return out
+
+
+def details(i):
+    """Where a run ran, and whether GitHub refused it. Asked only for runs that get posted."""
+    if "id" not in i:
+        return i
+    jobs = api(f"repos/{i['full']}/actions/runs/{i['id']}/attempts/{i['key'].split(':')[1]}/jobs?per_page=100")["jobs"]
+    i["on"] = platform(jobs)
+    if i["done"] and i["result"] == "failure" and refused(jobs):
+        bad = next(j for j in jobs if j.get("conclusion") == "failure")
+        notes = " ".join(a.get("message") or "" for a in api(f"repos/{i['full']}/check-runs/{bad['id']}/annotations"))
+        i["refused"] = "Actions minutes or budget used up" if re.search(r"billing|spending limit|payment", notes, re.I) else "no runner took it"
+    return i
+
+
+def branch_items(repo, branch):
+    try:
+        checks = api(f"repos/{repo}/commits/{branch}/check-runs?per_page=100")["check_runs"]
+    except OSError as e:
+        if "HTTP 422" in str(e) or "HTTP 404" in str(e):   # the branch doesn't exist yet
+            return []
+        raise
+    return [{"key": f"check:{c['id']}", "repo": repo.split("/")[1], "what": f"`{branch}`", "name": c["name"],
+             "url": c.get("details_url") or c.get("html_url"), "on": c["app"]["name"], "done": c["status"] == "completed",
+             "running": c["status"] == "in_progress", "result": c["conclusion"], "start": stamp(c.get("started_at")),
+             "end": stamp(c.get("completed_at"))} for c in checks if c["app"]["slug"] != "github-actions"]
+
+
+def local_items(match, folder=RUNS):
+    out = []
+    for f in glob.glob(f"{folder}/*.status"):
+        name = os.path.basename(f)[:-7]
+        try:
+            changed, status = os.path.getmtime(f), open(f).read().strip()
+            if time.time() - changed > 2 * 86400 and status.startswith("DONE"):
+                continue
+            spec = json.load(open(f"{folder}/{name}.spec"))
+        except (OSError, ValueError):   # cleaned up or being written right now: the next poll sees it
+            continue
+        argv = [str(a) for a in spec.get("argv") or []]
+        if spec.get("engine") != "cmd" or not any(re.search(match, a) for a in argv if " " not in a):
+            continue
+        done, run = re.match(r"DONE (-?\d+)", status), re.match(r"RUNNING (\d\S+)", status)
+        cmd = " ".join(argv)
+        pr = re.search(r"\blocal-checks (\d+) --repo \S+/(\S+)", cmd)
+        born = re.search(r"-(\d{10})\.scope$", spec.get("unit") or "")
+        out.append({"key": f"local:{name}:{born[1] if born else ''}", "repo": pr[2] if pr else "local", "what": f"PR #{pr[1]}" if pr else "",
+                    "name": "local checks" if pr else f"`{name}`", "on": "agents' machine", "done": bool(done), "running": bool(run),
+                    "result": LOCAL_RC.get(int(done[1]), "failure") if done else None,
+                    "start": stamp(run[1]) if run else int(born[1]) if born else 0, "end": changed})
+    return out
+
+
+def ci():
+    cfg = json.load(open(f"{D}/config.json"))["ci"]
+    sp = f"{D}/ci-state.json"
+    state = json.load(open(sp)) if os.path.exists(sp) else {}
+    sources = {repo: (lambda repo=repo: action_items(repo)) for repo in cfg.get("repos", [])}
+    for repo, branches in cfg.get("branches", {}).items():
+        for b in branches:
+            sources[f"{repo}@{b}"] = lambda repo=repo, b=b: branch_items(repo, b)
+    if cfg.get("local"):
+        sources["local"] = lambda: local_items(cfg["local"])
+    post_items, failed = [], []
+    for name, fetch in sources.items():
+        try:
+            items = fetch()
+            new, after = news(items, state.get(name, {}))
+            if name in state:     # a new source only remembers its position
+                post_items += [details(i) for i in new]
+        except (OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:   # one source must not hold back the others
+            failed.append(f"{type(e).__name__}: {e}")
+            continue
+        listed = {i["key"] for i in items}
+        state[name] = {k: v for k, v in after.items() if k in listed or v["at"] > time.time() - 7 * 86400}
+    for text in chunks(sorted(ci_lines(post_items), key=lambda l: l.startswith("▶️"))):
+        post(cfg["channel"], text)
+    with open(sp + ".tmp", "w") as fh:
+        json.dump(state, fh)
+    os.replace(sp + ".tmp", sp)
+    if failed:
+        sys.exit("\n".join(failed))
+
+
+def ci_selftest():
+    run = lambda k, done, result=None, **kw: dict({"key": k, "repo": "app", "what": "PR #5", "name": k, "url": "https://x/" + k, "on": "GitHub",
+                                                   "done": done, "running": not done, "result": result, "start": 1000, "end": 1240}, **kw)
+    new, st = news([run("a", False), run("b", True, "success"), run("s", True, "skipped"), run("q", False, running=False)], {})
+    assert [i["key"] for i in new] == ["a", "b"] and "q" not in st       # queued isn't started yet; skipped is never posted
+    assert news([run("a", False), run("b", True, "success"), run("s", True, "skipped")], st)[0] == []     # nothing repeats
+    new, st = news([run("a", True, "failure")], st)
+    assert ci_lines(new) == ["❌ **app** PR #5 · [a](<https://x/a>) failed · GitHub · 4 min"], ci_lines(new)
+    assert news([run("a", False)], st)[0] == []                          # a late "running" answer doesn't reopen it
+    two = ci_lines([run("a", True, "failure", refused="budget used up"), run("b", True, "failure", refused="budget used up"), run("c", False)])
+    assert len(two) == 2 and "[a](<https://x/a>), [b](<https://x/b>) not started: budget used up" in two[0] and "started" in two[1], two
+    assert platform([{"labels": ["blacksmith-2vcpu-ubuntu-2404"]}, {"labels": ["ubuntu-latest"], "conclusion": "skipped"}]) == "Blacksmith"
+    assert platform([{"labels": ["ubuntu-24.04-arm"]}]) == "GitHub" and platform([{"labels": ["self-hosted", "ARM64"], "runner_name": "pi"}]) == "pi"
+    assert refused([{"conclusion": "failure", "steps": []}]) and not refused([{"conclusion": "failure", "steps": [1], "runner_name": "r"}])
+    with tempfile.TemporaryDirectory() as d:
+        for name, status, argv in (("one", "DONE 0", ["local-checks", "12", "--repo", "o/app"]), ("two", "RUNNING waiting for slot/gate x", ["tool/precheck"]),
+                                   ("three", "DONE 1", ["bash", "-c", "read about precheck"])):
+            open(f"{d}/{name}.status", "w").write(status + "\n")
+            json.dump({"engine": "cmd", "argv": argv, "unit": f"coding-run-{name}-1700000000.scope"}, open(f"{d}/{name}.spec", "w"))
+        got = {i["name"]: i for i in local_items("local-checks|precheck", d)}
+        assert set(got) == {"local checks", "`two`"} and got["local checks"]["what"] == "PR #12" and got["local checks"]["result"] == "success"
+        assert not got["`two`"]["running"] and not got["`two`"]["done"]
+    print("github-activity ci selftest: ok")
+
+
 def selftest():
     actor = {"login": "bot1"}
     repo = {"name": "o/r"}
@@ -190,6 +403,7 @@ def selftest():
     parts = chunks(["a" * 1000, "b" * 1000, "c" * 10])
     assert len(parts) == 2 and all(len(p) <= LIMIT for p in parts)
     print("github-activity selftest: ok")
+    ci_selftest()
 
 
 if __name__ == "__main__":
@@ -198,6 +412,8 @@ if __name__ == "__main__":
         selftest()
     elif arg == ["--init"]:
         run(init=True)
+    elif arg == ["ci"]:
+        ci()
     elif not arg:
         run()
     else:

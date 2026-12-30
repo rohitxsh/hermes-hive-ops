@@ -6,6 +6,7 @@ patch version only fixes them.
 
 ## Unreleased
 
+- `github-activity ci`: posts every pipeline's start and result to one channel: GitHub Actions on any runner, other services' checks on named branches, and checks run on the machine. With `"ci_feed": true`, `attention` no longer posts CI failures to `#assistant`. Setup in `docs/discord.md`.
 - `local-supabase start`: when another stack holds the machine's only slot, the message says it is a queue and how to wait longer, so agents wait instead of reporting a fault.
 - `workspace-clean`: also stops forgotten headless test browsers that Flutter started, once they are over 24 hours old and no card, test, coding run or debugger uses them. Preview with `python3 workspace-clean.py --flutter-browsers-only --dry-run`.
 - `kanban-reschedule-apply.py`: re-parking a scheduled card with a new reason also updates its wake-up time. Before, a card moved from a date to an event still woke on the old date. Run the patch again; it upgrades an installed copy.

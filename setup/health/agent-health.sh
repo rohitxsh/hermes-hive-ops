@@ -505,6 +505,9 @@ PY
 gl="$HOME/.local/state/github-activity.log"; gs="$HOME/agents/github-activity/state.json"
 [ -s "$gl" ] && [ -n "$(find "$gl" -mmin -1440)" ] && ! { [ -s "$gs" ] && [ "$gs" -nt "$gl" ]; } \
   && p+=("GitHub activity feed failing: see ~/.local/state/github-activity.log")
+gl="$HOME/.local/state/ci-activity.log"; gs="$HOME/agents/github-activity/ci-state.json"
+[ -s "$gl" ] && [ -n "$(find "$gl" -mmin -1440)" ] && ! { [ -s "$gs" ] && [ "$gs" -nt "$gl" ]; } \
+  && p+=("CI activity feed failing: see ~/.local/state/ci-activity.log")
 if [ ${#p[@]} -gt 0 ]; then
   echo "$(hostname) self-check found ${#p[@]} problem(s):"; printf -- '- %s\n' "${p[@]}"; exit 1
 fi

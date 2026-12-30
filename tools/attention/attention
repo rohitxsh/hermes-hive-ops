@@ -1815,7 +1815,8 @@ def check():
         except Exception as e:  # one broken source must not hide the others
             events.append((f"error:{fn.__name__}:{TODAY}", f"⚠️ attention: {fn.__name__} failed: {type(e).__name__}: {e}"))
     try:
-        events += ci_events(state)
+        if not load("config.json", {}).get("ci_feed"):   # `github-activity ci` posts every pipeline to its own channel
+            events += ci_events(state)
     except Exception as e:
         events.append((f"error:ci:{TODAY}", f"⚠️ attention: CI check failed: {type(e).__name__}: {e}"))
     events = [(k, m) for k, m in events if k not in sent]
