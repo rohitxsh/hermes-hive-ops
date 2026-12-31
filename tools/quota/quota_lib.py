@@ -485,6 +485,8 @@ def describe(windows):
 def run_allowed(providers, auto, getu, capped=(), paid=False):
     """(allowed, reason) for scheduled work of a profile. ``capped``: providers capped wherever they are (auto caps on).
     ``paid`` (paid_ok): a paid API provider still ahead in the chain keeps work running past every cap."""
+    # a paid backup without balance is no backup: the subscription behind it still counts as the second provider
+    providers = [p for p in providers if not (p in PAID_API and used_up(getu(p)))] or providers
     if not providers:
         return True, ""
     i = active_index(providers, getu)
@@ -539,7 +541,7 @@ _REJECT = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*Model entitlement
 # The whole account refuses every request (subscription billing, an unfunded API key): no model change helps.
 _BLOCKED = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ .*\bprovider=(\S+) .*(?:OAuth authentication is currently not "
                       r"allowed|payment is past due|credit balance is too low|requires available credits|"
-                      r"Usage credits are required)")
+                      r"Usage credits are required|HTTP 402\b)")
 PROBE_EVERY = 1800       # seconds between live probes of a provider that refused for billing
 BILLING_PROBES = os.path.join(HERMES_DIR, "quota-billing.json")  # {provider: {"at": time, "ok": answered}}
 
@@ -862,6 +864,12 @@ def selftest():
                  "model=m summary=HTTP 403: Claude Code can't use your Claude subscription, usually because a payment is past due\n")
     assert _BLOCKED.match(f"{old},6 WARNING [x] agent.conversation_loop: API call failed (attempt 1/3, not retryable) "
                           "provider=nous model=m summary=HTTP 404: Model 'x' requires available credits. Your account balance")
+    assert _BLOCKED.match(f"{old},7 WARNING [x] agent.conversation_loop: API call failed (attempt 1/3, not retryable) "
+                          "provider=deepseek base_url=u model=m summary=HTTP 402: Insufficient Balance (request_id: 1)")
+    empty = [_window("failing", 100, None)]
+    dry = ["openai-codex", "deepseek", "claude-y"]              # the paid backup in the middle has no balance left
+    assert run_allowed(dry, False, fake({"openai-codex": empty, "deepseek": empty, "claude": ok}), paid=True)[0]
+    assert not run_allowed(dry, False, fake({"openai-codex": empty, "deepseek": empty, "claude": empty}), paid=True)[0]
     far, calls = time.time() + 2 * REJECT_WINDOW, []
     refuse = lambda p, h: calls.append(p) or False
     assert set(recent_failures(blocked, prober=refuse)) == {"claude-sub"} and calls == ["claude-sub"]

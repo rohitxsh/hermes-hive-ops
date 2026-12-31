@@ -10,6 +10,9 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
   "No person needed:". Status updates without a question used to appear in the owner's inbox as "Needs you". Update the
   issue handler job's prompt from `setup/jobs/issue-handler.md` too.
 - `release-announce` links straight to the Android download and says how to install it over the current app.
+- `quota-status` and the quota guard notice a paid backup that ran out of balance (`HTTP 402`). It used to read as
+  "answering now", so scheduled jobs kept starting and failing. The subscription behind it now takes its place in the order.
+- `workspace-clean` removes the emulator disks of finished cards in `~/work/tmp` after a day (about 2 GB each).
 
 ## 3.2.3 — 2026-12-31
 

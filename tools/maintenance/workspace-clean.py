@@ -18,6 +18,7 @@ This removes:
     folders too, when git ignores the directory and tracks nothing in it. Nothing else in the checkout is touched;
   - inside any card that is not running: Android emulator disks (`*.avd`) untouched for RUN_DAYS, about 1.5 GB each and
     made anew by the next test (five in three parked cards);
+  - in ~/work/tmp/<card>...: emulator disks of a card that is done or archived, untouched for AVD_HOURS (default 24);
   - in /tmp and ~/work/tmp: directories this user owns that nothing touched for TMP_DAYS (default 3) / WORK_TMP_DAYS (default 2), except system, tmux, Claude and
     Hermes folders;
   - in ~/work/<project>/ and ~/work/<project>/*-worktrees/: dated git worktrees (a `.git` file, a date in the name)
@@ -74,6 +75,7 @@ KEEP_RUNS = int(os.environ.get("WORKSPACE_KEEP_RUNS", 2))
 RUN_MIN_MB = float(os.environ.get("WORKSPACE_RUN_MIN_MB", 100))
 TMP_DAYS = float(os.environ.get("WORKSPACE_TMP_DAYS", 3))
 WORK_TMP_DAYS = float(os.environ.get("WORKSPACE_WORK_TMP_DAYS", 2))  # ~/work/tmp: agent scratch
+AVD_HOURS = float(os.environ.get("WORKSPACE_AVD_HOURS", 24))  # a finished card's emulator disks in ~/work/tmp
 WORK_DAYS = float(os.environ.get("WORKSPACE_WORK_DAYS", 7))
 TREE_DAYS = float(os.environ.get("WORKSPACE_TREE_DAYS", 3))
 GROWTH_GB = float(os.environ.get("WORKSPACE_GROWTH_GB", 10))
@@ -461,6 +463,19 @@ def plan_tmp(tmp, now, uid, cwds=frozenset(), days=None):
     return out
 
 
+def plan_done_avds(conn, tmp, now, cwds=frozenset()):
+    """Emulator disks (about 2 GB each) of finished cards. A running emulator writes to its disk, so it is never old."""
+    out = []
+    for d in sorted(glob.glob(f"{tmp}/t_*")):
+        m = re.match(r"t_[0-9a-f]{8}(?![0-9a-f])", os.path.basename(d))
+        row = m and conn.execute("SELECT status FROM tasks WHERE id = ?", (m[0],)).fetchone()
+        if not row or row[0] not in ("done", "archived") or os.path.islink(d):
+            continue
+        out += [(q, "emulator disk of a finished card") for n in range(5) for q in glob.glob(f"{d}/{'*/' * n}*.avd")
+                if os.path.isdir(q) and not os.path.islink(q) and not busy(q, cwds) and now - newest(q) > AVD_HOURS * 3600]
+    return out
+
+
 def plan_work(work, now, cwds=frozenset()):
     out = []
     for q in sorted(glob.glob(f"{work}/*/*") + glob.glob(f"{work}/*/*-worktrees/*")):
@@ -725,6 +740,11 @@ def selftest():
         mk(tmp, "proj-12", age=old); mk(tmp, "fresh-work"); mk(tmp, "claude-1000", age=old); mk(tmp, "systemd-private-x", age=old)
         assert [os.path.basename(p) for p, _ in plan_tmp(tmp, now, os.getuid())] == ["proj-12"]
         assert plan_tmp(tmp, now, os.getuid(), days=10 ** 6) == []  # a long window keeps everything
+        for tid, status in (("t_aaaaaaaa", "done"), ("t_bbbbbbbb", "scheduled"), ("t_cccccccc", "done")):
+            conn.execute("insert into tasks values(?,?)", (tid, status))
+            mk(tmp, tid + "-android", "phone", "avd", "x.avd", age=now - (1 if tid == "t_cccccccc" else 30) * 3600)
+        assert [os.path.relpath(p, tmp) for p, _ in plan_done_avds(conn, tmp, now)] == ["t_aaaaaaaa-android/phone/avd/x.avd"]
+        assert plan_done_avds(conn, tmp, now, {os.path.join(tmp, "t_aaaaaaaa-android/phone/avd/x.avd")}) == []
         work = mk(d, "work")
         for name, age in (("wt-try-20261109", old - 7 * 86400), ("docs", old - 7 * 86400), ("ci-try-20261124-2342", now)):
             q = mk(work, "proj", name)
@@ -913,6 +933,8 @@ def main():
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     now, cwds = time.time(), live_cwds()
     work_tmp = plan_tmp(f"{H}/work/tmp", now, os.getuid(), cwds, WORK_TMP_DAYS) if os.path.isdir(f"{H}/work/tmp") else []
+    gone = tuple(p + os.sep for p, _ in work_tmp)
+    work_tmp += [x for x in plan_done_avds(conn, f"{H}/work/tmp", now, cwds) if not x[0].startswith(gone)]
     items = plan(conn, WS, now, cwds) + plan_tmp("/tmp", now, os.getuid(), cwds) + work_tmp + plan_work(f"{H}/work", now, cwds)
     files = plan_files(now)
     before, removed = free_bytes(), 0
