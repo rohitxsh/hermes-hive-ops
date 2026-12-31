@@ -13,6 +13,8 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - `quota-status` and the quota guard notice a paid backup that ran out of balance (`HTTP 402`). It used to read as
   "answering now", so scheduled jobs kept starting and failing. The subscription behind it now takes its place in the order.
 - `workspace-clean` removes the emulator disks of finished cards in `~/work/tmp` after a day (about 2 GB each).
+- Skills: Android tests of short network drops and private emulators, a safer first Play Store release, and handling complaints
+  and records requests under Indian privacy law.
 
 ## 3.2.3 — 2026-12-31
 

@@ -54,7 +54,17 @@ android-emulator down
 Point the app at the local stack or the dev environment only, never production. If the emulator doesn't boot,
 read the log path it prints and report it; don't retry in a loop.
 
+### Offline and reconnect journeys
+
+1. Start with a verified synthetic session and the relevant screen already loaded. For timed recovery, run a short drop as a control and a drop long enough to enter the timeout or session-renewal path. Record the actual timings: a short-drop pass cannot clear the longer path.
+2. Probe the same test backend from the emulator before, during and after the drop, outside the app and without credentials. Check reachable → unreachable → reachable: a host-side probe or the emulator's connection icon cannot rule out a device-side network failure. Tell the difference between a restored connection with no app request and one where the app did send a request but did not recover.
+3. Observe the first reconnect without tapping, switching apps or restarting; those can trigger a separate recovery path and hide a missing automatic wake. For an unsent edit, check that the draft is retained, Save becomes usable and no write is sent until the person acts. If an offline launch is in scope, separately open offline, stop the app, restore connectivity and reopen without clearing data. Verify the expected screen before trying any manual recovery.
+
+**Case notes:** [Device-side reachability, short disconnects and Flutter selectors](references/android-connectivity.md). [Private AVD first-boot budget and cleanup](references/private-avd-startup.md).
+
 ## 3. Evidence
 
 Attach the JUnit report, the screenshots (`~/.maestro/tests/<run>/` or `takeScreenshot` names) and the exact APK
-name/commit to the QA comment. A flow that only passes on retry is a finding (flaky), not a pass.
+name/commit to the QA comment. Label debug and published APK results separately. Report the actual product assertion,
+not just runner success: a diagnostic can reach its final step while the app stays stuck. A flow that only passes on
+retry is a finding (flaky), not a pass.
