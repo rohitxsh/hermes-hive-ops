@@ -93,8 +93,10 @@ def message(cfg, rel, web_live):
     if web:
         out.append(f"- **Web:** {web}" + ("" if web_live else " (not deployed from this build yet)"))
     if any("android" in n.lower() or n.lower().endswith(".apk") for n in names):
-        apk = next(n for n in names if "android" in n.lower() or n.lower().endswith(".apk"))
-        out.append(f"- **Android:** the APK is inside `{apk}` on [the release]({rel['url']})")
+        apk = next(a for a in rel["assets"] if "android" in a["name"].lower() or a["name"].lower().endswith(".apk"))
+        unzip = "" if apk["name"].lower().endswith(".apk") else "extract it, "
+        out.append(f"- **Android:** [download the APK]({apk.get('url') or rel['url']}), {unzip}install it over the current app "
+                   "(don't uninstall it first), then reopen the app")
     lead, items, known = changes(rel.get("body"))
     tail_full = f"Full notes: [{rel['tagName']}]({rel['url']})"
     body = [f"\n{lead}"] if lead else []
@@ -169,10 +171,10 @@ def selftest():
     assert label("production/v1.2.0+9") == ("1.2.0", "production")
     assert label("v2") == ("v2", "")
     rel = {"tagName": "beta/v1.0.0+7", "publishedAt": "2026-01-05T12:00:00Z", "url": "https://r/7", "body": body,
-           "assets": [{"name": "app-android-1.zip"}, {"name": "app-web-1.zip"}]}
+           "assets": [{"name": "app-android-1.zip", "url": "https://r/7/a.zip"}, {"name": "app-web-1.zip"}]}
     m = message({"app": "App", "web": {"beta": "https://app.example/"}}, rel, True)
     assert m.startswith("**App 1.0.0-beta.7 is out** (team beta, 5 Jan "), m
-    assert "- **Web:** https://app.example/\n" in m and "`app-android-1.zip`" in m and "**Known issues**" in m, m
+    assert "- **Web:** https://app.example/\n" in m and "[download the APK](https://r/7/a.zip), extract it, install it over" in m and "**Known issues**" in m, m
     assert "Behind" not in m and "records existing" not in m and len(m) <= LIMIT
     long = {**rel, "body": "\n".join(f"- Change number {i} is a fairly long sentence describing what people see now on screen {i}." for i in range(40))}
     m2 = message({"app": "App"}, long, False)
