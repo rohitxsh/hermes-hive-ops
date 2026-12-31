@@ -15,6 +15,8 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - `workspace-clean` removes the emulator disks of finished cards in `~/work/tmp` after a day (about 2 GB each).
 - Skills: Android tests of short network drops and private emulators, a safer first Play Store release, and handling complaints
   and records requests under Indian privacy law.
+- The character section for agents (`setup/soul/sections/05-character.md`) is calmer and franker, allows a little dry wit when
+  things go well, and applies to conversation only. Existing agents keep their old section: replace it by hand if you want it.
 
 ## 3.2.3 — 2026-12-31
 
