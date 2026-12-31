@@ -40,8 +40,8 @@ person's decision: prepare everything, then ask once with the exact build and ch
   request it, and the Data safety form must say so.
 - Store listing: name (≤30 characters), short description (≤80), full description (≤4000), 512×512 icon, 1024×500
   feature graphic, phone screenshots of the real app. No claims the app doesn't meet.
-- Release: start with a staged rollout (for example 5% → 20% → 50% → 100%), watch crash and ANR rates between
-  steps, and halt the rollout if they jump.
+- First production release: verify in Play Console that review can be separated from public availability before sending for review under submission-only approval. Google says [Managed publishing](https://support.google.com/googleplay/android-developer/answer/9859654) requires an already available app, and [rollout percentages](https://support.google.com/googleplay/android-developer/answer/9859348) are unavailable on a first release. If approval by Google would make the app public automatically, keep the release unsent until the human approves that effect.
+- Updates: where Play offers staged rollout, watch crash and ANR rates between steps and halt if they jump.
 
 ## 3. Apple App Store checklist
 

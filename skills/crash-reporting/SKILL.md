@@ -42,6 +42,8 @@ and release, the stack trace is readable, and none of the scrubbed fields appear
 
 ## 4. Alerts and triage
 
+When low-volume observations must stay on the client, define the threshold and its recipient together. Bound in-memory groups, duplicate handling, expiry and lifecycle resets; send no reporting traffic below threshold. Let one eligible receipt reach the existing alert rule without waiting for the same threshold again. Suppress duplicate alerts by shared release/error group, not identity. Avoid retrying an ambiguous send without an approved idempotency mechanism; one client admission is not proof of exactly-once recipient delivery.
+
 Route new-issue and regression alerts to the team channel (not every event). Each new crash group gets a card or
 issue with frequency, affected versions and the owner; a fixed crash links the fix PR and is marked resolved in
 that release, so a regression reopens it.
