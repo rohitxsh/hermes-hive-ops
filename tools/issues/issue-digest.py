@@ -18,7 +18,8 @@ issue that comes back reopens and alerts again. Closed issues stay listed for KE
 
 The assistant's "issue handler" job works the alerts: `issues pending` lists the ones it hasn't handled since they
 (re)opened (stable text, so the job's monitor only wakes it for new ones), `issues show <id>` prints one in full, and
-`issues handled <id> fixed|transient|asked|blocked "note"` records the outcome. Fixed and transient resolve it,
+`issues handled <id> fixed|transient|asked|blocked "note"` records the outcome (an asked or blocked note
+names who it waits on and the question, or says "No person needed: ..."). Fixed and transient resolve it,
 except that an acknowledged, still-current cron self-check waits for a successful check or a new failed run.
 Handled outcomes live in assistant-handled.json, a file this digest never writes, so the two can't overwrite each other.
 """
@@ -527,6 +528,16 @@ def main():
               "~/agents/issues/open.md; close one with `issues resolve <id> \"note\"`)\n" + "\n".join(lines[:MAX_POST]) + more)
 
 
+def note_problem(outcome, note):
+    """An asked or blocked issue lands in a person's inbox, so its note must hold the question or say nobody is needed.
+    Notes with neither put status updates in the owner's list as if they were questions."""
+    if outcome in ("asked", "blocked") and not re.search(r"\bAsk:\s*\S|\bWaiting on \w", note) \
+            and not re.match(r"No person needed\b", note):
+        return ('start the note with "Waiting on <who> for <what>. Ask: <one question> Why: <one sentence>", '
+                'or with "No person needed: <what happens next and when>"')
+    return None
+
+
 def cli(args):
     """issues [list] | issues resolve <id> [note] | issues reopen <id> | issues pending | issues show <id>
 issues handled <id> fixed|transient|asked|blocked <note>
@@ -566,6 +577,9 @@ issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
             return
         if len(args) < 3 or args[2] not in OUTCOMES:
             sys.exit("issues handled <id> " + "|".join(OUTCOMES) + ' "note"')
+        problem = note_problem(args[2], " ".join(args[3:]))
+        if problem:
+            sys.exit(f"not recorded: {problem}")
         handled[r["id"]] = {"outcome": args[2], "note": " ".join(args[3:]), "at": stamp(time.time()), "ts": time.time(),
                             "reopened": r.get("reopened", 0)}
         write_atomic(HANDLED, json.dumps(handled, indent=1))
@@ -601,6 +615,11 @@ issues known-add <id> '<regex anchored as ^source: ...>' <why>"""
 
 
 def selftest():
+    assert note_problem("blocked", "Consolidated under the same card; no verdict exists.")
+    assert note_problem("asked", "")
+    assert not note_problem("asked", "Waiting on Sam for a yes. Ask: May we edit the post? Why: It lacks the link.")
+    assert not note_problem("blocked", "No person needed: the next run retries at 18:00.")
+    assert not note_problem("fixed", "restarted it")
     assert HOME_SUFFIX.sub("", "hermes_plugins.ops_core__home_0123456789ab") == "hermes_plugins.ops_core"
     assert HOME_SUFFIX.sub("", "hermes_plugins.ops_core") == "hermes_plugins.ops_core"
     ck = "tools.checkpoint_manager: Git command failed: /usr/bin/git add -A -- . (rc=128) stderr=error: "

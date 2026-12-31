@@ -4,6 +4,13 @@ Notable changes. Versions follow [semantic versioning](https://semver.org/): a m
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
 The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
+## 3.2.4 — 2026-12-31
+
+- `issues handled <id> asked|blocked` needs a note that names who it waits on and the question, or starts with
+  "No person needed:". Status updates without a question used to appear in the owner's inbox as "Needs you". Update the
+  issue handler job's prompt from `setup/jobs/issue-handler.md` too.
+- `release-announce` links straight to the Android download and says how to install it over the current app.
+
 ## 3.2.3 — 2026-12-31
 
 - The self-check reports a profile whose copy of a kit plugin differs from the default profile's copy. Updating by hand and
