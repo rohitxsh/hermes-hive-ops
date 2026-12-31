@@ -17,6 +17,8 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
   and records requests under Indian privacy law.
 - The character section for agents (`setup/soul/sections/05-character.md`) is calmer and franker, allows a little dry wit when
   things go well, and applies to conversation only. Existing agents keep their old section: replace it by hand if you want it.
+- `inbox` tells people when a card they already had asks a different question. It remembered only the card, so the new question
+  waited for the next daily list. The delivery rule says to name everyone who should get a question before "for", not in brackets.
 
 ## 3.2.3 — 2026-12-31
 
