@@ -26,6 +26,7 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - The delivery rule tells QA cards to name the issue they guard (`Issue: #N`), so the board sync doesn't close a feature issue
   when only its implementation is done. The sync already understood the line, but no rule asked for it.
 - Android guide: one private emulator per account, resumed from a named snapshot, instead of switching Android users.
+- `interactive-visuals`: how to draw a full architecture diagram, and "built" beside "planned" on one layout.
 
 ## 3.2.3 — 2026-12-31
 
