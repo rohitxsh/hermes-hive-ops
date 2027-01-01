@@ -50,12 +50,13 @@ OWNER_ID = os.environ.get("HERMES_OWNER_USER_ID") or _owner_id()  # chat user ID
 SYSTEM_NOTE = re.compile(r"^(\[[^\]]{1,40}\] )?\[[A-Z][A-Z _-]{3,}( —|:)")
 assert SYSTEM_NOTE.match("[CONTEXT COMPACTION — REFERENCE ONLY] x") and SYSTEM_NOTE.match("[Owner] [ASYNC DELEGATION BATCH COMPLETE — d]")
 assert not SYSTEM_NOTE.match("[Owner] Our direct competitor is Acme") and not SYSTEM_NOTE.match("[URGENT] fix it")
+BOARD_NOTE = re.compile(r"(\[[^\]]{1,40}\] )?\[kanban\] Task ")  # automatic ticket notices arrive as the owner's messages
 BRAIN = f"{HOME}/brain"
 BRAIN_LINE = re.compile(r"^\s*BRAIN:\s*(\d{4}-\d{2}-\d{2})\s*\|\s*(.+?)\s*$")
 # a line that looks like it carries a key, token or long number (account, phone, Discord ID) is never filed
 SECRETISH = re.compile(r"sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_|xox[abpr]-|AKIA[0-9A-Z]{12}|"
                        r"[A-Za-z0-9+/_=-]{32,}|\d{9,}")
-ASK_DAYS, MAX_ASKS = 14, 12000  # earlier requests shown so the agent can see what people keep asking for
+ASK_DAYS, MAX_ASKS = 14, 16000  # earlier requests shown so the agent can see what people keep asking for
 MAX_NOTES = 8000    # chars of the area file shown to the agent so it doesn't repeat what's filed
 
 
@@ -200,7 +201,9 @@ def earlier_asks(name, since, now, skip=()):
             continue
         for ts, _, uid, role, text in messages(path, start):
             if role == "user" and (ts <= since if other == name else uid == OWNER_ID):
-                found.append((ts, other, " ".join(text.split())[-300:]))  # a reply quotes first, the request comes last
+                text = " ".join(text.split("[New message]")[-1].split())  # Hermes puts quoted context first
+                if not BOARD_NOTE.match(text):
+                    found.append((ts, other, text[-200:]))
     out, size = [], 0
     for ts, other, text in sorted(found, reverse=True):
         line = f"[{dt.datetime.fromtimestamp(ts).strftime('%Y-%m-%d')}{'' if other == name else ' to ' + other}] {text}"
