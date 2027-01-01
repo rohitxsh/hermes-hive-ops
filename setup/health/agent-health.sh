@@ -70,7 +70,8 @@ for f in [sys.argv[1] + "/config.yaml"] + sorted(glob.glob(sys.argv[1] + "/profi
 PY
 )
 # Catalog plugins behind the catalog's pin (plugin auto-update stays off, so nothing installs them by itself). Names in
-# ~/agents/plugin-holds (one per line, `#` comments) are left where they are on purpose and not reported.
+# ~/agents/plugin-holds (one per line, `#` comments) are left where they are on purpose and not reported; `name@<8-character
+# pin>` skips only that version (reviewed and not wanted), so the next one is reported again.
 while IFS= read -r line; do [ -n "$line" ] && p+=("$line"); done < <(/usr/bin/python3 - "$H" "$HOME/agents/plugin-holds" 2>&1 <<'PY'
 import datetime, glob, json, os, sys
 if datetime.date.today().isoweekday() != 6:   # Saturdays only: pins move almost daily, and each report costs an agent run
@@ -92,12 +93,12 @@ for rec in glob.glob(f"{home}/plugins/*/.hermes-catalog.json") + glob.glob(f"{ho
     except (OSError, ValueError):
         continue
     name, dirname = d.get("catalog_name"), os.path.basename(os.path.dirname(rec))
-    if name in pins and d.get("sha") != pins[name] and name not in holds and dirname not in holds:
+    if name in pins and d.get("sha") != pins[name] and not holds & {name, dirname, f"{dirname}@{pins[name][:8]}"}:
         prof = rec.split("/profiles/")[1].split("/")[0] if "/profiles/" in rec else "default"
-        behind.setdefault(dirname, []).append(prof)
-for n, profs in sorted(behind.items()):
+        behind.setdefault((dirname, pins[name][:8]), []).append(prof)
+for (n, pin), profs in sorted(behind.items()):
     print(f"plugin {n} is behind the catalog in {len(profs)} profile(s) ({', '.join(sorted(profs)[:4])}{' ...' if len(profs) > 4 else ''}): "
-          f"hermes -p <profile> plugins update {n}, or add it to ~/agents/plugin-holds to keep it")
+          f"hermes -p <profile> plugins update {n}, or add {n}@{pin} to ~/agents/plugin-holds to skip this version only, {n} to skip all")
 PY
 )
 # Grown skills: agents append lessons to skills they use, and a skill is re-read in full on every load
@@ -178,7 +179,13 @@ for b in "$HOME"/.hermes/kanban/boards/*/kanban.db; do [ -f "$b" ] && [ ! -s "$b
 # kit, and the next kit deploy would overwrite it; merge it into the kit, or list it in ~/agents/kit-drift-ok if it is local
 K="$HOME/hermes-hive-ops"
 if [ -d "$K/.git" ]; then
-  timeout 20 git -C "$K" pull -q --ff-only >/dev/null 2>&1
+  # After a rewritten kit history the copy can't fast-forward: it then stayed old without a word, and current tools
+  # were reported as drift. Move it when every commit here is also upstream; otherwise say so.
+  if timeout 20 git -C "$K" fetch -q origin 2>/dev/null && ! git -C "$K" merge -q --ff-only origin/main >/dev/null 2>&1; then
+    if [ -z "$(git -C "$K" status --porcelain -uno)" ] && ! git -C "$K" cherry origin/main HEAD | grep -q '^+'; then
+      git -C "$K" reset -q --hard origin/main
+    else p+=("$K has its own edits or commits and no longer follows the kit, so drift reports here are unreliable: keep the change as a \"kit pending\" line in HANDOFF.md plus the installed tool, then reset the copy to origin/main"); fi
+  fi
   kd=""
   for f in "$K"/tools/*/*; do
     [ -f "$f" ] || continue; t=${f#"$K"/tools/}; i="$HOME/agents/src/$t"

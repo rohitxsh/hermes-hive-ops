@@ -14,6 +14,9 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
   sees what the owner asked several agents, so it can offer one change for all of them.
 - New `supabase-keepalive`: keeps Supabase Free-plan projects from pausing with one constant read a few times a day, through the
   connector the profile already has.
+- Self-check: the local kit copy follows a rewritten kit history by itself and says so when local edits block it (it used to stay old
+  without a word, and current tools were then reported as drift). `plugin-holds` takes `name@pin` to skip one reviewed version.
+- `kanban-github`: `local_only_cards` keeps exact cards off the board.
 
 ## 3.2.4 — 2027-01-01
 

@@ -24,6 +24,7 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
                                   rolling: at most REFRESH_BATCH unchanged cards per run, each stamped as it is re-applied)
   keep_open_label                 label (e.g. "feature") whose issues a finished card never closes or marks Done, optional
   keep_open_issues                exact issue numbers whose completion is owned outside this mirror, optional
+  local_only_cards                exact card IDs tracked elsewhere; no dashboard projection, completion veto or replies
 A card that names an existing issue ("#N" in its title, "issue #N" early in its body, or the same "issue #N" at least twice
 in its comments) maps to it, except a closed issue named only in the body or comments while the card isn't done; one
 "Coding issue: #N" comment by the card's assignee maps it to that open issue, even when it was linked elsewhere before; so does exactly one OPEN issue no card maps to, with the same title code (text before
@@ -507,7 +508,8 @@ def pull_back(conf, mp, cards_by_id, people, now_iso, dry=False):
             agents = {gh("api", "user", "--jq", ".login").strip().lower()} - {""}
         except Exception:
             agents = set()
-    by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and isinstance(v, int)}
+    local_only = set(conf.get("local_only_cards", []))
+    by_issue = {v: k for k, v in mp.items() if k.startswith("t_") and k not in local_only and isinstance(v, int)}
     names = {g: p.get("display") or p.get("name") or p["key"] for p in people for g in p.get("github", [])}
     notes = []
 
@@ -664,7 +666,12 @@ def main(args):
     keep_open = set(keep_open)
     repo, owner, num = conf["repo"], conf["owner"], str(conf["project"])
     holds = {k.removeprefix("pending-create:") for k in mp if k.startswith("pending-create:")}
-    todo = [c for c in cards(conf) if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp or c["id"] in holds)]
+    local_only = conf.get("local_only_cards", [])
+    if not isinstance(local_only, list) or any(not isinstance(k, str) or not re.fullmatch(r"t_[0-9a-f]{8}", k) for k in local_only):
+        raise ValueError("local_only_cards must be a list of exact card IDs")
+    local_only = set(local_only)
+    every = [c for c in cards(conf) if c["id"] not in local_only]
+    todo = [c for c in every if mirrored(c, conf) and (c["status"] != "done" or c["id"] in mp or c["id"] in holds)]
     if dry:
         new = [c for c in todo if c["id"] not in holds and c["id"] not in mp and not referenced_issue(c)]
         held = sum(c["id"] in holds for c in todo)
@@ -675,7 +682,6 @@ def main(args):
         print(f"{len(todo)} cards mirrored: {len(new) - adopt - several} new issues, {len(todo) - len(new) - held} existing"
               + (f", {adopt} open issue(s) to adopt" if adopt else "") + (f", {several} with several matching open issues" if several else "")
               + (f", {held} create outcome(s) to check" if held else ""))
-        every = cards(conf)
         for c in todo:
             d = desired(c, conf, people)
             if c["status"] == "done":
@@ -692,7 +698,7 @@ def main(args):
             print(f"  {tag:5} {d['status'] or '-':24} {d['milestone'] or '-':22} {','.join(d['assignees']) or '-':40} {d['title'][:70]}")
         return
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # taken before reading GitHub
-    noted = pull_back(conf, mp, {c["id"]: c for c in cards(conf)}, people, now_iso)
+    noted = pull_back(conf, mp, {c["id"]: c for c in every}, people, now_iso)
     save_sync_map(mp)
     if noted:
         print(f"kanban-github: {len(noted)} change(s) from people on GitHub copied to their cards")
@@ -721,7 +727,7 @@ def main(args):
     if conf.get("owner_label") and conf["owner_label"] not in have:
         gh("label", "create", conf["owner_label"], "-R", repo, "--color", "C5DEF5", "--description", "Owned by people outside GitHub")
     changed = 0
-    every = cards(conf)
+    every = [c for c in cards(conf) if c["id"] not in local_only]
     # Board workflows and people can move a lane behind the sync's back; the state cache below would never notice.
     # Re-apply every card's Status and Waiting on now and then (default every 6 h) so such drift heals by itself; a few
     # cards per run, each stamped as it goes, so a refresh never makes one run long or restarts when one is cut short.
