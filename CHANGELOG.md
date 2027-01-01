@@ -19,6 +19,10 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
   things go well, and applies to conversation only. Existing agents keep their old section: replace it by hand if you want it.
 - `inbox` tells people when a card they already had asks a different question. It remembered only the card, so the new question
   waited for the next daily list. The delivery rule says to name everyone who should get a question before "for", not in brackets.
+- `android-emulator lock -- <command>` gives a run the machine's only emulator and makes others wait their turn. The test queue
+  lets two runs overlap, so agents used to reserve time slots by message. `up` holds the same lock while the phone runs.
+- `quota-retry` no longer answers a failed request again when the same person has sent the same message in another thread. It used
+  to answer twice, or in a thread that was already deleted.
 
 ## 3.2.3 — 2026-12-31
 

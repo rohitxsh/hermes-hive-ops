@@ -14,8 +14,11 @@ metadata:
 # Mobile end-to-end tests (Maestro)
 
 Tools on this VM: `android-emulator up|down|status` (a headless Android 14 phone, AVD `agents_api34`), `adb`, and
-`maestro` (open source). The emulator is shared: check `android-emulator status` first, run one suite at a time,
-and always `android-emulator down` when you finish, even after a failure.
+`maestro` (open source). One emulator runs on this VM at a time, shared or private.
+Start every run through the lock: `android-emulator lock -- heavy-slot -- <your script>` (detached if it can wait long).
+It waits for its turn and lets go by itself. The lock is the reservation: never agree on time windows, ask other agents to
+keep clear or make cards for it. `android-emulator status` names the holder. Without a script, `up` takes the lock until the
+phone stops, so always `android-emulator down` when you finish, even after a failure.
 
 ## 1. Write flows in the repo
 
