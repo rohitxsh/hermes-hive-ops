@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""supabase-keepalive: keep Supabase Free-plan projects from pausing (no model calls).
+
+Supabase pauses a Free project after about 7 days of little database activity; a few requests a day prevent it. This
+runs one constant `SELECT 1` per project through the profile's own Supabase connector, so it needs no extra key and
+reads no data. Run it as a no-agent Hermes cron job in a profile whose connector can see the project (README.md).
+
+Config <profile home>/supabase-keepalive.json:
+  {"alert_to": "<Discord channel id>", "projects": {"<project ref>": "Acme Production"}}
+
+The second failure in a row for a project posts one message to alert_to; a success resets it. Exit 1 when a read failed.
+
+  supabase-keepalive             check every project once
+  supabase-keepalive --selftest"""
+import contextlib
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+
+H = os.path.expanduser("~")
+HOME = os.environ.get("HERMES_HOME") or f"{H}/.hermes"
+CONFIG, STATE = f"{HOME}/supabase-keepalive.json", f"{HOME}/supabase-keepalive.state.json"
+TOOL = "mcp__supabase__execute_sql"
+SECONDS = 35  # per project
+
+
+class ReadFailed(Exception):
+    """A fixed, safe reason, never the provider's own response."""
+
+
+def confirms_read(response):
+    """True when the connector's answer holds exactly the row the query asks for."""
+    try:
+        result = json.loads(response) if isinstance(response, str) else response
+        output = result.get("result") if isinstance(result, dict) and "error" not in result else None
+        if isinstance(output, str) and output.lstrip().startswith("{"):  # the MCP text can be a JSON object itself
+            inner = json.loads(output)
+            output = inner.get("result") if "error" not in inner else None
+        m = re.search(r"<untrusted-data-([a-f0-9-]+)>\s*(\[[^<>]*\])\s*</untrusted-data-\1>", output or "")
+        return bool(m and json.loads(m[2]) == [{"keepalive": 1}])
+    except (ValueError, TypeError):
+        return False
+
+
+def connect():
+    sys.path.insert(0, f"{H}/.hermes/hermes-agent")
+    import hermes_bootstrap  # noqa: F401 - the installed runtime, as the Hermes launcher starts it
+    from tools.mcp import discover_mcp_tools
+    from tools.registry import registry
+    discover_mcp_tools(["supabase"])
+    if registry.get_entry(TOOL) is None:
+        raise ReadFailed("the Supabase connector is missing or signed out")
+    return registry
+
+
+def read(registry, ref):
+    response = registry.dispatch(TOOL, {"project_id": ref, "query": "SELECT 1 AS keepalive;"})
+    if not confirms_read(response):
+        raise ReadFailed("the read was refused or the project is paused")
+
+
+def timed(fn, *args):
+    """(result, None) or (None, reason); whatever Hermes or the connector prints is dropped."""
+    def stop(*_):
+        raise TimeoutError
+    signal.signal(signal.SIGALRM, stop)
+    signal.alarm(SECONDS)
+    try:
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            return fn(*args), None
+    except ReadFailed as e:
+        return None, str(e)
+    except TimeoutError:
+        return None, "no answer in time"
+    except Exception as e:  # noqa: BLE001 - only its type is shown
+        return None, type(e).__name__
+    finally:
+        signal.alarm(0)
+
+
+def alert(channel, name):
+    text = (f"{name}: two Supabase checks in a row failed.\nFYI: an agent checks the project's dashboard first. "
+            "If it is paused, its owner has to press Resume project there.")
+    try:
+        return subprocess.run([f"{H}/.local/bin/discord-send", "--to", str(channel), "--no-wait", "--message", text],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def count(before, ok, send):
+    """Failures in a row after this check; send() runs once, at the second, and again next time if it didn't go out."""
+    if ok:
+        return 0
+    n = min(before + 1, 3)
+    return 1 if n == 2 and not send() else n
+
+
+def main():
+    cfg = json.load(open(CONFIG))
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    logging.disable(logging.CRITICAL)
+    registry, down = timed(connect)
+    failed = False
+    for ref, name in cfg["projects"].items():
+        problem = down or timed(read, registry, ref)[1]
+        failed = failed or bool(problem)
+        state[ref] = count(state.get(ref, 0), not problem, lambda name=name: alert(cfg["alert_to"], name))
+        print(f"{name}: {problem or 'ok'}")
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(STATE + ".tmp", STATE)
+    return int(failed)
+
+
+def selftest():
+    row = '<untrusted-data-ab-1>\n[{"keepalive": 1}]\n</untrusted-data-ab-1>'
+    assert confirms_read({"result": row}) and confirms_read(json.dumps({"result": json.dumps({"result": row})}))
+    for bad in ({"error": "401", "result": row}, {"result": row.replace("1}", "2}")}, {"result": None}, "no json", None,
+                {"result": json.dumps({"error": "paused"})}):
+        assert not confirms_read(bad), bad
+    sent = []
+    send = lambda ok: lambda: sent.append(1) or ok
+    n = 0
+    for ok, want, messages in ((False, 1, 0), (False, 2, 1), (False, 3, 1), (False, 3, 1), (True, 0, 1), (False, 1, 1)):
+        n = count(n, ok, send(True))
+        assert (n, len(sent)) == (want, messages), (n, len(sent))
+    assert count(1, False, send(False)) == 1  # the message didn't go out: try again at the next failure
+
+    def refused():
+        raise ReadFailed("signed out")
+    assert timed(refused) == (None, "signed out") and timed(lambda: 7) == (7, None)
+    print("supabase-keepalive selftest ok")
+
+
+if __name__ == "__main__":
+    sys.exit(selftest() if "--selftest" in sys.argv else main())

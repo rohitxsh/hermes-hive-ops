@@ -9,6 +9,11 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - Agents give a GitHub link with every image, Markdown file or PDF they share (rule 28). `private-docs-sync --link` works for a file in
   any folder now: it copies the file to `~/agents/shared-files` and links the mirrored copy, or links the file's own repo when its
   main branch has the same version. Links with spaces in the name work too.
+- Agents stop waiting to be asked the same thing again (rule 08): when someone repeats a request the agent could have handled
+  unasked, it offers once to make it the default. `memory-learn` spots repeats across two weeks of chats, and the admin agent also
+  sees what the owner asked several agents, so it can offer one change for all of them.
+- New `supabase-keepalive`: keeps Supabase Free-plan projects from pausing with one constant read a few times a day, through the
+  connector the profile already has.
 
 ## 3.2.4 — 2027-01-01
 

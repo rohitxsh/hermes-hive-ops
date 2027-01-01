@@ -68,6 +68,23 @@ class MemoryEligibilityTests(unittest.TestCase):
             self.assertIn("default: 1 messages", output.getvalue())
             self.assertNotIn("skipped", output.getvalue())
 
+    def test_earlier_requests_are_scoped_and_the_admin_sees_the_owners_to_every_agent(self):
+        now, day, owner = 2_000_000_000, 86400, learner.OWNER_ID
+        chats = {"/d": [(now - 3 * day, "discord", owner, "user", "restart it"), (now - 5, "discord", owner, "user", "new tonight")],
+                 "/a": [(now - 2 * day, "discord", owner, "user", "[Replying to: old quote] [New message] " + "q" * 400 + " github link?"),
+                        (now - 2 * day, "discord", "42", "user", "someone else"), (now - day, "discord", None, "assistant", "here"),
+                        (now - day, "discord", owner, "user", "[Owner] [kanban] Task t_1 completed")],
+                 "/s": [(now - day, "discord", owner, "user", "private chat")]}
+        with patch.object(learner, "profiles", return_value=[("default", "/d"), ("acme", "/a"), ("side", "/s")]), \
+                patch.object(learner, "messages", side_effect=lambda home, since: [r for r in chats[home] if r[0] > since]):
+            admin = learner.earlier_asks("default", now - day, now, ["side"])
+            acme = learner.earlier_asks("acme", now - day, now)
+        self.assertIn("] restart it", admin)
+        self.assertTrue("to acme]" in admin and admin.endswith("github link?"), admin)
+        for absent in ("new tonight", "someone else", "private chat", "here", "kanban", "old quote"):
+            self.assertNotIn(absent, admin)
+        self.assertTrue("someone else" in acme and "github link?" in acme and "restart it" not in acme, acme)
+
 
 if __name__ == "__main__":
     unittest.main()
