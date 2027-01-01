@@ -22,7 +22,10 @@ docs_only keeps document files (md, pdf, html, csv, txt, docx, xlsx, pptx) plus 
 A file gitleaks flags is left out of the repo and reported by path only (never its content) until it changes.
 
   private-docs-sync [--dry-run]    --dry-run copies and scans but doesn't commit or push
-  private-docs-sync --link PATH    the file's GitHub link; syncs first when the repo doesn't have its current version
+  private-docs-sync --link PATH    the file's GitHub link; syncs first when the repo doesn't have its current version.
+                                   A file already on its own repo's main gets that link; an image, .md or .pdf from
+                                   anywhere else is first copied to ~/agents/shared-files (mirrored as shared/; keep
+                                   that folder, its links stop working when a copy is deleted)
   private-docs-sync --selftest
   private-docs-sync --help         this text; any other argument prints it too and exits 2 without syncing
 """
@@ -35,17 +38,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 H = os.path.expanduser("~")
 SKIPDIR = {".git", "node_modules", "worktrees", "__pycache__", "cache", ".cache", "build", ".dart_tool", ".pub-cache",
            ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 DOCS = {".md", ".pdf", ".html", ".csv", ".txt", ".docx", ".xlsx", ".pptx"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+SHARED = "~/agents/shared-files"  # copies of files shared from outside the synced folders
 STATE = os.path.join(H, ".local/state/private-docs-sync.json")
 
 
 def x(p):
     return os.path.expanduser(p)
+
+
+def config():
+    cfg = json.load(open(x("~/agents/private-docs.json")))
+    cfg["sources"] = [*cfg["sources"], {"from": SHARED, "to": "shared"}]
+    return cfg
 
 
 def keep_dir(name, path):
@@ -198,11 +209,45 @@ def mapped(cfg, path):
     return None
 
 
+def repo_link(path):
+    """The file's link in its own GitHub repo, when origin/main there holds exactly this version."""
+    folder, name = os.path.split(os.path.realpath(x(path)))
+    out = lambda *a: git(folder, *a, timeout=60).stdout.strip()
+    url = web_url(out("remote", "get-url", "origin"))
+    blob = out("rev-parse", "-q", "--verify", f"origin/main:./{name}")
+    if not url.startswith("https://github.com/") or not blob or blob != out("hash-object", name):
+        return None
+    return f"{url}/blob/main/{urllib.parse.quote(out('rev-parse', '--show-prefix') + name)}"
+
+
+def share(path, max_bytes):
+    """Copy a file into the shared folder, named by its content so an older link never shows another file."""
+    p = os.path.realpath(x(path))
+    stem, ext = os.path.splitext(os.path.basename(p))
+    if ext.lower() not in IMAGES | {".md", ".pdf"} or os.path.getsize(p) > max_bytes:
+        return None
+    dst = os.path.join(x(SHARED), f"{stem}-{digest(p)[:8]}{ext}")
+    if not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(p, dst)
+    return dst
+
+
 def link(path):
-    cfg = json.load(open(x("~/agents/private-docs.json")))
+    cfg = config()
+    if not os.path.isfile(x(path)):
+        print(f"no such file: {path}")
+        return 1
     rel = mapped(cfg, path)
     if not rel:
-        print(f"not mirrored: {path} is outside the synced folders or is a skipped kind of file")
+        url = repo_link(path)
+        if url:
+            print(url)
+            return 0
+        path = share(path, int(cfg.get("max_mb", 10)) * 1024 * 1024)
+        rel = path and mapped(cfg, path)
+    if not rel:
+        print("no link: outside the synced folders only images, .md and .pdf files up to the size limit get one")
         return 1
     clone = x(cfg.get("clone", "~/agents/hermes-private"))
 
@@ -219,13 +264,13 @@ def link(path):
         if not published_version_matches():
             print(f"not yet on GitHub: {rel} (current version was not published; see the admin channel)")
             return 1
-    print(f"{web_url(cfg['repo'])}/blob/main/{rel}")
+    print(f"{web_url(cfg['repo'])}/blob/main/{urllib.parse.quote(rel)}")
     return 0
 
 
 def main(quiet=False):
     dry = "--dry-run" in sys.argv
-    cfg = json.load(open(x("~/agents/private-docs.json")))
+    cfg = config()
     lock = open(os.path.join(H, ".local/state/private-docs-sync.lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)  # the scheduled run and a --link sync never overlap
     clone, max_bytes = x(cfg.get("clone", "~/agents/hermes-private")), int(cfg.get("max_mb", 10)) * 1024 * 1024
@@ -383,12 +428,13 @@ def selftest():
         assert run("add", "-A", cwd=mine).returncode == 0
         assert run("commit", "-qm", "publish documents", cwd=mine).returncode == 0
         assert publish(mine, {"repo": bare}) == []
-        config = fixture / "private-docs.json"
-        config.write_text(json.dumps({"repo": bare, "clone": mine,
+        config_file = fixture / "private-docs.json"
+        config_file.write_text(json.dumps({"repo": bare, "clone": mine,
                                       "sources": [{"from": str(docs), "to": "docs"}]}))
         link_base = web_url(bare) + "/blob/main/content/docs/"
         expand = x
-        with patch.dict(globals(), {"x": lambda p: str(config) if p == "~/agents/private-docs.json" else expand(p)}):
+        paths = {"~/agents/private-docs.json": str(config_file), SHARED: str(fixture / "shared-files")}
+        with patch.dict(globals(), {"x": lambda p: paths.get(p) or expand(p)}):
             with patch(__name__ + ".main") as sync:
                 for name in ("original.pdf", "notes.md"):
                     out = StringIO()
@@ -416,6 +462,32 @@ def selftest():
                     assert link(str(docs / "original.pdf")) == 0
                 assert out.getvalue().strip() == link_base + "original.pdf", out.getvalue()
                 sync.assert_called_once_with(quiet=True)
+
+                # a picture from a scratch folder is copied to shared/, published and linked; other kinds are refused
+                (fixture / "my chart.png").write_bytes(b"png1")
+                (fixture / "dump.sql").write_bytes(b"x")
+
+                def publish_shared(quiet):
+                    shutil.copytree(fixture / "shared-files", Path(mine) / "content" / "shared", dirs_exist_ok=True)
+                    run("add", "-A", cwd=mine); run("commit", "-qm", "share", cwd=mine)
+                    assert publish(mine, {"repo": bare}) == []
+
+                sync.side_effect = publish_shared
+                urls = []
+                for data in (b"png1", b"png1", b"png2"):
+                    (fixture / "my chart.png").write_bytes(data)
+                    out = StringIO()
+                    with redirect_stdout(out):
+                        assert link(str(fixture / "my chart.png")) == 0, out.getvalue()
+                    urls.append(out.getvalue().strip())
+                assert urls[0] == urls[1] != urls[2] and "/content/shared/my%20chart-" in urls[0], urls
+                with redirect_stdout(StringIO()):
+                    assert link(str(fixture / "dump.sql")) == 1 and link(str(fixture / "missing.md")) == 1
+                assert repo_link(str(mirrored / "notes.md")) is None  # its origin is not on GitHub
+                run("remote", "set-url", "origin", "git@github.com:me/app.git", cwd=mine)
+                assert repo_link(str(mirrored / "notes.md")) == "https://github.com/me/app/blob/main/content/docs/notes.md"
+                (mirrored / "notes.md").write_bytes(b"changed")
+                assert repo_link(str(mirrored / "notes.md")) is None  # not the version on main
     assert web_url("git@github.com:me/hermes-private.git") == "https://github.com/me/hermes-private"
     assert web_url("https://github.com/Org/hermes-private.git") == "https://github.com/Org/hermes-private"
     with tempfile.TemporaryDirectory() as t2:

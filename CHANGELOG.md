@@ -4,6 +4,12 @@ Notable changes. Versions follow [semantic versioning](https://semver.org/): a m
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
 The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
+## Unreleased
+
+- Agents give a GitHub link with every image, Markdown file or PDF they share (rule 28). `private-docs-sync --link` works for a file in
+  any folder now: it copies the file to `~/agents/shared-files` and links the mirrored copy, or links the file's own repo when its
+  main branch has the same version. Links with spaces in the name work too.
+
 ## 3.2.4 — 2027-01-01
 
 - `issues handled <id> asked|blocked` needs a note that names who it waits on and the question, or starts with
