@@ -11,8 +11,10 @@ changed files, skips scratch, cloned checkouts, backups and big files, keeps any
     hermes cron create "20 */3 * * *" "Private docs mirror (no model)" --name "private docs sync (every 3 h)" \
       --deliver discord:<admin channel> --script private-docs-sync.py --no-agent
 
-Agents give the GitHub link along with a document they share: `private-docs-sync --link <path>` prints it, syncing
-first when the repo doesn't have the current version (ops-core rule 84). Keep the repo private and never add
+Agents give the GitHub link along with every image, Markdown file or PDF they share: `private-docs-sync --link <path>`
+prints it, syncing first when the repo doesn't have the current version (ops-core rule 28). A file already on its own
+repo's main gets that link. One from outside the synced folders, such as a scratch folder, is first copied to
+`~/agents/shared-files`; keep that folder, because deleting a copy breaks its link. Keep the repo private and never add
 collaborators: team-visible documents belong in the project repos.
 
 The mirror only ever holds the agents' copy: commits someone else pushes are overwritten at the next run
