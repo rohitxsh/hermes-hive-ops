@@ -1,5 +1,8 @@
 #!/bin/bash
 # android-emulator up|down|status: a headless Android 14 phone (AVD agents_api34) for Maestro/adb tests. One at a time.
+# android-emulator lock -- <command>: runs a command while holding the machine's one emulator lock, waiting in turn
+#   (up to EMULATOR_WAIT seconds, 3 h). For runs that start their own private AVD, and for several steps on the shared one.
+#   The lock is the reservation: it ends with the command, also after a crash, so nobody has to ask others to keep clear.
 export PATH=$HOME/.local/bin:$PATH
 SDK=$HOME/.local/opt/android-sdk; [ -d "$HOME/Android/Sdk" ] && SDK=$HOME/Android/Sdk
 booted(){ [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
@@ -11,14 +14,33 @@ settle(){
   timeout 20 adb shell input keyevent KEYCODE_WAKEUP
   timeout 20 adb shell wm dismiss-keyguard
 }
+LOCK=$HOME/.local/state/android-emulator.lock
+holder(){ flock -n "$LOCK" true 2>/dev/null && echo free || echo "held by $(cat "$LOCK.by" 2>/dev/null || echo unknown)"; }
+take(){   # take SECONDS: this shell holds the lock on fd 9 until it exits or hands the fd on
+  [ -n "${ANDROID_EMULATOR_LOCKED:-}" ] && return 0   # an outer "lock" run already holds it
+  mkdir -p "${LOCK%/*}"; exec 9>>"$LOCK"
+  flock -n 9 || { echo "emulator lock $(holder); waiting up to $1 s" >&2; flock -w "$1" 9; } || { echo "emulator lock still $(holder)" >&2; exit 75; }
+  echo "$PWD since $(date '+%F %T')" >"$LOCK.by"
+}
 case "${1:-status}" in
+  lock)
+    shift; [ "${1:-}" = -- ] && shift
+    [ $# -gt 0 ] || { echo "usage: android-emulator lock -- <command>"; exit 2; }
+    take "${EMULATOR_WAIT:-10800}"
+    ANDROID_EMULATOR_LOCKED=1 "$@" 9>&-; exit $? ;;   # children don't inherit it: a leftover adb server would keep it
   up)
-    booted && { echo "already running"; exit 0; }
+    booted && { echo "already running, lock $(holder)"; exit 0; }
+    take "${EMULATOR_WAIT:-1800}"
     # Vulkan off: with it on, or with -gpu swangle, emulator 37.2 failed as soon as a Flutter app drew
     log="${TMPDIR:-/tmp}/android-emulator.log"
     cmd="'$SDK/emulator/emulator' -avd agents_api34 -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect -feature -Vulkan -memory 3072 -cores 4"
     # /dev/kvm belongs to group kvm; a process started before the user joined it (the gateway) gets the group via sg
-    if id -nG | grep -qw kvm; then nohup sh -c "$cmd" >"$log" 2>&1 & else nohup sg kvm -c "$cmd" >"$log" 2>&1 & fi
+    if id -nG | grep -qw kvm; then nohup sh -c "$cmd" >"$log" 2>&1 9>&- & else nohup sg kvm -c "$cmd" >"$log" 2>&1 9>&- & fi
+    # this loop keeps the lock for as long as the phone runs, after "up" itself has returned
+    if [ -z "${ANDROID_EMULATOR_LOCKED:-}" ]; then
+      (sleep 15; while pgrep -f "emulator.*agents_api34" >/dev/null; do sleep 5; done) >/dev/null 2>&1 </dev/null &
+      exec 9>&-
+    fi
     for i in $(seq 1 120); do
       booted && { settle; echo "booted"; exit 0; }
       [ "$i" -gt 5 ] && ! pgrep -f "emulator.*agents_api34" >/dev/null && { echo "emulator exited; see $log"; tail -3 "$log"; exit 1; }
@@ -26,6 +48,15 @@ case "${1:-status}" in
     done
     echo "did not boot in 6 minutes; see $log"; exit 1 ;;
   down) adb emu kill >/dev/null 2>&1; sleep 3; pkill -f "emulator.*agents_api34" 2>/dev/null; echo "stopped" ;;
-  status) booted && echo "running" || echo "not running" ;;
-  *) echo "usage: android-emulator up|down|status"; exit 2 ;;
+  status) booted && echo "running, lock $(holder)" || echo "not running, lock $(holder)" ;;
+  --selftest)
+    export HOME; HOME=$(mktemp -d); trap 'rm -rf "$HOME"' EXIT; me=$(readlink -f "$0"); out=$HOME/out
+    bash "$me" lock -- bash -c 'echo a1 >>"$0"; sleep 1; echo a2 >>"$0"' "$out" & sleep 0.4
+    EMULATOR_WAIT=0 bash "$me" lock -- true 2>/dev/null; [ $? = 75 ] || { echo "FAIL: a held lock was given twice"; exit 1; }
+    bash "$me" lock -- bash -c 'echo b >>"$0"; "$1" "$2" lock -- echo nested >>"$0"; (sleep 3 &) ; exit 4' "$out" bash "$me" 2>/dev/null
+    [ $? = 4 ] || { echo "FAIL: the exit code is lost"; exit 1; }
+    [ "$(tr '\n' ' ' <"$out")" = "a1 a2 b nested " ] || { echo "FAIL: order $(tr '\n' ' ' <"$out")"; exit 1; }
+    EMULATOR_WAIT=0 bash "$me" lock -- true || { echo "FAIL: a leftover child keeps the lock"; exit 1; }
+    echo "android-emulator selftest ok" ;;
+  *) echo "usage: android-emulator up|down|status|lock -- <command>"; exit 2 ;;
 esac
