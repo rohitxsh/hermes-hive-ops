@@ -4,7 +4,8 @@ No model calls.
 
   inbox setup                create the forum channel and one post per person (idempotent; ids saved in the config)
   inbox digest               post each person's full list in their post (daily cron), mentioning them once
-  inbox new                  post only items that became theirs since the last run (cron every 10 min; silent if none);
+  inbox new                  post only items that became theirs, or ask something else, since the last run (cron every
+                             10 min; silent if none);
                              also asks again about blockers, and reports offline CI runners (config, see below)
   inbox show [KEY]           print what would be posted, without posting
   inbox note KEY... < FILE   post a one-off note (stdin) in these people's posts, mentioning each once
@@ -24,6 +25,7 @@ person (assignees and review requests by GitHub login). A card belongs to everyo
 its reason (the waiting-on-people rule writes "waiting on <person> for <what>"); a card naming nobody goes to the
 default person under "Needs an owner". The bot token is read from the sealed credential and never printed."""
 import contextlib
+import difflib
 import importlib.machinery
 import importlib.util
 import json
@@ -428,8 +430,15 @@ def append_recorded_waits(out, conf, repo):
                                hours=None, thread=None, owner_missing=False, priority=1, recorded_wait=True))
 
 
-def new_items(items, seen):
-    return [i for i in items if not i.get("recorded_wait") and i["id"] not in seen]
+def asked_anew(told, now):
+    """A different question, not the same one reworded (agents reword a reason when they park a card again)."""
+    return bool(told) and difflib.SequenceMatcher(None, told.lower(), now.lower(), autojunk=False).ratio() < 0.6
+
+
+def new_items(items, seen, told=None):
+    """Items this person was not told about, and known cards that now ask something else (`told` = {id: question})."""
+    return [i for i in items if not i.get("recorded_wait")
+            and (i["id"] not in seen or asked_anew((told or {}).get(i["id"]), the_question(i.get("summary") or "")))]
 
 
 DAY = range(9, 21)      # local hours in which people are asked again or told about a runner
@@ -687,7 +696,8 @@ def main(args):
     for p in conf["people"]:
         mine = items[p["key"]]
         seen = set(state.get(p["key"], []))
-        fresh = new_items(mine, seen)
+        told = state.setdefault("_told", {}).get(p["key"], {})
+        fresh = new_items(mine, seen, told)
         collapse = cmd == "digest" and bool(conf.get("focus"))   # without a focus nothing counts as "older"
         text = render(p, mine if cmd == "digest" else fresh, conf["guild"], cmd == "digest", conf.get("_repo"), conf["people"], collapse=collapse)
         if cmd == "digest" and p["key"] == conf["default"]:
@@ -711,6 +721,9 @@ def main(args):
         # a new question the digest left out as "older" was not shown yet: keep it new, so the next note carries it
         hidden = {i["id"] for i in fresh if i.get("priority", 3) >= 3} if collapse and time.localtime().tm_wday != FULL_LIST_WDAY else set()
         state[p["key"]] = sorted(i["id"] for i in mine if i["id"] not in hidden)
+        # a reworded question keeps the first wording, so small edits don't add up to a "new" one unnoticed
+        state["_told"][p["key"]] = {i["id"]: told[i["id"]] if i["id"] in told and i not in fresh else the_question(i.get("summary") or "")
+                                    for i in mine if i["id"] not in hidden and not i["id"].startswith("pr")}
     json.dump(state, open(STATE, "w"))
 
 
@@ -721,6 +734,11 @@ def selftest():
     g = group_same(same + [other])
     assert len(g) == 2 and g[0]["grouped"] and g[0]["count"] == 4 and g[0]["topic"].startswith("4 items: 01: ticket 1")
     assert group_same(same[:2]) == same[:2]                                  # two alike stay separate
+    q = lambda ask: [{"id": "c1", "summary": f"Waiting on Sam for a decision. Ask: {ask} Why: It blocks the release."}]
+    old = {"c1": the_question(q("Should the app wait for the sign-in check?")[0]["summary"])}
+    assert new_items(q("Should the app wait for a sign-in check?"), {"c1"}, old) == []            # reworded: not again
+    assert len(new_items(q("May one account be used on two phones at once?"), {"c1"}, old)) == 1   # another question
+    assert new_items(q("May one account be used on two phones at once?"), {"c1"}) == []            # nothing remembered yet
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         md = f"{d}/open.md"
