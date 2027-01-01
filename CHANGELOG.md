@@ -4,7 +4,7 @@ Notable changes. Versions follow [semantic versioning](https://semver.org/): a m
 needs a manual step from you, a minor version adds tools, patches or rules, and a patch version only fixes them.
 The public history starts at 3.2.1: the code of earlier versions is no longer published, only the notes below.
 
-## 3.2.4 — 2026-12-31
+## 3.2.4 — 2027-01-01
 
 - `issues handled <id> asked|blocked` needs a note that names who it waits on and the question, or starts with
   "No person needed:". Status updates without a question used to appear in the owner's inbox as "Needs you". Update the
