@@ -2,7 +2,8 @@
 
 Inside the gateway only, one background loop per profile checks the profile's state.db every 3 minutes for failed
 turns (display_kind 'failed_turn') whose error is a quota / rate-limit / credit error, in a messaging session, started
-by a human message that nobody has followed up since (no newer human message, no reply to one). When quota_lib says
+by a human message that nobody has followed up since (no newer human message, no reply to one, and the same person did
+not send the same message again in another chat or thread). When quota_lib says
 a provider is back (usage known and below its limit; with trust_unknown_usage: true also a provider whose usage
 quota_lib can't read and that has not failed since the failed turn started), each failure is handled (state in <home>/quota-retry-state.json):
 - nothing ran before the failure: the original message is injected again, after a one-line note;
@@ -40,6 +41,7 @@ WAIT_LOG_EVERY = 3600     # "waiting" reasons are logged at most this often per 
 LOST_AFTER = 1800         # an accepted injection that never shows up in the session after this counts as failed
 STATE = "quota-retry-state.json"
 PREFIX = "[Automatic retry"
+RESENT_MIN_CHARS = 40     # same text in another chat counts as sent again only from this length ("continue" doesn't)
 QUOTA_ERROR = re.compile(r"\b(?:429|402)\b|rate.?limit|session limit|usage limit|quota|credit|insufficient", re.I)
 log = logging.getLogger(__name__)
 _wait_logged: dict = {}   # (home, failed turn id) -> when its waiting reason was last logged
@@ -81,12 +83,12 @@ def candidates(home: str, now: float, max_age: float = MAX_AGE) -> list[dict]:
     db = _connect(home)
     try:
         failures = db.execute(
-            "SELECT m.id, m.session_id, m.timestamp, m.display_metadata, s.session_key, s.origin_json FROM messages m "
+            "SELECT m.id, m.session_id, m.timestamp, m.display_metadata, s.session_key, s.origin_json, s.user_id FROM messages m "
             "JOIN sessions s ON s.id = m.session_id WHERE m.role = 'assistant' AND m.display_kind = 'failed_turn' "
             "AND m.active = 1 AND m.timestamp > ? AND COALESCE(s.session_key, '') != '' "
             f"AND s.source IN ({','.join('?' * len(sources))}) ORDER BY m.id", (now - 2 * max_age, *sources)).fetchall()
         out = []
-        for fid, sid, ts, meta, key, origin in failures:
+        for fid, sid, ts, meta, key, origin, user in failures:
             if not is_quota_error(_error(meta)):
                 continue
             trig = db.execute("SELECT id, content, display_kind, timestamp FROM messages WHERE session_id = ? AND id < ? "
@@ -108,6 +110,13 @@ def candidates(home: str, now: float, max_age: float = MAX_AGE) -> list[dict]:
                 "AND a.display_kind IS NULL AND (SELECT u.display_kind IS NULL AND instr(COALESCE(u.content, ''), ?) = 0 "
                 "FROM messages u WHERE u.session_id = a.session_id AND u.id < a.id AND u.role = 'user' AND u.active = 1 "
                 "ORDER BY u.id DESC LIMIT 1)", (sid, fid, PREFIX)).fetchone()
+            # sent again elsewhere: the same person's identical message, later, in another chat of this profile
+            if not newer and len(trig[1].strip()) >= RESENT_MIN_CHARS:
+                newer = db.execute(
+                    "SELECT 1 FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.timestamp > ? "
+                    "AND m.session_id != ? AND s.user_id IS ? AND m.active = 1 AND m.role = 'user' "
+                    f"AND m.display_kind IS NULL AND m.content = ? AND s.source IN ({','.join('?' * len(sources))}) LIMIT 1",
+                    (ts, sid, user, trig[1], *sources)).fetchone()
             if not newer:
                 out.append({"id": fid, "session_id": sid, "session_key": key, "origin": origin, "at": ts, "since": trig[3],
                             "text": trig[1], "ran": bool(ran)})

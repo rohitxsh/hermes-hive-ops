@@ -230,6 +230,23 @@ def main():
             False, now=NOW)
     assert got == [(None, origin)], got
 
+    # the same person sent it again in another thread: skipped; a short text repeated elsewhere is still retried
+    home5 = tempfile.mkdtemp()
+    __import__('atexit').register(__import__('shutil').rmtree, home5, True)  # selftest leaves nothing in /tmp
+    db = sqlite3.connect(os.path.join(home5, "state.db"))
+    db.executescript(SCHEMA)
+    for sid, user in (("moved", "2"), ("moved2", "2"), ("short", "2"), ("short2", "2"), ("mine", "2"), ("theirs", "3")):
+        db.execute("INSERT INTO sessions (id, source, session_key, user_id, started_at) VALUES (?, 'discord', ?, ?, ?)",
+                   (sid, f"agent:p:discord:thread:{sid}", user, NOW - 4000))
+    db.commit()
+    db.close()
+    again, shared = "draw a full architecture diagram of the whole product", "summarise the whole planning thread for me please"
+    for first, second, text in (("moved", "moved2", again), ("short", "short2", "continue"), ("mine", "theirs", shared)):
+        append(home5, first, ("user", text, None, None, NOW - 3600),
+               ("assistant", "Your request was not processed.", "failed_turn", Q429, NOW - 3590))
+        append(home5, second, ("user", text, None, None, NOW - 3500), ("assistant", "Here it is.", None, None, NOW - 3400))
+    assert {c["session_id"] for c in qr.candidates(home5, NOW)} == {"short", "mine"}, qr.candidates(home5, NOW)
+
     # quota_lib can't tell: retried only an hour after the failure
     home3 = tempfile.mkdtemp()
     __import__('atexit').register(__import__('shutil').rmtree, home3, True)  # selftest leaves nothing in /tmp
