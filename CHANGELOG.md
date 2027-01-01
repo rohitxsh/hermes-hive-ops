@@ -23,6 +23,9 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
   lets two runs overlap, so agents used to reserve time slots by message. `up` holds the same lock while the phone runs.
 - `quota-retry` no longer answers a failed request again when the same person has sent the same message in another thread. It used
   to answer twice, or in a thread that was already deleted.
+- The delivery rule tells QA cards to name the issue they guard (`Issue: #N`), so the board sync doesn't close a feature issue
+  when only its implementation is done. The sync already understood the line, but no rule asked for it.
+- Android guide: one private emulator per account, resumed from a named snapshot, instead of switching Android users.
 
 ## 3.2.3 — 2026-12-31
 
