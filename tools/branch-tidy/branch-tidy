@@ -1,0 +1,129 @@
+#!/usr/bin/python3
+"""branch-tidy OWNER/REPO [--checkout DIR] [--evidence-days N] [--dry-run] | --selftest
+
+Deletes branches on GitHub that nothing needs any more, so clones and the repo stay small:
+  - the branch of a merged pull request (after MERGED_DAYS) or of one closed without merging (after CLOSED_DAYS), only
+    when its last commit is the one the pull request holds: GitHub's "Restore branch" button brings it back;
+  - with --evidence-days N: picture branches (`qa-evidence/<number>-...`, `check-results/<number>-...`) whose pull
+    request or issue has been closed for N days. Their pictures then no longer show in the old comments.
+Never touched: the default branch, `deploy-*`, protected branches, the head or base of an open pull request, and any
+branch whose owner it can't tell; those are only counted. Every deleted branch is logged with its commit in
+~/.local/state/branches-removed.log (`git push origin COMMIT:refs/heads/NAME` from a checkout that still has it).
+--checkout DIR also forgets the deleted branches in that checkout. Silent when there is nothing to do."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+MERGED_DAYS, CLOSED_DAYS, DAY = 3, 30, 86400
+LOG = os.path.expanduser("~/.local/state/branches-removed.log")
+EVIDENCE = re.compile(r"^(?:qa-evidence|check-results)/(?:pr-?|issue-)?(\d+)(?:-|$)")
+KEEP = re.compile(r"^(?:main|master|deploy-.*|gh-pages)$")
+
+
+def stamp(text):
+    return time.mktime(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone if text else None
+
+
+def plan(branches, prs, closed, now, evidence_days=0):
+    """([(name, commit, why)], {reason: count} of branches left alone).
+    branches {name: (commit, protected)}; prs [{head, base, state, oid, closedAt}]; closed {number: closing time or None}."""
+    used = {p[k] for p in prs if p["state"] == "OPEN" for k in ("head", "base")}
+    by_head = {}
+    for p in prs:
+        by_head.setdefault(p["head"], []).append(p)
+    gone, left = [], {}
+    for name, (commit, protected) in sorted(branches.items()):
+        why = None
+        if protected or KEEP.match(name) or name in used:
+            continue
+        m = EVIDENCE.match(name)
+        if m:
+            at = closed.get(int(m[1]))
+            if evidence_days and at and now - at > evidence_days * DAY:
+                why = f"pictures of #{m[1]}, closed"
+            else:
+                left["pictures"] = left.get("pictures", 0) + 1
+        elif name in by_head:
+            p = next((p for p in by_head[name] if p["oid"] == commit), None)
+            age = now - (stamp(p["closedAt"]) or now) if p else 0
+            if p and age > (MERGED_DAYS if p["state"] == "MERGED" else CLOSED_DAYS) * DAY:
+                why = p["state"].lower()
+            else:
+                k = "recently closed" if p else "changed after its pull request"
+                left[k] = left.get(k, 0) + 1
+        else:
+            left["no pull request"] = left.get("no pull request", 0) + 1
+        if why:
+            gone.append((name, commit, why))
+    return gone, left
+
+
+def gh(*args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        sys.exit(f"branch-tidy: gh {args[0]} failed: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def pages(path, jq):
+    return [json.loads(x) for x in gh("api", "--paginate", path, "--jq", f".[]|{jq}|tojson").splitlines()]
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("repo")
+    a.add_argument("--checkout")
+    a.add_argument("--evidence-days", type=int, default=0)
+    a.add_argument("--dry-run", action="store_true")
+    o = a.parse_args()
+    r = f"repos/{o.repo}"
+    branches = {b["n"]: (b["c"], b["p"]) for b in pages(f"{r}/branches?per_page=100", "{n:.name,c:.commit.sha,p:.protected}")}
+    prs = [p for p in pages(f"{r}/pulls?state=all&per_page=100",
+                            '{head:.head.ref,base:.base.ref,oid:.head.sha,closedAt:.closed_at,fork:(.head.repo.full_name != .base.repo.full_name),'
+                            'state:(if .state=="open" then "OPEN" elif .merged_at then "MERGED" else "CLOSED" end)}') if not p["fork"]]
+    closed = {}
+    if o.evidence_days:   # the issues list holds pull requests too
+        closed = {i["n"]: stamp(i["c"]) for i in pages(f"{r}/issues?state=closed&per_page=100", "{n:.number,c:.closed_at}")}
+    gone, left = plan(branches, prs, closed, time.time(), o.evidence_days)
+    done = 0
+    for name, commit, why in gone:
+        if o.dry_run:
+            print(f"would delete {name} ({commit[:9]}, {why})")
+            continue
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:   # first, so a deleted branch always has its commit on record
+            f.write(f"{time.strftime('%F %T')}\tgithub:{o.repo}\t{name}\t{commit}\n")
+        done += subprocess.run(["gh", "api", "-X", "DELETE", f"{r}/git/refs/heads/{name}"], capture_output=True).returncode == 0
+    if o.checkout and not o.dry_run:
+        subprocess.run(["git", "-C", os.path.expanduser(o.checkout), "remote", "prune", "origin"], capture_output=True, timeout=300)
+    if gone:
+        print(f"{time.strftime('%F %T')} branch-tidy {o.repo}: {'would delete' if o.dry_run else 'deleted'} "
+              f"{len(gone) if o.dry_run else done} of {len(branches)} branches; left: "
+              + (", ".join(f"{v} {k}" for k, v in sorted(left.items())) or "none"))
+
+
+def selftest():
+    now = stamp("2026-06-30T00:00:00Z")
+    pr = lambda head, state, oid, at=None, base="main": dict(head=head, base=base, state=state, oid=oid, closedAt=at)
+    prs = [pr("done", "MERGED", "a", "2026-06-01T00:00:00Z"), pr("fresh", "MERGED", "b", "2026-06-29T00:00:00Z"),
+           pr("moved", "MERGED", "old", "2026-06-01T00:00:00Z"), pr("dropped", "CLOSED", "d", "2026-05-01T00:00:00Z"),
+           pr("dropped-lately", "CLOSED", "e", "2026-06-20T00:00:00Z"), pr("open", "OPEN", "f", base="stack"),
+           pr("again", "MERGED", "g", "2026-06-01T00:00:00Z"), pr("again", "OPEN", "g"),
+           pr("deploy-dev", "MERGED", "h", "2026-06-01T00:00:00Z"), pr("locked", "MERGED", "i", "2026-06-01T00:00:00Z")]
+    b = {n: (c, False) for n, c in dict(main="m", done="a", fresh="b", moved="new", dropped="d", open="f", stack="s", again="g", loose="l").items()}
+    b |= {"dropped-lately": ("e", False), "deploy-dev": ("h", False), "locked": ("i", True), "qa-evidence/5-abc": ("1", False),
+          "qa-evidence/issue-6-abc": ("2", False), "check-results/7-abc": ("3", False), "qa-evidence/named-set": ("4", False)}
+    closed = {5: now - 40 * DAY, 6: now - 2 * DAY}   # 7 is still open
+    names = lambda days: [x[0] for x in plan(b, prs, closed, now, days)[0]]
+    assert names(0) == ["done", "dropped"], names(0)
+    assert names(30) == ["done", "dropped", "qa-evidence/5-abc"], names(30)
+    assert plan(b, prs, closed, now, 30)[1] == {"recently closed": 2, "changed after its pull request": 1, "no pull request": 2, "pictures": 2}
+    print("branch-tidy selftest ok")
+
+
+if __name__ == "__main__":
+    selftest() if sys.argv[1:] == ["--selftest"] else main()

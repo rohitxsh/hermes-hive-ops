@@ -24,6 +24,9 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - `quota`: a paid API key that was empty at its last probe stays marked as empty after its refusal has scrolled out of the log.
 - `kanban-github`: milestone steps may carry a letter (`Milestone step: 03a`).
 - Self-check: quiet about a pinned kernel for the first 48 hours of a trial boot of the newer one.
+- New `branch-tidy`: deletes branches on GitHub that nothing needs any more, each logged with its commit.
+- `drift-report` also covers READMEs, guides and runbooks, and corrects them in one docs-only pull request. Rule 59: a pull request
+  updates the documents it makes outdated, and pictures go into git as small WebP files.
 - New yearly job `yearly year update` (1 January, second try on the 4th): the admin agent finds the projects its agents work on and
   brings licence years and website footers up to date, one small pull request per project.
 
