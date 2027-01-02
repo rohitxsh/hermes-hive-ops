@@ -35,3 +35,7 @@
   schedule: "30 10 * * 1"
   deliver: admin
   prompt_file: agent-setup-review.md
+- name: yearly year update
+  schedule: "0 10 1,4 1 *"   # 4 January is the second try, for a usage limit on the 1st
+  deliver: admin
+  prompt_file: yearly-year-update.md

@@ -17,6 +17,8 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - Self-check: the local kit copy follows a rewritten kit history by itself and says so when local edits block it (it used to stay old
   without a word, and current tools were then reported as drift). `plugin-holds` takes `name@pin` to skip one reviewed version.
 - `kanban-github`: `local_only_cards` keeps exact cards off the board.
+- New yearly job `yearly year update` (1 January, second try on the 4th): the admin agent finds the projects its agents work on and
+  brings licence years and website footers up to date, one small pull request per project.
 
 ## 3.2.4 — 2027-01-01
 
