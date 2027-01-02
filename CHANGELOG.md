@@ -19,6 +19,11 @@ The public history starts at 3.2.1: the code of earlier versions is no longer pu
 - `kanban-github`: `local_only_cards` keeps exact cards off the board.
 - `coding-run`: background subagents of a Claude Code run get two hours instead of Claude Code's default ten minutes after the last turn.
   If they are still cut off, the run ends as `DONE 76` with `UNFINISHED` in its summary, never as a clean `DONE 0`.
+- `kanban-doctor`: a card that waits for another card's pull request is no longer reported as an unasked question when that other
+  card already asks a person about the same pull request.
+- `quota`: a paid API key that was empty at its last probe stays marked as empty after its refusal has scrolled out of the log.
+- `kanban-github`: milestone steps may carry a letter (`Milestone step: 03a`).
+- Self-check: quiet about a pinned kernel for the first 48 hours of a trial boot of the newer one.
 - New yearly job `yearly year update` (1 January, second try on the 4th): the admin agent finds the projects its agents work on and
   brings licence years and website footers up to date, one small pull request per project.
 

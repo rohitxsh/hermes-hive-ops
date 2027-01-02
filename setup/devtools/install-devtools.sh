@@ -37,7 +37,7 @@ if want presentations; then echo "== Presentations (Marp CLI; LibreOffice and po
   printf '%s\n' '#!/bin/sh' 'CHROME_PATH=$(ls -d "$HOME"/.hermes/tools/chromium-*/chrome-linux64/chrome 2>/dev/null | sort -V | tail -1)' \
     'export CHROME_PATH' 'exec node "$HOME/.local/lib/node_modules/@marp-team/marp-cli/marp-cli.js" "$@"' > "$BIN/marp"; chmod 755 "$BIN/marp"
   echo "  $($BIN/marp --version 2>/dev/null | head -1)"
-  command -v soffice >/dev/null && command -v pdftoppm >/dev/null || echo "  for slide rendering also run: sudo apt-get install --no-install-recommends libreoffice-impress poppler-utils fonts-liberation fonts-dejavu-core fonts-noto-core"
+  command -v soffice >/dev/null && command -v pdftoppm >/dev/null || echo "  for rendering slides and Word files also run: sudo apt-get install --no-install-recommends libreoffice-impress libreoffice-writer poppler-utils fonts-liberation fonts-dejavu-core fonts-noto-core"
 fi
 if want android-test; then echo "== Android test phone (SDK, emulator, AVD agents_api34) + Maestro"
   java -version 2>&1 | grep -qE 'version "(1[7-9]|2[0-9])' || echo "  needs Java 17+: sudo apt-get install --no-install-recommends openjdk-17-jdk-headless"

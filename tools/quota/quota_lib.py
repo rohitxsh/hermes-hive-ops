@@ -642,7 +642,14 @@ def recent_failures(home, now=None, prober=None):
                 out[p] = max(out.get(p, 0.0), t)
     for p, (t, end) in resets.items():
         out[p] = max(out.get(p, 0.0), end - FAIL_WINDOW)   # profile_usage adds FAIL_WINDOW back: used up until the reset
-    probes = _billing_probes() if billing else {}
+    probes = _billing_probes()
+    dry = [p for p, r in probes.items() if p in PAID_API and p not in billing and not r.get("ok")]
+    if dry:  # a paid key empty at its last probe still is, also once its refusal has scrolled out of the log tail
+        try:
+            mine = chain(home)
+        except (OSError, ImportError):
+            mine = []
+        billing.update({p: 0.0 for p in dry if p in mine})
     for p, t in billing.items():
         last = probes.get(p)
         if prober and time.time() - t >= PROBE_EVERY and (not last or time.time() - last["at"] >= PROBE_EVERY):
@@ -882,6 +889,23 @@ def selftest():
     unknown = lambda p, h: None                                                  # can't probe: the old 4 h rule
     assert set(recent_failures(blocked, prober=unknown)) == {"claude-sub"} and not recent_failures(blocked, far, unknown)
     assert not os.path.exists(BILLING_PROBES)
+    try:
+        __import__("yaml")
+    except ImportError:
+        pass
+    else:   # an empty paid key whose refusal is no longer in the log: held until a probe answers, only where it is in the chain
+        with open(os.path.join(blocked, "logs", "agent.log"), "w") as fh:
+            fh.write("x\n")
+        with open(BILLING_PROBES, "w") as fh:
+            json.dump({"deepseek": {"at": time.time() - 2 * PROBE_EVERY, "ok": False}, "claude-sub": {"at": time.time(), "ok": False}}, fh)
+        assert not recent_failures(blocked)                                          # no config: not in this chain
+        with open(os.path.join(blocked, "config.yaml"), "w") as fh:
+            fh.write("model: {provider: claude-sub, default: m}\nfallback_providers: [{provider: deepseek, model: d}]\n")
+        assert set(recent_failures(blocked)) == {"deepseek"}                         # a subscription's old probe doesn't count
+        assert set(recent_failures(blocked, prober=refuse)) == {"deepseek"} and calls[-1] == "deepseek"
+        with open(BILLING_PROBES, "w") as fh:
+            json.dump({"deepseek": {"at": time.time() - 2 * PROBE_EVERY, "ok": False}}, fh)
+        assert not recent_failures(blocked, prober=lambda p, h: True) and not recent_failures(blocked)   # topped up
     BILLING_PROBES = os.path.join(HERMES_DIR, "quota-billing.json")
     __import__("shutil").rmtree(blocked)
     pu = profile_usage(home, fake({"claude": ok}))
