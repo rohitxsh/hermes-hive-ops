@@ -31,6 +31,9 @@ and the owner allowed it), a --codex run uses the OpenAI API key for that run on
 themselves, one at a time, and queue the same way: never wrap `claude` in your own `flock` or `exec` to code. A NAME still running is refused (exit 4), and so is a
 --resume of a session from another Claude login (exit 5: start a new run with the full context instead). --heavy
 runs it through `heavy-slot` (one heavy test run per VM). NAME: letters, digits, dot, dash and underscore.
+Claude Code background subagents get 2 h after the parent's last turn instead of its default 10 min; set
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS yourself for another limit. If they are still cut off the run ends as DONE 76
+(unfinished), never DONE 0: --resume the session id in its summary.
 """
 import argparse
 import datetime as dt
@@ -53,6 +56,10 @@ NAME = re.compile(r"^[\w.-]{1,120}$")
 DROP_ENV = ("SUPABASE_ACCESS_TOKEN",)
 API_KEYS = ("CODEX_API_KEY", "OPENAI_API_KEY")
 CODING_CLI = ("CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI")   # heavy-slot: "a coding CLI waits for this"; a detached run has none
+# `claude -p` stops background subagents 10 min after the parent's last turn and throws their work away (a security review
+# lost four). Not 0 (no limit): one hung subagent would keep the coding slot and the Mythos lock for good.
+BG_WAIT, BG_WAIT_MS = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", str(2 * 3600 * 1000)
+BG_CUT = re.compile(r"^Background tasks still running .*after the last turn \(.*\b(subagent|workflow)\b.*stopping them", re.M)
 
 
 def child_env():
@@ -139,6 +146,17 @@ def command(spec, p):
     return cmd
 
 
+def cut_off(spec, p):
+    """Claude Code's own line saying it stopped unfinished subagents or workflows (it still exits 0), else ""."""
+    if spec["engine"] != "claude":
+        return ""
+    try:
+        m = BG_CUT.search(open(p["stderr"], errors="replace").read())
+    except OSError:
+        return ""
+    return m.group(0) if m else ""
+
+
 def summarize(spec, p, rc):
     """Write NAME.summary.txt for Claude runs (Codex writes its own with -o) and add the session id for --resume."""
     sid, text = "", ""
@@ -158,6 +176,9 @@ def summarize(spec, p, rc):
                 text = "ERROR: " + text
         except (OSError, ValueError, IndexError):
             text = "no result JSON (see .stderr)"
+        cut = cut_off(spec, p)
+        if cut:
+            text = f"UNFINISHED: {cut}. Their results are lost; continue with --resume and the session id above.\n\n{text}"
     else:
         try:
             for line in open(p["jsonl"]):
@@ -258,6 +279,8 @@ def execute(name):
     if spec.get("codex_review"):
         for key in API_KEYS:
             env.pop(key, None)
+    if spec["engine"] == "claude":
+        env.setdefault(BG_WAIT, BG_WAIT_MS)
     try:
         if spec.get("api_key"):
             env["CODEX_API_KEY"] = openai_key()
@@ -269,6 +292,8 @@ def execute(name):
     except OSError as err:
         open(p["stderr"], "a").write(f"coding-run: could not start {cmd[0]}: {err}\n")
         rc = 127
+    if rc == 0 and cut_off(spec, p):
+        rc = 76
     summarize(spec, p, rc)
     with open(p["status"], "w") as fh:
         fh.write(f"DONE {rc}\n")
@@ -571,6 +596,35 @@ def selftest_mythos(d, spec):
     assert not codes_without_access(["claude", "-p", "--permission-mode", "plan"]) and not codes_without_access(["flutter", "test"])
 
 
+def selftest_background(d, spec):
+    """Claude runs get the longer background limit (a caller's own value wins, other engines none); a cut-off run is DONE 76."""
+    fake, kept = f"{d}/bin/claude", open(f"{d}/bin/claude").read()
+    os.environ.pop(BG_WAIT, None)
+    line = 'Background tasks still running 10m after the last turn (%s); stopping them. Set X=0 to wait indefinitely.'
+
+    def run(name, err, **kw):
+        open(fake, "w").write(f"#!/bin/sh\necho \"limit=${{{BG_WAIT}-unset}}\" >&2\necho '{err}' >&2\n"
+                              "echo '{\"result\": \"waiting for hunters\", \"session_id\": \"s-7\", \"is_error\": false}'\n")
+        p = paths(name)
+        open(p["prompt"], "w").write("do it")
+        json.dump(dict(spec, **kw), open(p["spec"], "w"))
+        open(p["status"], "w").write("RUNNING x\n")
+        execute(name)
+        f = p["log"] if kw.get("engine") == "cmd" else p["stderr"]
+        return state(name), open(f).read(), open(p["summary"]).read()
+    st, err, _ = run("b1", "fine")
+    assert st == "DONE 0" and f"limit={BG_WAIT_MS}\n" in err, (st, err)
+    st, err, text = run("b2", line % 'subagent "Hunter h01", subagent "Hunter h05"')
+    assert st == "DONE 76" and "UNFINISHED: " in text and "session_id: s-7" in text and "waiting for hunters" in text, (st, text)
+    assert run("b3", line % 'monitor "log watch"')[0] == "DONE 0"   # a leftover watch loses no work
+    os.environ[BG_WAIT] = "0"
+    assert "limit=0\n" in run("b4", "fine")[1]
+    del os.environ[BG_WAIT]
+    st, out, _ = run("b5", line % 'subagent "x"', engine="cmd", argv=[fake])
+    assert st == "DONE 0" and "limit=unset\n" in out, (st, out)
+    open(fake, "w").write(kept)
+
+
 def selftest():
     global RUNS, PATH, CLAUDE_HOME
     d = tempfile.mkdtemp()
@@ -650,6 +704,7 @@ def selftest():
         assert state(label) == "DONE 0", (label, state(label))
     selftest_queue(d, spec)
     selftest_mythos(d, spec)
+    selftest_background(d, spec)
     selftest_reap(d)
     shutil.rmtree(d)
     print("coding-run selftest: ok")
