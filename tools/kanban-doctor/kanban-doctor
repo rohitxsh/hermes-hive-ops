@@ -646,15 +646,27 @@ SHELVED = re.compile(r"\s*(?:[A-Z][A-Z-]+ (?:HOLD|FOCUS|LAUNCH)\b|GO-LIVE|POST-L
 # "Waiting for PR #5 to merge so PR #6 can be refreshed, then for Alex's approval of PR #6. ... the GitHub review is requested"
 PR_MERGE_WAIT = re.compile(r"\s*waiting (?:for|on) PR #\d+ to merge\b", re.I)
 REVIEW_REQUESTED = re.compile(r"\bGitHub review (?:is |was |has been )?(?:already )?requested\b", re.I)
+# a parked card that puts its question to a named person: "waiting on Alex for approval of PR #6. Ask: ..."
+PERSON_ASKED = re.compile(r"\s*waiting on [A-Z][a-z]+\b.*?\bAsk:", re.S)
 
 
 def unasked(db, now, min_age=30 * 60):
     """Parked cards that wait for a go-ahead although nobody was asked for it: no named person and no "Ask:". Nothing wakes them
-    (a step was recorded as "separately authorized", with no card and no question to anyone)."""
+    (a step was recorded as "separately authorized", with no card and no question to anyone). Asked through another card counts:
+    the wait names a parked card that asks a person about the same PR or issue ("Waiting for t_... to release PR #6, once Alex's
+    approval is there"); that card's own wait is what wakes this one."""
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as c:
         rows = c.execute("""select t.id, coalesce(t.assignee, ''), e.payload, e.created_at from tasks t join task_events e on e.id =
             (select id from task_events where task_id = t.id and kind = 'scheduled' order by created_at desc, id desc limit 1)
             where t.status = 'scheduled'""").fetchall()
+    asked = {}   # parked card that asks a person -> the PR/issue numbers in its reason
+    for tid, _, payload, _ in rows:
+        try:
+            reason = (json.loads(payload or "{}") or {}).get("reason") or ""
+        except (ValueError, AttributeError):
+            continue
+        if PERSON_ASKED.match(reason):
+            asked[tid] = set(REF.findall(reason))
     out = []
     for tid, who, payload, at in rows:
         try:
@@ -665,6 +677,8 @@ def unasked(db, now, min_age=30 * 60):
         if (now - (at or 0) < min_age or "SCHEDULED_UNTIL" in reason or SHELVED.match(reason) or not GO_AHEAD.search(wait) or GO_AHEAD_SETTLED.search(reason)):
             continue
         if PR_MERGE_WAIT.match(wait) and REVIEW_REQUESTED.search(reason):
+            continue
+        if any(asked.get(o, set()) & set(REF.findall(wait)) for o in CARD_ID.findall(wait)):
             continue
         out.append(f"{tid} ({who or 'unassigned'}) waits for a go-ahead nobody was asked for: if the rules or a recorded decision "
                    f"already allow it, say where on the card and unblock it; otherwise have it park as "
@@ -1042,12 +1056,18 @@ def selftest():
                                      "Waiting for PR #5 to merge so PR #6 can be refreshed, then for Alex's approval of PR #6. "
                                      "PR #6 passed QA and the GitHub review is requested.",
                                      "Waiting for PR #5 to merge, then for Alex's approval of PR #6. The GitHub review is not requested yet.",
-                                     "Waiting for approval of PR #6. The GitHub review is requested.")):
-                c.execute("insert into tasks values (?, 'scheduled', 'team-qa')", (f"t_0000000{n}",))
+                                     "Waiting for approval of PR #6. The GitHub review is requested.",
+                                     # 9 asks a person; 10 waits for it on the same PR (quiet); 11 another PR, 12 a card that asks nobody
+                                     "waiting on Alex for his approval of PR #6. Ask: Do you approve PR #6? Why: it adds permissions.",
+                                     "Waiting for t_00000009 to release PR #6 at 0d44e9e, once Alex's separately requested approval is there.",
+                                     "Waiting for t_00000009 to release PR #7, once Alex's separately requested approval is there.",
+                                     "Waiting for t_00000002 to release PR #6, once Alex's separately requested approval is there.")):
+                c.execute("insert into tasks values (?, 'scheduled', 'team-qa')", (f"t_{n:08d}",))
                 c.execute("insert into task_events (task_id, kind, payload, created_at) values (?, 'scheduled', ?, 100)",
-                          (f"t_0000000{n}", json.dumps({"reason": why})))
+                          (f"t_{n:08d}", json.dumps({"reason": why})))
             c.commit()
-        assert [x.split()[0] for x in unasked(ask, 10000)] == ["t_00000000", "t_00000007", "t_00000008"], unasked(ask, 10000)
+        assert [x.split()[0] for x in unasked(ask, 10000)] == ["t_00000000", "t_00000007", "t_00000008", "t_00000011",
+                                                                     "t_00000012"], unasked(ask, 10000)
         assert unasked(ask, 200) == []
     print("selftest ok")
 

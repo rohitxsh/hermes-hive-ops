@@ -202,7 +202,9 @@ fi
 if [ -f /etc/default/grub.d/90-kernel-pin.cfg ]; then
   kpin=$(grub-editenv list 2>/dev/null | sed -n 's/^saved_entry=.*gnulinux-\([0-9][0-9.]*-[0-9]*\)-generic.*/\1/p')
   knew=$(ls /boot/vmlinuz-*-generic 2>/dev/null | sed 's#.*/vmlinuz-##; s#-generic$##' | sort -V | tail -1)
-  [ -n "$kpin" ] && [ -n "$knew" ] && [ "$knew" != "$kpin" ] && [ "$(printf '%s\n%s\n' "$kpin" "$knew" | sort -V | tail -1)" = "$knew" ] \
+  # a trial boot of that newer kernel: quiet for its first 48 h, then it warns again until the pin is moved
+  ktrial=""; [ "$(uname -r)" = "$knew-generic" ] && [ "$(cut -d. -f1 /proc/uptime)" -lt 172800 ] && ktrial=1
+  [ -z "$ktrial" ] && [ -n "$kpin" ] && [ -n "$knew" ] && [ "$knew" != "$kpin" ] && [ "$(printf '%s\n%s\n' "$kpin" "$knew" | sort -V | tail -1)" = "$knew" ] \
     && p+=("kernel $knew is installed but GRUB stays pinned to $kpin (/etc/default/grub.d/90-kernel-pin.cfg): move the pin to it (grub-set-default), reboot at 03:00 with hermes-restart-idle --reboot, then check dmesg for an oops")
 fi
 # orphaned approved PRs: approved, mergeable and idle for 12 h with no open card naming them; the author and QA

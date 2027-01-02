@@ -15,8 +15,9 @@ Config ~/agents/kanban-github/config.json (or $KANBAN_GITHUB_DIR/config.json for
   private_terms                   optional regex of deployment-specific words (profile names, channels); a card
                                   title or summary matching it is not copied to the public issue
   weeks                           legacy date-based milestones; ignored when milestone_steps is configured
-  milestone_steps                 {"01": "01 · Existing milestone name", ...}; explicit `Milestone step: 01`
-                                  in the card body assigns on create/first link only. Never creates milestones.
+  milestone_steps                 {"01": "01 · Existing milestone name", ...}; one explicit `Milestone step: 01`
+                                  or `Milestone step: 03a` on its own line. A suffixed step may also end the
+                                  intro line as a separate sentence. Assigns on create/first link only; never creates milestones.
   owner_label                     label for items owned by people without GitHub logins (e.g. approvers), optional
   default_assignee                GitHub login used when no person or role applies (so no issue is left unassigned), optional
   (title codes GO-LIVE / POST-LAUNCH keep the go-live / post-launch label on the issue; a retitled card updates the title it created)
@@ -105,11 +106,17 @@ def week_for(text, weeks):
     return None
 
 
+MILESTONE_LINE = re.compile(r"^Milestone step: ([0-9]{2}[a-z]?)[ \t]*$", re.M)
+MILESTONE_INTRO = re.compile(r"(?<=\.)[ \t]+Milestone step: ([0-9]{2}[a-z])\.[ \t]*$")
+
+
 def milestone_for(card, source, conf):
     if "milestone_steps" not in conf:
         return week_for(card["title"] + " " + source[:400], conf.get("weeks", []))
     steps = conf["milestone_steps"]
-    matches = re.findall(r"(?m)^Milestone step: ([0-9]{2})[ \t]*$", source)
+    matches = MILESTONE_LINE.findall(source)
+    intro = (source.strip().splitlines() or [""])[0]
+    matches.extend(MILESTONE_INTRO.findall(intro))
     return steps.get(matches[0]) if len(matches) == 1 else None
 
 
@@ -451,7 +458,7 @@ def desired(card, conf, people):
     # Only the first introductory sentence is a public-summary candidate.
     # Do not copy detailed work instructions, even when written on one line.
     lead = (source.strip().splitlines() or [""])[0]
-    if "milestone_steps" in conf and re.fullmatch(r"Milestone step: [0-9]{2}", lead.strip()):
+    if "milestone_steps" in conf and MILESTONE_LINE.fullmatch(lead.strip()):
         lead = ""
     summary = public_text(re.split(r"(?<=[.!?])\s+", lead, maxsplit=1)[0])[:1800]
     rep = reporter(card["body"], people)
@@ -919,6 +926,18 @@ def selftest():
     assert dict(d, body="") == dict(plain, body="") and "owner2" not in d["body"] and "Reporter" not in d["body"], d
     assert d["body"] == plain["body"].replace("docs.\n\n", "docs.\n\nReported by @gh-a.\n\n", 1), d  # only the attribution line
     assert d["assignees"] == ["gh-dev"] and d["body"].startswith("Clean up the docs."), d
+    steps = {"milestone_steps": {"03": "Book and release", "03a": "Ordered stops", "09": "Ordered stops"}}
+    for text in ("Milestone step: 03a\n\nBuild it.", "Build it. Human owner name. Milestone step: 03a."):
+        projected = desired(dict(rep_card, body=text), steps, [])
+        assert projected["milestone"] == "Ordered stops", projected
+        assert "Milestone step:" not in projected["body"], projected
+    for text, expected in (("Build it.\nMilestone step: 03\n", "Book and release"),
+                           ("Milestone step: 09", "Ordered stops"), ("Milestone step: 03b", None),
+                           ("Title mentions 03a", None), ("Milestone step: 03a.1", None),
+                           ("Build it. Milestone step: 03a. More prose.", None),
+                           ("Build it.\nDetails. Milestone step: 03a.", None),
+                           ("Build it. Milestone step: 03a.\nMilestone step: 03", None)):
+        assert milestone_for(rep_card, text, steps) == expected, text
     assert title_key("A1-APP #13 · 3–9 Mar: Delete it!") == ("A1-APP", ["3", "9", "mar", "delete", "it"])
     issues = [{"number": 11, "title": "A1-APP · 3–9 Mar: delete it"}, {"number": 12, "title": "A1-QA · 3–9 Mar: delete it"}]
     assert same_work_issues({"title": "A1-APP · 3-9 Mar: Delete it", "body": ""}, issues, {}) == [11]
