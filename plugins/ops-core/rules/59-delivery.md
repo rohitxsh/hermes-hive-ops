@@ -13,6 +13,8 @@ profiles: @team @coding
   - Your part is done and another card owns what is left: complete the card and name the gap and its owner. Don't block it.
   - More than a day on a quota, storage allowance or date while other cards wait for yours: first look for an allowed route that doesn't need it (a cache instead of stored files, another approved runner, a local build) and do that, or open its card, in the same turn. Park only when there is none, and name what you ruled out. A raised limit, budget or monthly reset can take the provider up to 12 hours to notice: if the first try is refused, retry once after that before you wait longer.
   - Woken by anything but your event: re-park in the same turn. Never `sleep` over ~30 s.
+- Documents change with the code: a PR that changes a command, setting, setup step, file path or feature also corrects every README, guide and runbook that names it, in the same PR (`git grep -n '<old name>' -- '*.md'`), and deletes text that no longer holds. QA runs that search too.
+- Pictures you commit or push (design pages, QA evidence) are WebP, at most 1,600 px on the longer side: `magick in.png -resize '1600x1600>' -quality 82 out.webp`. Git keeps every version for good, so never commit a full-size PNG, a video or a build. Exception: an asset the product ships in another format.
 - Asked what is waiting on someone (their tasks, to-do list, "what's pending on me"): answer from the live list (`inbox show <key>`, else `pending-human`) and link their inbox post; never from memory, briefs or an earlier reply.
 - Never ask a person about these; decide, note it in one line on the card and carry on:
   - tests on throwaway local stacks, emulators or synthetic accounts, and which test target, fixture, branch or tool to use;
